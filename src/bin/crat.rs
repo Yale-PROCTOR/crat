@@ -128,6 +128,11 @@ struct Args {
     pointer_solver: Option<pointer_replacer::OwnershipSolver>,
     #[arg(long, help = "Skip the pointer pass's preprocessing rewrites")]
     pointer_skip_preprocessing: bool,
+    #[arg(
+        long,
+        help = "Skip Andersen analysis and the pointer preprocessing rewrites that require it"
+    )]
+    pointer_skip_andersen: bool,
     #[arg(short, long, help = "Enable verbose output")]
     verbose: bool,
     #[arg(long, value_delimiter = ',', help = "Transformation passes to run")]
@@ -273,6 +278,7 @@ fn main() {
     config.verbose |= args.verbose;
     config.inplace |= args.inplace;
     config.pointer.verbose |= args.pointer_verbose;
+    config.pointer.skip_andersen |= args.pointer_skip_andersen;
     if let Some(solver) = args.pointer_solver {
         config.pointer.solver = solver;
     }
@@ -739,6 +745,13 @@ fn run_pointer_preprocessing(
     config: &pointer_replacer::Config,
 ) {
     let (source, changed) = match pass {
+        Pass::PointerStructArrays
+        | Pass::PointerStructParamFields
+        | Pass::PointerArrayLocalProvenance
+            if config.skip_andersen =>
+        {
+            return;
+        }
         Pass::PointerStructArrays => run_compiler_on_path(file, |tcx| {
             pointer_replacer::rewrite_struct_arrays(config, tcx)
         })
@@ -909,6 +922,24 @@ mod tests {
             None,
             "unset: the variable, the file or 600 s decide"
         );
+    }
+
+    #[test]
+    fn pointer_skip_andersen_is_opt_in() {
+        let defaults = Args::try_parse_from(["crat", "--pass", "pointer", "input"]).unwrap();
+        assert!(!defaults.pointer_skip_andersen);
+
+        let args = Args::try_parse_from([
+            "crat",
+            "--pass",
+            "pointer",
+            "--pointer-skip-preprocessing",
+            "--pointer-skip-andersen",
+            "input",
+        ])
+        .unwrap();
+        assert!(args.pointer_skip_andersen);
+        assert!(args.pointer_skip_preprocessing);
     }
 
     /// S15 (the user's word in main's session 11-04: "pointer bo 로 하자"): `pointer` and `[pointer]` are

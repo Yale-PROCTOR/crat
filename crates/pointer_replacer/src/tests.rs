@@ -1122,6 +1122,36 @@ fn run_test_with_config(code: &str, config: &Config, includes: &[&str], excludes
 }
 
 #[test]
+fn pointer_rewrite_without_andersen_preserves_aliases_callbacks_and_offset_signs() {
+    run_test_with_config(
+        r#"
+pub unsafe fn pair(left: *mut i32, right: *mut i32) {
+    *left += 1;
+    *right += 1;
+}
+
+unsafe fn callback(pointer: *mut i32) { *pointer += 1; }
+pub static CALLBACK: unsafe fn(*mut i32) = callback;
+
+pub unsafe fn read_before(p: *const u8) -> u8 {
+    *p.offset(-1)
+}
+"#,
+        &Config {
+            skip_andersen: true,
+            ..Config::default()
+        },
+        &[
+            "left: *mut i32",
+            "right: *mut i32",
+            "fn callback(pointer: *mut i32)",
+            "p: crate::slice_cursor::SliceCursor",
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn test_existing_boxed_handle_rewrites_and_type_checks() {
     run_test(
         r#"

@@ -85,6 +85,8 @@ pub struct Config {
     pub c_exposed_fns: FxHashSet<String>,
     #[serde(default)]
     pub verbose: bool,
+    #[serde(default)]
+    pub skip_andersen: bool,
     /// The solver of the ownership analysis: CaDiCaL (the default) or z3.
     #[serde(default)]
     pub solver: crate::analyses::ownership::whole_program::OwnershipSolver,
@@ -122,8 +124,11 @@ pub fn replace_local_borrows(config: &Config, tcx: TyCtxt<'_>) -> (String, Bytem
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
-    let (input, analysis_results, fn_ptr_groups, fn_ptr_rewrite) =
-        analyze(config, PointerDecisionOptions::default(), tcx);
+    let options = PointerDecisionOptions {
+        skip_andersen: config.skip_andersen,
+        ..PointerDecisionOptions::default()
+    };
+    let (input, analysis_results, fn_ptr_groups, fn_ptr_rewrite) = analyze(config, options, tcx);
 
     let diagnostics = diagnostics::DecisionDiagnostics::from_env();
     let mut visitor = TransformVisitor::new(
