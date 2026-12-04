@@ -505,7 +505,9 @@ fn collect_rs_files(dir: &Path, root: &Path, files: &mut Vec<PathBuf>) -> Result
                 continue;
             }
             collect_rs_files(&path, root, files)?;
-        } else if path.extension() == Some(OsStr::new("rs")) && name != OsStr::new("build.rs") {
+        } else if path.extension() == Some(OsStr::new("rs"))
+            && !(dir == root && name == OsStr::new("build.rs"))
+        {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|e| format!("failed to compute relative path for {path:?}: {e}"))?;
