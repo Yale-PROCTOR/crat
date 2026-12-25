@@ -22,28 +22,22 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
-    let mut statics = FxHashSet::default();
+    let mut statics = FxHashMap::default();
     for def_id in tcx.hir_body_owners() {
         if matches!(tcx.def_kind(def_id), DefKind::Static { .. }) {
-            statics.insert(def_id);
+            statics.insert(def_id, Vec::new());
         }
     }
     let returned_statics = return_escape::statics_returned_by_non_raw_address(tcx);
 
-    let mut visitor = HirVisitor {
-        tcx,
-        statics: FxHashMap::default(),
-    };
+    let mut visitor = HirVisitor { tcx, statics };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
 
     let mut immutables = FxHashSet::default();
     let mut cells = FxHashSet::default();
     let mut refcells = FxHashSet::default();
     for (def_id, exprs) in visitor.statics {
-        if !statics.contains(&def_id) {
-            continue;
-        }
-        if returned_statics.contains(&def_id) {
+        if exprs.is_empty() || returned_statics.contains(&def_id) {
             continue;
         }
         if exprs.iter().all(|(_, mutated)| !*mutated) {
@@ -175,14 +169,13 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         let hir_expr = some_or!(self.ast_to_hir.get_expr(expr.id, self.tcx), return);
         match &mut expr.kind {
             ExprKind::Path(_, _) => {
-                if let Some(def_id) = get_static_from_hir_expr(hir_expr) {
+                if let Some(def_id) = get_static_from_hir_expr(hir_expr)
+                    && let Some((ctx, is_mut)) = find_context(hir_expr, self.tcx)
+                {
                     let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) {
-                        if !find_context(hir_expr, self.tcx).1 {
-                            *expr = expr!("{x}.get()");
-                        }
+                    if self.cells.contains(&def_id) && !is_mut {
+                        *expr = expr!("{x}.get()");
                     } else if self.refcells.contains(&def_id)
-                        && let (ctx, is_mut) = find_context(hir_expr, self.tcx)
                         && matches!(ctx.kind, hir::ExprKind::Path(..))
                     {
                         *self.borrows.entry(x).or_default() |= is_mut;
@@ -194,15 +187,14 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 let hir::ExprKind::Index(hir_base, _, _) = &hir_expr.kind else {
                     panic!("{hir_expr:?}");
                 };
-                if let Some(def_id) = get_static_from_hir_expr(hir_base) {
+                if let Some(def_id) = get_static_from_hir_expr(hir_base)
+                    && let Some((_, is_mut)) = find_context(hir_expr, self.tcx)
+                {
                     let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) {
-                        if !find_context(hir_expr, self.tcx).1 {
-                            let idx = pprust::expr_to_string(idx);
-                            *expr = expr!("{x}.with(|__v| __v.as_array_of_cells()[{idx}].get())");
-                        }
+                    if self.cells.contains(&def_id) && !is_mut {
+                        let idx = pprust::expr_to_string(idx);
+                        *expr = expr!("{x}.with(|__v| __v.as_array_of_cells()[{idx}].get())");
                     } else if self.refcells.contains(&def_id) {
-                        let is_mut = find_context(hir_expr, self.tcx).1;
                         *self.borrows.entry(x).or_default() |= is_mut;
                         **base = expr!("{x}_ref");
                     }
@@ -214,10 +206,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 };
                 if let Some(def_id) = get_static_from_hir_expr(hir_base)
                     && self.refcells.contains(&def_id)
+                    && let Some((_, is_mut)) = find_context(hir_expr, self.tcx)
                 {
-                    let m = find_context(hir_expr, self.tcx).1;
                     let x = self.tcx.item_name(def_id.to_def_id());
-                    *self.borrows.entry(x).or_default() |= m;
+                    *self.borrows.entry(x).or_default() |= is_mut;
                     **e = expr!("{x}_ref");
                 }
             }
@@ -450,7 +442,7 @@ fn get_static_from_hir_expr(expr: &hir::Expr<'_>) -> Option<LocalDefId> {
 fn find_context<'a, 'tcx>(
     mut expr: &'a hir::Expr<'tcx>,
     tcx: TyCtxt<'tcx>,
-) -> (&'a hir::Expr<'tcx>, bool) {
+) -> Option<(&'a hir::Expr<'tcx>, bool)> {
     let mut mutated = false;
     for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
         match node {
@@ -469,7 +461,19 @@ fn find_context<'a, 'tcx>(
                             }
                             "is_null" | "is_none" | "is_some" | "unwrap" | "expect" => {}
                             _ if method.starts_with("wrapping_") => {}
-                            _ => panic!("{method}"),
+                            _ => {
+                                // A method taking a copy by value only reads the static.
+                                let owner = receiver.hir_id.owner;
+                                let typeck = tcx.typeck(owner);
+                                if !typeck.expr_adjustments(receiver).is_empty()
+                                    || !tcx.type_is_copy_modulo_regions(
+                                        ty::TypingEnv::post_analysis(tcx, owner),
+                                        typeck.expr_ty(receiver),
+                                    )
+                                {
+                                    return None;
+                                }
+                            }
                         }
                     }
                     break;
@@ -500,7 +504,7 @@ fn find_context<'a, 'tcx>(
             _ => panic!("{node:?}"),
         }
     }
-    (expr, mutated)
+    Some((expr, mutated))
 }
 
 struct HirVisitor<'tcx> {
@@ -516,9 +520,14 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
     }
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        if let Some(def_id) = get_static_from_hir_expr(expr) {
-            let context = find_context(expr, self.tcx);
-            self.statics.entry(def_id).or_default().push(context);
+        if let Some(def_id) = get_static_from_hir_expr(expr)
+            && let Some(uses) = self.statics.get_mut(&def_id)
+        {
+            if let Some(context) = find_context(expr, self.tcx) {
+                uses.push(context);
+            } else {
+                self.statics.remove(&def_id);
+            }
         }
 
         intravisit::walk_expr(self, expr);
@@ -573,6 +582,75 @@ unsafe fn f(x: u32) { X += x; }
             code,
             &["thread_local", "std::cell::Cell", ".get()", ".set"],
             &["static mut"],
+        );
+    }
+
+    #[test]
+    fn test_overflowing_arithmetic_reads_static() {
+        let code = r#"
+static mut N: i64 = 0;
+unsafe fn f(digit: i64) {
+    let (product, _) = N.overflowing_mul(10);
+    *Some(&mut N).unwrap() = product;
+    let (sum, _) = N.overflowing_add(digit);
+    N = sum;
+}
+"#;
+        run_test(
+            code,
+            &[
+                "N.with_borrow(",
+                ".overflowing_mul(10)",
+                ".overflowing_add(digit)",
+            ],
+            &["static mut"],
+        );
+    }
+
+    #[test]
+    fn test_offset_from_reads_pointer_value() {
+        let code = r#"
+static mut P: *mut u8 = std::ptr::null_mut();
+unsafe fn f(p: *mut u8, base: *mut u8) -> isize {
+    P = p;
+    P.offset_from(base)
+}
+"#;
+        run_test(code, &["P.get().offset_from(base)"], &["static mut"]);
+    }
+
+    #[test]
+    fn test_map_reads_optional_pointer_value() {
+        let code = r#"
+static mut OUT: Option<*mut dyn std::io::Write> = None;
+unsafe fn f(p: *mut dyn std::io::Write) -> Option<&'static mut dyn std::io::Write> {
+    OUT = Some(p);
+    OUT.map(|x| &mut *x)
+}
+"#;
+        run_test(code, &["OUT.get().map("], &["static mut OUT"]);
+    }
+
+    #[test]
+    fn test_unknown_borrowing_method_keeps_only_its_static() {
+        let code = r#"
+struct Counter(u32);
+impl Copy for Counter {}
+impl Clone for Counter { fn clone(&self) -> Self { *self } }
+impl Counter {
+    fn map(&mut self) { self.0 += 1; }
+}
+static mut X: Counter = Counter(0);
+static mut Y: u32 = 0;
+unsafe fn f() {
+    Y = X.0;
+    X.map();
+}
+"#;
+        run_test(
+            code,
+            &["static mut X", "X.map()", "Y.set("],
+            &["static mut Y"],
         );
     }
 
