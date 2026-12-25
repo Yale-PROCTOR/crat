@@ -580,6 +580,24 @@ pub unsafe fn foo() -> usize {
 }
 
 #[test]
+fn test_setlocale_preserved_when_return_value_is_ignored() {
+    run_test(
+        r#"
+const LC_ALL: i32 = 6;
+extern "C" {
+    fn setlocale(category: i32, locale: *const i8) -> *mut i8;
+}
+
+pub unsafe fn initialize_locale() {
+    setlocale(LC_ALL, b"\0" as *const u8 as *const i8);
+}
+        "#,
+        &["setlocale(LC_ALL,"],
+        &[],
+    );
+}
+
+#[test]
 fn test_ctype_masks_use_ascii_classification() {
     run_test(
         r#"
