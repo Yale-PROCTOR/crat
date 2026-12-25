@@ -2794,6 +2794,29 @@ unsafe fn f() {
 }
 
 #[test]
+fn test_raw_mut_file_ptr_ptr() {
+    run_test(
+        r#"
+unsafe fn open_temp(out: *mut *mut FILE) {
+    *out = tmpfile();
+}
+unsafe fn f() {
+    let mut stream: *mut FILE = std::ptr::null_mut();
+    open_temp(&raw mut (stream));
+    fputc(42, stream);
+    fclose(stream);
+}"#,
+        &[
+            "open_temp(&raw mut",
+            "tempfile",
+            "crate::c_lib::rs_fputc",
+            "drop",
+        ],
+        &["FILE", "tmpfile", "fclose"],
+    );
+}
+
+#[test]
 fn test_unsupported_file_ptr_ptr() {
     run_test(
         r#"

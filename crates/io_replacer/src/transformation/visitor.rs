@@ -154,9 +154,12 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
 
     fn bound_expr_pot(&self, expr: &Expr) -> Option<Pot<'a>> {
         match &expr.kind {
-            ExprKind::AddrOf(BorrowKind::Ref, Mutability::Mut, e) => {
+            ExprKind::AddrOf(kind, Mutability::Mut, e) => {
                 let mut pot = self.bound_expr_pot(e)?;
-                pot.ty = self.type_arena.ref_(pot.ty);
+                pot.ty = match kind {
+                    BorrowKind::Ref => self.type_arena.ref_(pot.ty),
+                    BorrowKind::Raw => self.type_arena.ptr(pot.ty),
+                };
                 Some(pot)
             }
             ExprKind::Unary(UnOp::Deref, e) => {
@@ -182,7 +185,7 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
     fn bound_expr_origins(&self, expr: &Expr) -> Option<BitSet8<Origin>> {
         match &expr.kind {
             ExprKind::Index(e, _, _)
-            | ExprKind::AddrOf(BorrowKind::Ref, Mutability::Mut, e)
+            | ExprKind::AddrOf(_, Mutability::Mut, e)
             | ExprKind::Unary(UnOp::Deref, e) => self.bound_expr_origins(e),
             ExprKind::Paren(e) => self
                 .bound_origins(expr.span)
