@@ -3738,10 +3738,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn transform_ptr(&self, ptr: &mut Expr, hir_ptr: &hir::Expr<'tcx>, ctx: PtrCtx) -> PtrKind {
-        let allocator_root_expr = unwrap_addr_of_deref(unwrap_cast_and_paren(ptr)).clone();
         let e = unwrap_addr_of_deref_mut(unwrap_cast_and_paren_mut(ptr));
         let hir_e = hir_unwrap_addr_of_deref(hir_unwrap_cast(hir_ptr));
+        let typeck = self.tcx.typeck(hir_ptr.hir_id.owner);
+        let lhs_ty = typeck.expr_ty_adjusted(hir_ptr);
+        let rhs_ty = typeck.expr_ty(hir_unwrap_cast(hir_ptr));
+        if let PtrCtx::Rhs(PtrKind::Raw(m)) | PtrCtx::Deref(m) = ctx
+            && lhs_ty.is_raw_ptr()
+            && rhs_ty.is_integral()
+            && !self
+                .ptr_expr(e, hir_e)
+                .is_some_and(|pe| pe.is_zero() || pe.cast_int)
+        {
+            // An integer handle has no pointee. Keep its casts, including any width change.
+            return PtrKind::Raw(m);
+        }
 
+        let original_expr = e.clone();
         if let ExprKind::If(_, t, Some(f)) = &mut e.kind {
             let hir::ExprKind::If(_, hir_t, Some(hir_f)) = hir_e.kind else {
                 panic!("{}", pprust::expr_to_string(e));
@@ -3765,6 +3778,14 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 // if-else chain
                 self.transform_ptr(f, hir_f, ctx)
             };
+            if kind1 != kind2
+                && let PtrCtx::Deref(m) = ctx
+            {
+                // A dereference allows each arm to choose its own representation.
+                // Retry the original branches with a common raw pointer target.
+                *e = original_expr;
+                return self.transform_ptr(ptr, hir_ptr, PtrCtx::Rhs(PtrKind::Raw(m)));
+            }
             assert_eq!(kind1, kind2);
             return kind1;
         }
@@ -3779,7 +3800,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return self.transform_ptr(inner, hir_block.expr.unwrap(), ctx);
         }
 
-        if is_null_ptr_constructor(&allocator_root_expr) {
+        if is_null_ptr_constructor(&original_expr) {
             match ctx {
                 PtrCtx::Rhs(PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice) => {
                     *ptr = utils::expr!("panic!()");
@@ -3851,15 +3872,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         if let PtrCtx::Rhs(kind @ (PtrKind::OptBox | PtrKind::OptBoxedSlice)) = ctx {
-            let lhs_ty = self
-                .tcx
-                .typeck(hir_ptr.hir_id.owner)
-                .expr_ty_adjusted(hir_ptr);
             let lhs_inner_ty = unwrap_ptr_or_arr_from_mir_ty(lhs_ty, self.tcx)
                 .unwrap_or_else(|| panic!("{} {}", lhs_ty, pprust::expr_to_string(ptr)));
             if let Some(kind) = self.try_materialize_box_allocator_root(
                 ptr,
-                &allocator_root_expr,
+                &original_expr,
                 Some(hir_e),
                 kind,
                 lhs_inner_ty,
@@ -3869,9 +3886,6 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         let e = unwrap_addr_of_deref(unwrap_cast_and_paren(ptr));
-        let typeck = self.tcx.typeck(hir_ptr.hir_id.owner);
-        let lhs_ty = typeck.expr_ty_adjusted(hir_ptr);
-        let rhs_ty = typeck.expr_ty(hir_unwrap_cast(hir_ptr));
         if let PtrCtx::Rhs(
             kind @ (PtrKind::OptRef(_) | PtrKind::Slice(_) | PtrKind::SliceCursor(_)),
         ) = ctx
@@ -13374,15 +13388,55 @@ fn collect_raw_local_assignment_bindings(
         bindings: FxHashSet<HirId>,
     }
 
+    impl<'tcx> RawLocalBindingVisitor<'_, 'tcx> {
+        fn check_source(&mut self, id: HirId, rhs: &'tcx hir::Expr<'tcx>) {
+            let Some(kind) = self.ptr_kinds.get(&id) else { return };
+            if matches!(kind, PtrKind::Raw(_)) {
+                return;
+            }
+            let source = hir_unwrap_casts(rhs);
+            match source.kind {
+                hir::ExprKind::If(_, then, Some(otherwise)) => {
+                    self.check_source(id, then);
+                    self.check_source(id, otherwise);
+                }
+                hir::ExprKind::Block(
+                    hir::Block {
+                        expr: Some(tail), ..
+                    },
+                    _,
+                ) => {
+                    self.check_source(id, tail);
+                }
+                // Only shared borrows can point into a string literal.
+                hir::ExprKind::Lit(lit)
+                    if kind.is_mut() && matches!(lit.node, LitKind::ByteStr(..)) =>
+                {
+                    self.bindings.insert(id);
+                }
+                // Zero has a null rewrite. Other integer addresses cannot justify a borrow.
+                hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n == 0) => {}
+                _ if self.tcx.typeck(id.owner).expr_ty(source).is_integral() => {
+                    self.bindings.insert(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
     impl<'tcx> Visitor<'tcx> for RawLocalBindingVisitor<'_, 'tcx> {
         fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) -> Self::Result {
             if let hir::StmtKind::Let(let_stmt) = stmt.kind
                 && let hir::PatKind::Binding(_, hir_id, _, _) = let_stmt.pat.kind
                 && let Some(init) = let_stmt.init
                 && self.tcx.typeck(hir_id.owner).node_type(hir_id).is_raw_ptr()
-                && let Some(rhs_hir_id) =
-                    hir_casted_pointer_local_source(self.tcx, self.tcx.typeck(hir_id.owner), init)
             {
+                self.check_source(hir_id, init);
+                let Some(rhs_hir_id) =
+                    hir_casted_pointer_local_source(self.tcx, self.tcx.typeck(hir_id.owner), init)
+                else {
+                    return intravisit::walk_stmt(self, stmt);
+                };
                 if self
                     .ptr_kinds
                     .get(&hir_id)
@@ -13409,11 +13463,14 @@ fn collect_raw_local_assignment_bindings(
             if let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind
                 && let hir::ExprKind::Path(hir::QPath::Resolved(_, lhs_path)) = lhs.kind
                 && let Res::Local(lhs_hir_id) = lhs_path.res
-                && let hir::ExprKind::Path(hir::QPath::Resolved(_, rhs_path)) = rhs.kind
-                && let Res::Local(rhs_hir_id) = rhs_path.res
-                && matches!(self.ptr_kinds.get(&rhs_hir_id), Some(PtrKind::Raw(_)))
             {
-                self.bindings.insert(lhs_hir_id);
+                self.check_source(lhs_hir_id, rhs);
+                if let hir::ExprKind::Path(hir::QPath::Resolved(_, rhs_path)) = rhs.kind
+                    && let Res::Local(rhs_hir_id) = rhs_path.res
+                    && matches!(self.ptr_kinds.get(&rhs_hir_id), Some(PtrKind::Raw(_)))
+                {
+                    self.bindings.insert(lhs_hir_id);
+                }
             }
             if let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind
                 && let Some(lhs_hir_id) = hir_deref_addr_of_local(lhs)

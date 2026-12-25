@@ -7584,6 +7584,101 @@ pub unsafe extern "C" fn foo() -> libc::c_int {
     );
 }
 
+#[test]
+fn test_mixed_pointer_conditional_deref() {
+    run_test(
+        r#"
+static mut CURRENT: *mut i32 = 0 as *mut i32;
+static mut DEFAULT: i32 = 0;
+pub unsafe fn set() {
+    *if !CURRENT.is_null() { CURRENT } else { &mut DEFAULT as *mut i32 } = 1;
+}
+"#,
+        &["&raw mut (DEFAULT)"],
+        &["Some(&mut DEFAULT)", ".unwrap()"],
+    );
+}
+
+#[test]
+fn test_matching_pointer_conditional_deref_preserves_borrows() {
+    run_test(
+        r#"
+pub unsafe fn set(cond: bool) {
+    let mut x = 0;
+    let mut y = 0;
+    *if cond { &mut x as *mut i32 } else { &mut y as *mut i32 } = 1;
+}
+"#,
+        &["Some(&mut x)", "Some(&mut y)", ".unwrap()"],
+        &["&raw"],
+    );
+}
+
+#[test]
+fn test_byte_string_assignment_keeps_mutable_pointer_raw() {
+    run_test(
+        r#"
+extern "C" { fn lookup() -> *mut u8; }
+pub unsafe fn first() -> u8 {
+    let mut p: *mut u8 = lookup();
+    if p.is_null() {
+        p = b"default\0" as *const u8 as *mut u8;
+    } else {
+        *p = 42;
+    }
+    return *p;
+}
+"#,
+        &["let mut p: *mut u8", "p.is_null()", "default"],
+        &[".first_mut()", ".as_mut()"],
+    );
+}
+
+#[test]
+fn test_byte_string_preserves_shared_borrow() {
+    run_test(
+        r#"
+pub unsafe fn first() -> u8 {
+    let p: *const u8 = b"default\0" as *const u8;
+    return *p;
+}
+"#,
+        &[".first()"],
+        &["*const u8"],
+    );
+}
+
+#[test]
+fn test_integer_address_assignment_keeps_pointer_raw() {
+    run_test(
+        r#"
+pub unsafe fn fetch(word: *const i64) -> i64 {
+    let mut pc: *mut i64 = 0 as *mut i64;
+    pc = *word as *mut i64;
+    if pc.is_null() { return 0; }
+    return *pc.offset(1);
+}
+"#,
+        &["let mut pc: *mut i64", "pc.offset(1)"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn test_integer_address_conditional_initializer_keeps_pointer_raw() {
+    run_test(
+        r#"
+pub unsafe fn read(addr: usize) -> u8 {
+    let p: *const u8 = if addr == 0 { 0 as *const u8 } else { addr as *const u8 };
+    if p.is_null() { return 0; }
+    return *p;
+}
+"#,
+        &["p: *const u8", "addr as *const u8", "null()"],
+        &[".as_ref()"],
+    );
+}
+
 /// Block-wrapped pointer expression: `p = { &mut x }`.
 /// Exercises the `ExprKind::Block` branch in `transform_ptr` — the inner
 /// expression is recursively transformed.
@@ -7601,6 +7696,33 @@ pub unsafe extern "C" fn foo() -> libc::c_int {
 "#,
         &["let mut p: &mut i32", "Some(&mut"],
         &["*mut"],
+    );
+}
+
+#[test]
+fn test_integer_to_raw_pointer_args() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn send_handle(arg: *mut c_void);
+    fn read_addr(arg: *const c_void);
+}
+pub unsafe fn forward(fd: i32, word: *const i64) {
+    send_handle(fd as isize as *mut c_void);
+    send_handle((if fd < 0 { 1 } else { fd }) as isize as *mut c_void);
+    read_addr(*word as *mut i8 as *const c_void);
+    read_addr(1usize as *const c_void);
+    send_handle(0 as *mut c_void);
+}
+"#,
+        &[
+            "fd as isize as *mut",
+            "as *mut i8 as *const",
+            "1usize as *const",
+            "null_mut()",
+        ],
+        &[],
     );
 }
 
