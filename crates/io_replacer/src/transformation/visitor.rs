@@ -40,7 +40,6 @@ pub(super) struct TransformVisitor<'tcx, 'a, 'b> {
     pub(super) type_arena: &'a TypeArena<'a>,
     pub(super) analysis_res: &'a file_analysis::AnalysisResult<'a>,
     pub(super) hir: &'a HirCtx,
-    pub(super) config: super::Config,
 
     pub(super) error_returning_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
     pub(super) error_taking_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
@@ -1121,7 +1120,6 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                                             &args[1],
                                             &args[2..],
                                             fprintf::FprintfCtx {
-                                                wide: false,
                                                 retval_used: true,
                                                 ic: IndicatorCheck::default(),
                                             },
@@ -1137,16 +1135,12 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let stream = TypedExpr::new(&args[0], ty);
                             let retval_used = self.hir.retval_used_spans.contains(&expr_span);
                             let ic = self.indicator_check(&args[0]);
-                            let ctx = fprintf::FprintfCtx {
-                                wide: false,
-                                retval_used,
-                                ic,
-                            };
+                            let ctx = fprintf::FprintfCtx { retval_used, ic };
                             let new_expr =
                                 self.transform_fprintf(&stream, &args[1], &args[2..], ctx);
                             self.replace_expr(expr, new_expr);
                         }
-                        "printf" => {
+                        "printf" | "wprintf" => {
                             if self.is_stdout_unsupported {
                                 let reasons = self.stdout_unsuppoted_reasons();
                                 self.unsupported_reasons.push(reasons);
@@ -1155,29 +1149,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let stream = StdExpr::stdout();
                             let retval_used = self.hir.retval_used_spans.contains(&expr_span);
                             let ic = self.indicator_check_std("stdout");
-                            let ctx = fprintf::FprintfCtx {
-                                wide: false,
-                                retval_used,
-                                ic,
-                            };
-                            let new_expr =
-                                self.transform_fprintf(&stream, &args[0], &args[1..], ctx);
-                            self.replace_expr(expr, new_expr);
-                        }
-                        "wprintf" => {
-                            if self.is_stdout_unsupported {
-                                let reasons = self.stdout_unsuppoted_reasons();
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            let stream = StdExpr::stdout();
-                            let retval_used = self.hir.retval_used_spans.contains(&expr_span);
-                            let ic = self.indicator_check_std("stdout");
-                            let ctx = fprintf::FprintfCtx {
-                                wide: true,
-                                retval_used,
-                                ic,
-                            };
+                            let ctx = fprintf::FprintfCtx { retval_used, ic };
                             let new_expr =
                                 self.transform_fprintf(&stream, &args[0], &args[1..], ctx);
                             self.replace_expr(expr, new_expr);

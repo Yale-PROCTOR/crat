@@ -2,14 +2,9 @@ use lazy_static::lazy_static;
 use utils::compilation;
 
 fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
-    run_test_with_config(s, super::Config::default(), includes, excludes)
-}
-
-fn run_test_with_config(s: &str, config: super::Config, includes: &[&str], excludes: &[&str]) {
     let mut code = PREAMBLE.to_string();
     code.push_str(s);
-    let res =
-        compilation::run_compiler_on_str(&code, |tcx| super::replace_io(config, tcx)).unwrap();
+    let res = compilation::run_compiler_on_str(&code, super::replace_io).unwrap();
     assert_eq!(
         res.dependencies.proctor_libc.get(),
         res.code.contains("::proctor_libc::")
@@ -724,14 +719,20 @@ unsafe fn f(mut entry: Entry) {
         entry.value,
     );
 }"#,
-        &["std::ffi::CStr::from_ptr((entry).key as _)", "write!"],
-        &["printf"],
+        &[
+            "std::ffi::CStr::from_ptr((entry).key",
+            ".to_bytes_with_nul()",
+            "::proctor_libc::printf",
+            "Argument::String",
+            "Argument::Int",
+        ],
+        &[".to_str()", "write!"],
     );
 }
 
 #[test]
-fn test_printf_assume_to_str_ok_local_array_string() {
-    run_test_with_config(
+fn test_printf_local_array_string() {
+    run_test(
         r#"
 unsafe fn f() {
     let mut buf: [libc::c_char; 10] = [0; 10];
@@ -740,22 +741,19 @@ unsafe fn f() {
         buf.as_mut_ptr(),
     );
 }"#,
-        super::Config {
-            assume_to_str_ok: true,
-        },
+        &["::proctor_libc::printf(", "Argument::String(&(buf))"],
         &[
-            "std::ffi::CStr::from_bytes_until_nul",
-            "bytemuck::cast_slice",
-            ".to_str().unwrap()",
+            "std::ffi::CStr::from_ptr",
+            ".to_str()",
             "write!",
+            "mod c_lib",
         ],
-        &["std::ffi::CStr::from_ptr", "printf"],
     );
 }
 
 #[test]
-fn test_fprintf_assume_to_str_ok_local_array_string() {
-    run_test_with_config(
+fn test_fprintf_local_array_string() {
+    run_test(
         r#"
 unsafe fn f(stream: *mut FILE) {
     let mut buf: [libc::c_char; 10] = [0; 10];
@@ -765,16 +763,144 @@ unsafe fn f(stream: *mut FILE) {
         buf.as_mut_ptr(),
     );
 }"#,
-        super::Config {
-            assume_to_str_ok: true,
-        },
+        &["::proctor_libc::fprintf(", "Argument::String(&(buf))"],
         &[
-            "std::ffi::CStr::from_bytes_until_nul",
-            "bytemuck::cast_slice",
-            ".to_str().unwrap()",
+            "std::ffi::CStr::from_ptr",
+            ".to_str()",
             "write!",
+            "mod c_lib",
         ],
-        &["std::ffi::CStr::from_ptr", "fprintf"],
+    );
+}
+
+#[test]
+fn test_printf_non_utf8_string_and_integer_result() {
+    run_test(
+        r#"
+unsafe fn f() -> i32 {
+    printf(b"%s %u\0" as *const u8 as *const i8, b"\xff\0" as *const u8 as *const i8, 3u32)
+}"#,
+        &[
+            "::proctor_libc::printf(",
+            "Argument::String",
+            r#"b"\xff\0""#,
+            "Argument::UInt",
+            ".0",
+        ],
+        &[".to_str()", ".to_string()", "write!", "from_utf8"],
+    );
+}
+
+#[test]
+fn test_fprintf_static_string_format_with_error_indicator() {
+    run_test(
+        r#"
+static mut FORMAT: *const i8 = b"%s\0" as *const u8 as *const i8;
+unsafe fn f(mut stream: *mut FILE, s: *const i8) -> i32 {
+    let n = fprintf(stream, FORMAT, s);
+    if ferror(stream) != 0 { return -1; }
+    n
+}"#,
+        &[
+            "::proctor_libc::fprintf(",
+            "Argument::String",
+            ".to_bytes_with_nul()",
+            "___status.is_err()",
+        ],
+        &[".to_str()", ".to_string()", "write!", "ferror("],
+    );
+}
+
+#[test]
+fn test_printf_literal_percent_and_numbers_stay_in_rust() {
+    run_test(
+        r#"
+unsafe fn f(n: i32) {
+    printf(b"%%s %%ls %d\n\0" as *const u8 as *const i8, n);
+}"#,
+        &["write!", "%s %ls {}"],
+        &["proctor_libc", "CStr", ".to_str()"],
+    );
+}
+
+#[test]
+fn test_fprintf_mixed_wide_and_byte_strings_keeps_stream_native() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, s: *const i8, w: *const wchar_t) {
+    fprintf(stream, b"%s %ls\0" as *const u8 as *const i8, s, w);
+    fclose(stream);
+}"#,
+        &["FILE", "fprintf(stream", "fclose(stream)"],
+        &["proctor_libc", ".to_str()", "write!"],
+    );
+}
+
+#[test]
+fn test_printf_positional_wide_string_stays_native() {
+    run_test(
+        r#"
+unsafe fn f(s: *const wchar_t) {
+    printf(b"%1$10ls\0" as *const u8 as *const i8, s);
+}"#,
+        &["printf("],
+        &["proctor_libc", "write!"],
+    );
+}
+
+#[test]
+fn test_wprintf_wide_string_preserves_character_count() {
+    run_test(
+        r#"
+unsafe fn f(s: *const wchar_t) -> i32 {
+    wprintf(
+        (*::std::mem::transmute::<&[u8; 16], &[i32; 4]>(b"%\0\0\0l\0\0\0s\0\0\0\0\0\0\0")).as_ptr(),
+        s,
+    )
+}"#,
+        &["wprintf("],
+        &["proctor_libc", "write!"],
+    );
+}
+
+#[test]
+fn test_wprintf_narrow_string_keeps_locale_conversion_native() {
+    run_test(
+        r#"
+unsafe fn f(s: *const i8) {
+    wprintf(
+        (*::std::mem::transmute::<&[u8; 12], &[i32; 3]>(b"%\0\0\0s\0\0\0\0\0\0\0")).as_ptr(),
+        s,
+    );
+}"#,
+        &["wprintf("],
+        &["proctor_libc", ".to_str()", "write!"],
+    );
+}
+
+#[test]
+fn test_wprintf_dynamic_format_stays_native() {
+    run_test(
+        r#"
+unsafe fn f(fmt: *const wchar_t, s: *const i8) -> i32 {
+    wprintf(fmt, s)
+}"#,
+        &["wprintf(fmt, s)"],
+        &["proctor_libc", "write!"],
+    );
+}
+
+#[test]
+fn test_fwprintf_keeps_the_stream_native() {
+    run_test(
+        r#"
+extern "C" { fn fwprintf(stream: *mut FILE, fmt: *const wchar_t, ...) -> i32; }
+unsafe fn f(mut stream: *mut FILE, fmt: *const wchar_t, s: *const i8) {
+    fwprintf(stream, fmt, s);
+    fclose(stream);
+}"#,
+        &["fwprintf(stream, fmt, s)", "fclose(stream)"],
+        &["proctor_libc", "write!"],
     );
 }
 

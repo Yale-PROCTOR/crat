@@ -103,10 +103,6 @@ struct Args {
     #[arg(long, help = "File to write transformed function paths to")]
     outparam_transformed_fns_file: Option<PathBuf>,
 
-    // IO
-    #[arg(long, help = "Assume that to_str from CStr always succeeds")]
-    io_assume_to_str_ok: bool,
-
     // Unexpand
     #[arg(
         long,
@@ -234,8 +230,6 @@ struct Config {
     r#union: union_replacer::Config,
     #[serde(default)]
     outparam: outparam_replacer::Config,
-    #[serde(default)]
-    io: io_replacer::Config,
     #[serde(default)]
     interface: interface_fixer::Config,
     #[serde(default)]
@@ -401,8 +395,6 @@ fn main() {
     if args.points_to_file.is_some() {
         config.outparam.points_to_file = args.points_to_file;
     }
-
-    config.io.assume_to_str_ok |= args.io_assume_to_str_ok;
 
     config.unexpand.use_print |= args.unexpand_use_print;
 
@@ -615,9 +607,7 @@ fn main() {
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Io => {
-                let res =
-                    run_compiler_on_path(&file, |tcx| io_replacer::replace_io(config.io, tcx))
-                        .unwrap();
+                let res = run_compiler_on_path(&file, io_replacer::replace_io).unwrap();
                 if res.dependencies.proctor_libc.get() {
                     utils::dependency::ensure_crates_io_dependency(
                         &dir.join("Cargo.toml"),

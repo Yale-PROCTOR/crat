@@ -682,7 +682,6 @@ version = "0.1.0"
 dependencies = [
  "etrace",
  "lazy_static",
- "serde",
  "tracing",
  "typed-arena",
  "utils",

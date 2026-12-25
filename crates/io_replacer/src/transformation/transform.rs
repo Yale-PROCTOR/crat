@@ -16,7 +16,6 @@ use rustc_middle::{
     ty::{TyCtxt, TyKind},
 };
 use rustc_span::{Span, def_id::LocalDefId};
-use serde::Deserialize;
 use typed_arena::Arena;
 use utils::{bit_set::BitSet16, file::api_list::Permission};
 
@@ -27,11 +26,6 @@ use super::{
     stream_ty::*,
     visitor::{Parameter, TransformVisitor},
 };
-
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
-pub struct Config {
-    pub assume_to_str_ok: bool,
-}
 
 #[derive(Debug)]
 pub struct TransformationResult {
@@ -51,7 +45,7 @@ pub struct Dependencies {
     pub xj_scanf: Cell<bool>,
 }
 
-pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
+pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
     let mut krate = utils::ast::expanded_ast(tcx);
 
     // collect information from HIR
@@ -61,9 +55,10 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut hir_visitor);
     let mut hir_ctx = hir_visitor.ctx;
+    super::fprintf::collect_formats(&krate, tcx, &mut hir_ctx);
 
     let arena = Arena::new();
-    let analysis_res = file_analysis::analyze(&arena, tcx, &krate, &hir_ctx.native_variadic);
+    let analysis_res = file_analysis::analyze(&arena, tcx, &hir_ctx.native_variadic);
 
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -490,7 +485,6 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         type_arena: &type_arena,
         analysis_res: &analysis_res,
         hir: &hir_ctx,
-        config,
 
         error_returning_fns: &error_returning_fns,
         error_taking_fns: &error_taking_fns,

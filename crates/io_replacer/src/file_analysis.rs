@@ -1,6 +1,5 @@
 use etrace::some_or;
 use rustc_abi::{FIRST_VARIANT, FieldIdx};
-use rustc_ast::visit::Visitor as _;
 use rustc_data_structures::graph::{DirectedGraph, Successors, scc::Sccs};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
@@ -24,7 +23,7 @@ use rustc_middle::{
     },
     ty::{Ty, TyCtxt, TyKind, adjustment::PointerCoercion},
 };
-use rustc_span::{Span, Symbol, source_map::Spanned};
+use rustc_span::{Span, source_map::Spanned};
 use typed_arena::Arena;
 use utils::{
     bit_set::{BitSet8, BitSet16},
@@ -34,7 +33,6 @@ use utils::{
 
 use super::{
     error_analysis::{self, ErrorPropagation, ExprLoc, Indicator},
-    likely_lit::LikelyLit,
     mir_loc::MirLoc,
 };
 
@@ -45,7 +43,6 @@ pub(super) struct AnalysisResult<'a> {
     pub(super) permissions: IndexVec<LocId, BitSet8<Permission>>,
     pub(super) origins: IndexVec<LocId, BitSet8<Origin>>,
     pub(super) unsupported: UnsupportedLocs,
-    pub(super) static_span_to_lit: FxHashMap<Span, Symbol>,
     pub(super) defined_apis: FxHashSet<LocalDefId>,
     pub(super) fn_ptrs: FxHashSet<LocalDefId>,
     pub(super) tracking_fns: FxHashMap<LocalDefId, FxHashSet<(&'a ExprLoc, Indicator)>>,
@@ -71,14 +68,9 @@ pub struct Statistics {
 pub(super) fn analyze<'a>(
     arena: &'a Arena<ExprLoc>,
     tcx: TyCtxt<'_>,
-    krate: &rustc_ast::Crate,
     native_variadic: &FxHashSet<Span>,
 ) -> AnalysisResult<'a> {
     let start = std::time::Instant::now();
-    let mut ast_visitor = AstVisitor::default();
-    ast_visitor.visit_crate(krate);
-    let static_span_to_lit = ast_visitor.static_span_to_lit;
-
     let error_analysis = error_analysis::analyze(arena, tcx);
     let error_analysis_time = start.elapsed().as_millis();
 
@@ -377,7 +369,6 @@ pub(super) fn analyze<'a>(
         permissions,
         origins,
         unsupported,
-        static_span_to_lit,
         defined_apis,
         fn_ptrs,
         tracking_fns,
@@ -1194,30 +1185,6 @@ impl UnsupportedLocs {
     #[inline]
     pub(super) fn get_reasons(&self, loc: LocId) -> BitSet16<UnsupportedReason> {
         self.reasons[&self.loc_to_root[&loc]]
-    }
-}
-
-#[derive(Default)]
-struct AstVisitor {
-    /// static ident span to its literal
-    static_span_to_lit: FxHashMap<Span, Symbol>,
-}
-
-impl rustc_ast::visit::Visitor<'_> for AstVisitor {
-    fn visit_item(&mut self, item: &rustc_ast::Item) {
-        rustc_ast::visit::walk_item(self, item);
-
-        let rustc_ast::ItemKind::Static(box rustc_ast::StaticItem {
-            ident,
-            expr: Some(expr),
-            ..
-        }) = &item.kind
-        else {
-            return;
-        };
-        if let LikelyLit::Lit(lit) = LikelyLit::from_expr(expr) {
-            self.static_span_to_lit.insert(ident.span, lit);
-        }
     }
 }
 

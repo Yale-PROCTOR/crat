@@ -1,15 +1,21 @@
 use std::{fmt::Write as _, ops::Deref};
 
-use rustc_ast::*;
+use rustc_ast::{visit::Visitor, *};
 use rustc_ast_pretty::pprust;
+use rustc_hash::FxHashMap;
 use rustc_hir as hir;
 use rustc_middle::ty::{IntTy, TyCtxt, TyKind, UintTy};
+use rustc_span::{Span, Symbol};
 use utils::{
     expr,
-    file::fprintf::{self, Conversion, FlagChar, Width},
+    file::{
+        api_list,
+        fprintf::{self, Conversion, ConversionSpec, LengthMod, Width},
+    },
 };
 
 use super::{
+    hir_ctx::HirCtx,
     likely_lit::LikelyLit,
     stream_ty::*,
     visitor::{IndicatorCheck, TransformVisitor},
@@ -20,10 +26,12 @@ pub(super) fn needs_native_printf<'tcx>(
     name: &str,
     args: &[hir::Expr<'tcx>],
 ) -> bool {
-    if name.starts_with('v') {
-        return true;
-    }
-    let index = usize::from(name == "fprintf");
+    let index = match name {
+        "printf" => 0,
+        "fprintf" => 1,
+        "vprintf" | "vfprintf" | "fwprintf" | "vfwprintf" | "vwprintf" => return true,
+        _ => return false,
+    };
     let Some(fmt) = args.get(index) else { return true };
     let typeck = tcx.typeck(fmt.hir_id.owner);
     // An interpreter can pass its entire argument stack as machine words.
@@ -45,6 +53,149 @@ pub(super) fn needs_native_printf<'tcx>(
     })
 }
 
+#[derive(Debug)]
+pub(super) enum PrintfFormat {
+    Rust(Vec<u8>),
+    Bytes(Vec<ConversionSpec>),
+}
+
+// Decide before stream analysis so calls requiring native wide-character
+// conversion keep their FILE and all other operations on that stream native.
+pub(super) fn collect_formats(krate: &Crate, tcx: TyCtxt<'_>, hir: &mut HirCtx) {
+    let mut visitor = FormatVisitor {
+        tcx,
+        hir,
+        statics: FxHashMap::default(),
+        calls: vec![],
+    };
+    visitor.visit_crate(krate);
+    let FormatVisitor { statics, calls, .. } = visitor;
+    for (span, fmt, wide, arity) in calls {
+        let literal = match LikelyLit::from_expr(fmt) {
+            LikelyLit::Lit(lit) => Some(lit),
+            LikelyLit::Path(span) => hir
+                .bound_span_to_loc
+                .get(&span)
+                .and_then(|loc| hir.loc_to_binding_span.get(loc))
+                .and_then(|span| statics.get(span))
+                .copied(),
+            _ => None,
+        };
+        let retval_used = hir.retval_used_spans.contains(&span);
+        let format = match literal {
+            Some(lit) => PrintfFormat::parse(lit, wide, arity, retval_used),
+            None if wide => None,
+            None => continue,
+        };
+        if let Some(format) = format {
+            hir.printf_formats.insert(fmt.span, format);
+        } else {
+            hir.native_variadic.insert(span);
+        }
+    }
+}
+
+impl PrintfFormat {
+    fn parse(lit: Symbol, wide: bool, arity: usize, retval_used: bool) -> Option<Self> {
+        let mut buf = utils::unescape_byte_str(lit.as_str());
+        if wide {
+            buf = buf
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .take_while(|&ch| ch != 0)
+                .map(|ch| u8::try_from(ch).ok().filter(u8::is_ascii))
+                .collect::<Option<_>>()?;
+        } else if let Some(end) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(end);
+        }
+        if !wide && needs_wide_conversion(&buf) {
+            return None;
+        }
+        if buf.contains(&b'$') {
+            return (!wide).then(|| Self::Bytes(vec![]));
+        }
+        let specs = fprintf::parse_specs(&buf);
+        // wprintf returns a character count. A UTF-8 byte count can differ for %ls.
+        let wide_string = wide && !retval_used;
+        let simple = std::str::from_utf8(&buf).is_ok()
+            && specs.iter().all(|spec| {
+                (matches!(
+                    spec.conversion,
+                    Conversion::Int | Conversion::Unsigned | Conversion::Percent
+                ) || (wide_string
+                    && spec.conversion == Conversion::Str
+                    && spec.length == Some(LengthMod::Long)))
+                    && spec.flags.is_empty()
+                    && spec.width.is_none()
+                    && spec.precision.is_none()
+            })
+            && arity
+                == specs
+                    .iter()
+                    .filter(|spec| spec.conversion != Conversion::Percent)
+                    .count();
+        if simple {
+            Some(Self::Rust(buf))
+        } else if wide {
+            None
+        } else {
+            Some(Self::Bytes(specs))
+        }
+    }
+}
+
+// Check even positional formats, which the static spec parser cannot consume.
+fn needs_wide_conversion(buf: &[u8]) -> bool {
+    let mut bytes = buf.iter().copied();
+    while bytes.any(|b| b == b'%') {
+        match bytes.find(|b| *b == b'%' || b.is_ascii_alphabetic()) {
+            Some(b'C' | b'S') => return true,
+            Some(b'l') if matches!(bytes.next(), Some(b'c' | b's')) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+struct FormatVisitor<'a, 'tcx, 'ast> {
+    tcx: TyCtxt<'tcx>,
+    hir: &'a HirCtx,
+    statics: FxHashMap<Span, Symbol>,
+    calls: Vec<(Span, &'ast Expr, bool, usize)>,
+}
+
+impl<'ast> Visitor<'ast> for FormatVisitor<'_, '_, 'ast> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        visit::walk_item(self, item);
+        if let ItemKind::Static(box StaticItem {
+            ident,
+            expr: Some(expr),
+            ..
+        }) = &item.kind
+            && let LikelyLit::Lit(lit) = LikelyLit::from_expr(expr)
+        {
+            self.statics.insert(ident.span, lit);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        visit::walk_expr(self, expr);
+        let ExprKind::Call(_, args) = &expr.kind else { return };
+        let Some(id) = self.hir.call_span_to_callee_id.get(&expr.span) else { return };
+        let Some(symbol) = utils::ir::def_id_to_symbol(*id, self.tcx) else { return };
+        let name = api_list::normalize_api_name(symbol.as_str());
+        if matches!(name, "printf" | "fprintf" | "wprintf")
+            && !self.hir.native_variadic.contains(&expr.span)
+        {
+            let index = usize::from(name == "fprintf");
+            if let Some(fmt) = args.get(index) {
+                self.calls
+                    .push((expr.span, fmt, name == "wprintf", args.len() - index - 1));
+            }
+        }
+    }
+}
+
 impl TransformVisitor<'_, '_, '_> {
     pub(super) fn transform_fprintf<S: StreamExpr, E: Deref<Target = Expr>>(
         &self,
@@ -53,57 +204,13 @@ impl TransformVisitor<'_, '_, '_> {
         args: &[E],
         ctx: FprintfCtx<'_>,
     ) -> Expr {
-        let literal = match LikelyLit::from_expr(fmt) {
-            LikelyLit::Lit(lit) => Some(lit),
-            LikelyLit::Path(span) => self
-                .hir
-                .bound_span_to_loc
-                .get(&span)
-                .and_then(|loc| self.hir.loc_to_binding_span.get(loc))
-                .and_then(|span| self.analysis_res.static_span_to_lit.get(span))
-                .copied(),
-            _ => None,
+        let specs = match self.hir.printf_formats.get(&fmt.span) {
+            Some(PrintfFormat::Rust(buf)) => {
+                return self.transform_fprintf_lit(stream, buf, args, ctx);
+            }
+            Some(PrintfFormat::Bytes(specs)) => specs.as_slice(),
+            None => &[],
         };
-        let mut specs = vec![];
-        if let Some(lit) = literal {
-            let buf = utils::unescape_byte_str(lit.as_str());
-            if ctx.wide {
-                let buf = buf
-                    .chunks_exact(4)
-                    .map(|c| {
-                        u32::from_le_bytes(c.try_into().unwrap())
-                            .try_into()
-                            .unwrap()
-                    })
-                    .collect::<Vec<_>>();
-                return self.transform_fprintf_lit(stream, &buf, args, ctx);
-            }
-            let buf = buf.split(|b| *b == 0).next().unwrap();
-            if !buf.contains(&b'$') {
-                specs = fprintf::parse_specs(buf);
-                if std::str::from_utf8(buf).is_ok()
-                    && specs.iter().all(|spec| {
-                        matches!(
-                            spec.conversion,
-                            Conversion::Int
-                                | Conversion::Unsigned
-                                | Conversion::Str
-                                | Conversion::Percent
-                        ) && spec.flags.is_empty()
-                            && spec.width.is_none()
-                            && spec.precision.is_none()
-                    })
-                    && args.len()
-                        == specs
-                            .iter()
-                            .filter(|spec| spec.conversion != Conversion::Percent)
-                            .count()
-                {
-                    return self.transform_fprintf_lit(stream, buf, args, ctx);
-                }
-            }
-        }
-
         let mut conversions = vec![];
         for spec in specs {
             if spec.width == Some(Width::Asterisk) {
@@ -203,53 +310,25 @@ impl TransformVisitor<'_, '_, '_> {
         args: &[E],
         ctx: FprintfCtx<'_>,
     ) -> Expr {
-        let rsfmt = to_rust_format(buf);
-        assert!(args.len() >= rsfmt.casts.len());
+        let mut format = String::new();
         let mut new_args = String::new();
-        let mut width_args = String::new();
-        for (i, (arg, cast)) in args.iter().zip(rsfmt.casts).enumerate() {
-            let width_arg_idx =
-                rsfmt
-                    .width_args
-                    .iter()
-                    .enumerate()
-                    .find_map(|(width_arg_idx, arg_idx)| {
-                        if *arg_idx == i {
-                            Some(width_arg_idx)
-                        } else {
-                            None
-                        }
-                    });
-            let args = if let Some(width_arg_idx) = width_arg_idx {
-                write!(width_args, "width{width_arg_idx} = ").unwrap();
-                &mut width_args
-            } else {
-                &mut new_args
-            };
-            let arg_str = pprust::expr_to_string(arg);
+        let mut args = args.iter();
+        let mut remaining = buf;
+        loop {
+            let part = fprintf::parse_format(remaining);
+            utils::format_rust_str_from_bytes(&mut format, part.prefix).unwrap();
+            let Some(spec) = part.conversion_spec else { break };
+            remaining = part.remaining.unwrap();
+            if spec.conversion == Conversion::Percent {
+                format.push('%');
+                continue;
+            }
+            format.push_str("{}");
+            let arg_str = pprust::expr_to_string(args.next().unwrap());
+            let cast = spec.conversion.ty(spec.length).unwrap();
             match cast {
-                "&str" => {
-                    if self.config.assume_to_str_ok {
-                        let arg = self.cstr_to_str_expr(arg);
-                        write!(args, "{arg}, ").unwrap();
-                    } else {
-                        let cstr = self.cstr_expr(arg);
-                        write!(
-                            args,
-                            "{{
-    let ___s = {cstr};
-    if let Ok(___s) = ___s.to_str() {{
-        ___s.to_string()
-    }} else {{
-        ___s.to_bytes().iter().map(|&_b| _b as char).collect()
-    }}
-}}, "
-                        )
-                        .unwrap();
-                    }
-                }
                 "String" => write!(
-                    args,
+                    new_args,
                     "{{
     let mut p: *const u8 = {arg_str} as _;
     let mut s: String = String::new();
@@ -265,7 +344,7 @@ impl TransformVisitor<'_, '_, '_> {
 }}, "
                 )
                 .unwrap(),
-                _ => write!(args, "({arg_str}) as {cast}, ").unwrap(),
+                _ => write!(new_args, "({arg_str}) as {cast}, ").unwrap(),
             }
         }
         let stream_str = stream.borrow_for(StreamTrait::Write);
@@ -273,7 +352,7 @@ impl TransformVisitor<'_, '_, '_> {
             expr!(
                 "{{
     use std::io::Write;
-    let string_to_print = std::fmt::format(format_args!(\"{}\", {}{}));
+    let string_to_print = std::fmt::format(format_args!(\"{}\", {}));
     match write!({}, \"{{}}\", string_to_print) {{
         Ok(_) => string_to_print.len() as i32,
         Err(_) => {{
@@ -282,9 +361,8 @@ impl TransformVisitor<'_, '_, '_> {
         }}
     }}
 }}",
-                rsfmt.format,
+                format,
                 new_args,
-                width_args,
                 stream_str,
                 self.error_handling_no_eof(ctx.ic, stream),
             )
@@ -292,7 +370,7 @@ impl TransformVisitor<'_, '_, '_> {
             expr!(
                 "{{
     use std::io::Write;
-    match write!({}, \"{}\", {}{}) {{
+    match write!({}, \"{}\", {}) {{
         Ok(_) => {{}}
         Err(_) => {{
             {}
@@ -300,9 +378,8 @@ impl TransformVisitor<'_, '_, '_> {
     }}
 }}",
                 stream_str,
-                rsfmt.format,
+                format,
                 new_args,
-                width_args,
                 self.error_handling_no_eof(ctx.ic, stream),
             )
         }
@@ -311,105 +388,6 @@ impl TransformVisitor<'_, '_, '_> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FprintfCtx<'a> {
-    pub(super) wide: bool,
     pub(super) retval_used: bool,
     pub(super) ic: IndicatorCheck<'a>,
-}
-
-#[derive(Debug)]
-pub(super) struct RustFormat {
-    pub(super) format: String,
-    pub(super) casts: Vec<&'static str>,
-    pub(super) width_args: Vec<usize>,
-}
-
-pub(super) fn to_rust_format(mut remaining: &[u8]) -> RustFormat {
-    let mut format = String::new();
-    let mut casts = vec![];
-    let mut width_count = 0;
-    let mut width_args = vec![];
-    loop {
-        let res = fprintf::parse_format(remaining);
-        utils::format_rust_str_from_bytes(&mut format, res.prefix).unwrap();
-        if let Some(cs) = res.conversion_spec {
-            let mut fmt = String::new();
-            let mut conv = String::new();
-            let mut minus = false;
-            for flag in cs.flags {
-                match flag {
-                    FlagChar::Apostrophe => todo!(),
-                    FlagChar::Minus => minus = true,
-                    FlagChar::Plus => fmt.push('+'),
-                    FlagChar::Space => todo!(),
-                    FlagChar::Hash => fmt.push('#'),
-                    FlagChar::Zero => fmt.push('0'),
-                }
-            }
-            if let Some(width) = cs.width {
-                if minus {
-                    fmt.insert(0, '<');
-                } else {
-                    fmt.insert(0, '>');
-                }
-                match width {
-                    Width::Asterisk => {
-                        write!(fmt, "width{width_count}$").unwrap();
-                        width_count += 1;
-                        width_args.push(casts.len());
-                        casts.push("usize");
-                    }
-                    Width::Decimal(n) => fmt.push_str(&n.to_string()),
-                }
-            }
-            if let Some(precision) = cs.precision {
-                fmt.push('.');
-                match precision {
-                    Width::Asterisk => {
-                        fmt.push('*');
-                        casts.push("usize");
-                    }
-                    Width::Decimal(n) => fmt.push_str(&n.to_string()),
-                }
-            }
-            match cs.conversion {
-                Conversion::Int | Conversion::Unsigned | Conversion::Char | Conversion::Str => {}
-                Conversion::Octal => fmt.push('o'),
-                Conversion::Hexadecimal => fmt.push('x'),
-                Conversion::HexadecimalUpper => fmt.push('X'),
-                Conversion::Double => {
-                    if cs.precision.is_none() {
-                        fmt.push_str(".6");
-                    }
-                }
-                Conversion::DoubleExp => fmt.push('e'),
-                Conversion::DoubleAuto => {}
-                Conversion::DoubleHex => {}
-                Conversion::Pointer => fmt.push_str("#x"),
-                Conversion::Num | Conversion::C | Conversion::S => unimplemented!(),
-                Conversion::Percent => conv = "%".to_string(),
-            }
-            if conv.is_empty() {
-                conv.push('{');
-                if !fmt.is_empty() {
-                    conv.push(':');
-                    conv.push_str(&fmt);
-                }
-                conv.push('}');
-            }
-            format.push_str(&conv);
-            if let Some(cast) = cs.conversion.ty(cs.length) {
-                casts.push(cast);
-            }
-        }
-        if let Some(rem) = res.remaining {
-            remaining = rem;
-        } else {
-            break;
-        }
-    }
-    RustFormat {
-        format,
-        casts,
-        width_args,
-    }
 }
