@@ -975,7 +975,11 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                                 _ => self.cstr_expr(&args[0]),
                             };
                             let first = if name == "scanf" { 1 } else { 2 };
-                            let new_expr = self.transform_scan(scan, name, input, &args[first..]);
+                            let (new_expr, bytemuck) = scan.call(name, input, &args[first..]);
+                            self.dependencies.xj_scanf.set(true);
+                            if bytemuck {
+                                self.dependencies.bytemuck.set(true);
+                            }
                             self.replace_expr(expr, new_expr);
                         }
                         "fgetc" | "getc" => {

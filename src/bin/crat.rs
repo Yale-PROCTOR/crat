@@ -258,6 +258,25 @@ struct Config {
     analysis_output: Option<PathBuf>,
 }
 
+fn publish_stdio_dependencies(dir: &std::path::Path, proctor_libc: bool, xj_scanf: bool) {
+    if proctor_libc {
+        utils::dependency::ensure_crates_io_dependency(
+            &dir.join("Cargo.toml"),
+            "proctor-libc",
+            "0.4.0",
+        )
+        .unwrap();
+    }
+    if xj_scanf {
+        utils::dependency::ensure_crates_io_dependency(
+            &dir.join("Cargo.toml"),
+            "xj_scanf",
+            "0.3.0",
+        )
+        .unwrap();
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -558,14 +577,12 @@ fn main() {
             }
             Pass::Libc => {
                 let res = run_compiler_on_path(&file, libc_replacer::replace_libc).unwrap();
+                publish_stdio_dependencies(&dir, res.proctor_libc, res.xj_scanf);
                 std::fs::write(&file, res.code).unwrap();
                 if res.bytemuck_derive {
                     utils::bytemuck::ensure_bytemuck_with_derive(&dir);
                 } else if res.bytemuck && !utils::has_dependency(&dir, "bytemuck") {
                     utils::add_dependency(&dir, "bytemuck", "1.24.0");
-                }
-                if res.num_traits {
-                    utils::add_dependency(&dir, "num-traits", "0.2.19");
                 }
             }
             Pass::OutParam => {
@@ -608,22 +625,11 @@ fn main() {
             }
             Pass::Io => {
                 let res = run_compiler_on_path(&file, io_replacer::replace_io).unwrap();
-                if res.dependencies.proctor_libc.get() {
-                    utils::dependency::ensure_crates_io_dependency(
-                        &dir.join("Cargo.toml"),
-                        "proctor-libc",
-                        "0.4.0",
-                    )
-                    .unwrap();
-                }
-                if res.dependencies.xj_scanf.get() {
-                    utils::dependency::ensure_crates_io_dependency(
-                        &dir.join("Cargo.toml"),
-                        "xj_scanf",
-                        "0.3.0",
-                    )
-                    .unwrap();
-                }
+                publish_stdio_dependencies(
+                    &dir,
+                    res.dependencies.proctor_libc.get(),
+                    res.dependencies.xj_scanf.get(),
+                );
                 std::fs::write(&file, res.code).unwrap();
                 if res.dependencies.tempfile.get() {
                     utils::add_dependency(&dir, "tempfile", "3.19.1");

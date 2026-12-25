@@ -11,7 +11,7 @@ use rustc_middle::{
     ty::{AdtDef, TyCtxt, TyKind},
 };
 use rustc_span::{Span, Symbol, def_id::LocalDefId};
-use utils::file::api_list;
+use utils::file::{api_list, scan::Scan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum HirLoc {
@@ -39,7 +39,7 @@ pub(super) struct HirCtx {
     pub(super) uses_stdout: bool,
     pub(super) native_variadic: FxHashSet<Span>,
     pub(super) printf_formats: FxHashMap<Span, super::fprintf::PrintfFormat>,
-    pub(super) scans: FxHashMap<Span, super::fscanf::Scan>,
+    pub(super) scans: FxHashMap<Span, Scan>,
     /// location to binding occurrence span
     /// * global (var): ident span
     /// * global (fn): ident span
@@ -312,7 +312,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                             "scanf" | "fscanf" | "sscanf" | "vscanf" | "vfscanf"
                         ) {
                             if self.tcx.is_foreign_item(id)
-                                && let Some(scan) = super::fscanf::Scan::new(self.tcx, api, args)
+                                && let Some(scan) = Scan::new(self.tcx, api, args)
                             {
                                 self.ctx.scans.insert(expr.span, scan);
                             } else if api != "sscanf" {

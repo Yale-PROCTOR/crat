@@ -5,8 +5,11 @@ use rustc_ast::{
     *,
 };
 use rustc_ast_pretty::pprust;
-use rustc_hash::{FxHashMap, FxHashSet};
-use rustc_hir::HirId;
+use rustc_hash::FxHashMap;
+use rustc_hir::{
+    self as hir, HirId,
+    def::{DefKind, Res},
+};
 use rustc_middle::ty::{TyCtxt, TyKind};
 use thin_vec::ThinVec;
 use utils::{
@@ -30,7 +33,8 @@ pub struct TransformationResult {
     pub code: String,
     pub bytemuck: bool,
     pub bytemuck_derive: bool,
-    pub num_traits: bool,
+    pub proctor_libc: bool,
+    pub xj_scanf: bool,
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -39,28 +43,22 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
     let errno_calls = errno::find_errno_calls(tcx);
-    let source_nums = errno_calls
-        .sources
-        .iter()
-        .filter(|call| {
-            let name = call.name.as_str();
-            name == "strtod" || name == "strtol" || name == "strtoul"
-        })
-        .enumerate()
-        .map(|(i, call)| (call.hir_id, i))
-        .collect();
+    let mut source_nums = FxHashMap::default();
+    for &source in errno_calls.strto_reads.values() {
+        let num = source_nums.len();
+        source_nums.entry(source).or_insert(num);
+    }
 
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
         errno_calls,
         source_nums,
-        lib_items: FxHashSet::default(),
-        parsing_fns: FxHashMap::default(),
         bytemuck: false,
         bytemuck_derives: BytemuckDerivePlan::default(),
         bytemuck_classifier: BytemuckTypeClassifier::new(tcx),
-        num_traits: false,
+        proctor_libc: false,
+        xj_scanf: false,
         current_fn_has_raw_deref: false,
     };
     visitor.visit_crate(&mut krate);
@@ -71,65 +69,14 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         derive_visitor.visit_crate(&mut krate);
     }
 
-    let lib_items = krate.items.iter_mut().find_map(|item| {
-        if let ItemKind::Mod(_, ident, ModKind::Loaded(items, _, _, _)) = &mut item.kind
-            && ident.name.as_str() == "c_lib"
-        {
-            Some(items)
-        } else {
-            None
-        }
-    });
-    if let Some(lib_items) = lib_items {
-        let items: FxHashSet<_> = lib_items
-            .iter()
-            .filter_map(|item| {
-                if let ItemKind::Fn(f) = &item.kind {
-                    Some(f.ident.name.as_str().to_string())
-                } else if let ItemKind::Struct(ident, ..) = &item.kind {
-                    Some(ident.name.as_str().to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (name, code) in visitor.parsing_fns {
-            if !items.contains(name.as_str()) {
-                push_c_lib_items(lib_items, &code);
-            }
-        }
-        for item in visitor.lib_items {
-            if !items.contains(item.as_str()) {
-                push_c_lib_items(lib_items, item.get_impl());
-            }
-        }
-    } else {
-        let mut code = "mod c_lib {".to_string();
-        for (_, item) in visitor.parsing_fns {
-            code.push_str(&item);
-        }
-        for item in visitor.lib_items {
-            code.push_str(item.get_impl());
-        }
-        code.push('}');
-        krate.items.push(P(utils::item!("{}", code)));
-    }
-
     let code = pprust::crate_to_string_for_macros(&krate);
     TransformationResult {
         code,
         bytemuck: visitor.bytemuck,
         bytemuck_derive,
-        num_traits: visitor.num_traits,
+        proctor_libc: visitor.proctor_libc,
+        xj_scanf: visitor.xj_scanf,
     }
-}
-
-fn push_c_lib_items(items: &mut ThinVec<P<Item>>, code: &str) {
-    let item = utils::item!("mod __crat_tmp {{ {code} }}");
-    let ItemKind::Mod(_, _, ModKind::Loaded(mut new_items, _, _, _)) = item.kind else {
-        unreachable!()
-    };
-    items.append(&mut new_items);
 }
 
 struct TransformVisitor<'tcx> {
@@ -137,12 +84,11 @@ struct TransformVisitor<'tcx> {
     ast_to_hir: utils::ir::AstToHir,
     errno_calls: errno::ErrnoCalls,
     source_nums: FxHashMap<HirId, usize>,
-    lib_items: FxHashSet<LibItem>,
-    parsing_fns: FxHashMap<String, String>,
     bytemuck: bool,
     bytemuck_derives: BytemuckDerivePlan,
     bytemuck_classifier: BytemuckTypeClassifier<'tcx>,
-    num_traits: bool,
+    proctor_libc: bool,
+    xj_scanf: bool,
     current_fn_has_raw_deref: bool,
 }
 
@@ -172,6 +118,11 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn visit_item(&mut self, item: &mut Item) {
+        if let ItemKind::Mod(_, ident, ..) = &item.kind
+            && ident.name.as_str() == "c_lib"
+        {
+            return;
+        }
         let old_current_fn_has_raw_deref = self.current_fn_has_raw_deref;
         if let ItemKind::Fn(f) = &item.kind
             && let Some(body) = &f.body
@@ -193,7 +144,7 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             let mut stmts: ThinVec<_> = nums
                 .into_iter()
-                .map(|(_, num)| utils::stmt!("let mut error{num} = false;"))
+                .map(|(_, num)| utils::stmt!("let mut error{num} = 0i32;"))
                 .collect();
             stmts.append(&mut body.stmts);
             body.stmts = stmts;
@@ -205,54 +156,37 @@ impl MutVisitor for TransformVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
         mut_visit::walk_expr(self, expr);
 
-        if let ExprKind::Binary(_, _, _) = &expr.kind
+        if let ExprKind::Unary(UnOp::Deref, _) = &expr.kind
+            && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(source) = self.errno_calls.strto_reads.get(hir_id)
+        {
+            let num = self.source_nums[source];
+            *expr = expr!("error{num}");
+        } else if let ExprKind::Binary(_, _, _) = &expr.kind
             && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(check) = self.errno_calls.checks.get(hir_id)
+            && let Some(res) = check.source.destination
         {
-            match check.source.name.as_str() {
-                "pow" | "powf" | "powl" => {
-                    if let Some(res) = check.source.destination {
-                        let res = self.tcx.hir_name(res);
-                        match (check.code, check.equals) {
-                            (ErrorCode::None, true) => {
-                                *expr = expr!("(!{res}.is_nan() && !{res}.is_infinite())");
-                            }
-                            (ErrorCode::None, false) => {
-                                *expr = expr!("({res}.is_nan() || {res}.is_infinite())");
-                            }
-                            (ErrorCode::Edom, true) => {
-                                *expr = expr!("{res}.is_nan()");
-                            }
-                            (ErrorCode::Edom, false) => {
-                                *expr = expr!("!{res}.is_nan()");
-                            }
-                            (ErrorCode::Erange, true) => {
-                                *expr = expr!("{res}.is_infinite()");
-                            }
-                            (ErrorCode::Erange, false) => {
-                                *expr = expr!("!{res}.is_infinite()");
-                            }
-                        }
-                    }
+            let res = self.tcx.hir_name(res);
+            match (check.code, check.equals) {
+                (ErrorCode::None, true) => {
+                    *expr = expr!("(!{res}.is_nan() && !{res}.is_infinite())");
                 }
-                "strtod" | "strtol" | "strtoul" => {
-                    let num = self.source_nums[&check.source.hir_id];
-                    match (check.code, check.equals) {
-                        (ErrorCode::None, true) | (ErrorCode::Erange, false) => {
-                            *expr = expr!("!error{num}");
-                        }
-                        (ErrorCode::None, false) | (ErrorCode::Erange, true) => {
-                            *expr = expr!("error{num}");
-                        }
-                        (ErrorCode::Edom, true) => {
-                            *expr = expr!("false");
-                        }
-                        (ErrorCode::Edom, false) => {
-                            *expr = expr!("true");
-                        }
-                    }
+                (ErrorCode::None, false) => {
+                    *expr = expr!("({res}.is_nan() || {res}.is_infinite())");
                 }
-                _ => {}
+                (ErrorCode::Edom, true) => {
+                    *expr = expr!("{res}.is_nan()");
+                }
+                (ErrorCode::Edom, false) => {
+                    *expr = expr!("!{res}.is_nan()");
+                }
+                (ErrorCode::Erange, true) => {
+                    *expr = expr!("{res}.is_infinite()");
+                }
+                (ErrorCode::Erange, false) => {
+                    *expr = expr!("!{res}.is_infinite()");
+                }
             }
         } else if let ExprKind::Call(func, args) = &expr.kind
             && let ExprKind::Path(None, path) = &func.kind
@@ -354,62 +288,9 @@ impl MutVisitor for TransformVisitor<'_> {
                         *expr = e;
                     }
                 }
-                "strtod" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    let num = self
-                        .ast_to_hir
-                        .local_map
-                        .get(&expr.id)
-                        .and_then(|hir_id| self.source_nums.get(hir_id));
-                    *expr = self.transform_strtod(arg1, arg2, num.copied());
-                }
-                "strtol" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    let num = self
-                        .ast_to_hir
-                        .local_map
-                        .get(&expr.id)
-                        .and_then(|hir_id| self.source_nums.get(hir_id));
-                    *expr = self.transform_strtol(arg1, arg2, arg3, num.copied());
-                }
-                "strtoul" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    let num = self
-                        .ast_to_hir
-                        .local_map
-                        .get(&expr.id)
-                        .and_then(|hir_id| self.source_nums.get(hir_id));
-                    *expr = self.transform_strtoul(arg1, arg2, arg3, num.copied());
-                }
-                "atof" => {
-                    let [arg] = args.as_slice() else { panic!() };
-                    *expr = self.transform_atof(arg);
-                }
-                "atoi" => {
-                    let [arg] = args.as_slice() else { panic!() };
-                    *expr = self.transform_atoi(arg);
-                }
                 "strlen" => {
                     let [arg] = args.as_slice() else { panic!() };
                     *expr = self.transform_strlen(arg);
-                }
-                "strcmp" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strcmp(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
-                "strncmp" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strncmp(arg1, arg2, arg3) {
-                        *expr = e;
-                    }
-                }
-                "strcpy" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strcpy(arg1, arg2) {
-                        *expr = e;
-                    }
                 }
                 "strncpy" => {
                     if let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
@@ -422,61 +303,9 @@ impl MutVisitor for TransformVisitor<'_> {
                         *expr = e;
                     }
                 }
-                "strcat" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strcat(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
-                "strncat" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strncat(arg1, arg2, arg3) {
-                        *expr = e;
-                    }
-                }
-                "strchr" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strchr(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
-                "strrchr" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strrchr(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
-                "strstr" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strstr(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
                 "strcspn" => {
                     let [arg1, arg2] = args.as_slice() else { panic!() };
                     if let Some(e) = self.transform_strcspn(arg1, arg2) {
-                        *expr = e;
-                    }
-                }
-                "sprintf" => {
-                    if args.len() >= 2
-                        && let Some(e) = self.transform_sprintf(&args[0], &args[1], &args[2..])
-                    {
-                        *expr = e;
-                    }
-                }
-                "snprintf" => {
-                    if args.len() >= 3
-                        && let Some(e) =
-                            self.transform_snprintf(&args[0], &args[1], &args[2], &args[3..])
-                    {
-                        *expr = e;
-                    }
-                }
-                "sscanf" => {
-                    if args.len() >= 2
-                        && let Some(e) = self.transform_sscanf(&args[0], &args[1], &args[2..])
-                    {
                         *expr = e;
                     }
                 }
@@ -492,25 +321,20 @@ impl MutVisitor for TransformVisitor<'_> {
                         *expr = e;
                     }
                 }
-                "memcmp" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_memcmp(arg1, arg2, arg3) {
-                        *expr = e;
-                    }
-                }
-                "memchr" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_memchr(arg1, arg2, arg3) {
-                        *expr = e;
-                    }
-                }
                 "memset" => {
                     let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
                     if let Some(e) = self.transform_memset(arg1, arg2, arg3) {
                         *expr = e;
                     }
                 }
-                _ => {}
+                _ => {
+                    let bytemuck = self.bytemuck;
+                    if let Some(new) = self.transform_library_call(expr.id, func, args) {
+                        *expr = new;
+                    } else {
+                        self.bytemuck = bytemuck;
+                    }
+                }
             }
         } else if let ExprKind::Binary(op, lhs, rhs) = &expr.kind
             && op.node == BinOpKind::BitAnd
@@ -657,6 +481,51 @@ fn assert_condition(stmt: &Stmt) -> Option<&Expr> {
 }
 
 impl TransformVisitor<'_> {
+    fn transform_library_call(
+        &mut self,
+        id: NodeId,
+        func: &Expr,
+        args: &[P<Expr>],
+    ) -> Option<Expr> {
+        let callee = self.ast_to_hir.get_expr(func.id, self.tcx)?;
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callee.kind else { return None };
+        let Res::Def(DefKind::Fn, def) = path.res else { return None };
+        if !self.tcx.is_foreign_item(def) {
+            return None;
+        }
+        let name = self.tcx.item_name(def);
+        let name = name.as_str();
+        let rewritten = match name {
+            "strtod" | "strtol" | "strtoul" => {
+                let num = self
+                    .ast_to_hir
+                    .local_map
+                    .get(&id)
+                    .and_then(|hir_id| self.source_nums.get(hir_id))
+                    .copied();
+                let [input, end, base @ ..] = args else { return None };
+                self.transform_strto(name, input, end, base.first().map(|e| &**e), num)
+            }
+            "atof" | "atoi" => {
+                let input = self.c_number_input(args.first()?);
+                expr!("::proctor_libc::{name}({input})")
+            }
+            "strcmp" | "strncmp" | "strcpy" | "strcat" | "strncat" | "strchr" | "strrchr"
+            | "strstr" => self.transform_string(name, args)?,
+            "memchr" => self.transform_memchr(&args[0], &args[1], &args[2])?,
+            "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
+            "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
+            "sscanf" => {
+                let call = self.transform_sscanf(id, args)?;
+                self.xj_scanf = true;
+                return Some(call);
+            }
+            _ => return None,
+        };
+        self.proctor_libc = true;
+        Some(rewritten)
+    }
+
     fn transform_time(&self, call_id: NodeId, timer: &Expr) -> Option<Expr> {
         let hir_expr = self.ast_to_hir.get_expr(call_id, self.tcx)?;
         let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
@@ -722,102 +591,5 @@ fn unwrap_cast(expr: &Expr) -> &Expr {
         unwrap_cast(inner)
     } else {
         expr
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum LibItem {
-    Strtod,
-    Strtol,
-    Strtoul,
-    Atof,
-    Atoi,
-    Peek,
-    CountingBufRead,
-    IsEof,
-    ParseDecimal,
-    ParseF64,
-    ParseFloat,
-    ParseInteger,
-    Xu8,
-    Xu16,
-    Xu32,
-    Xu64,
-    Gf64,
-    Strcmp,
-    Strncmp,
-    Strcpy,
-    Strcat,
-    Strncat,
-    Strchr,
-    Strrchr,
-    Strstr,
-    Memcmp,
-    Memchr,
-}
-
-impl LibItem {
-    fn as_str(self) -> &'static str {
-        match self {
-            LibItem::Strtod => "strtod",
-            LibItem::Strtol => "strtol",
-            LibItem::Strtoul => "strtoul",
-            LibItem::Atof => "atof",
-            LibItem::Atoi => "atoi",
-            LibItem::Peek => "peek",
-            LibItem::CountingBufRead => "CountingBufRead",
-            LibItem::IsEof => "is_eof",
-            LibItem::ParseDecimal => "parse_decimal",
-            LibItem::ParseF64 => "parse_f64",
-            LibItem::ParseFloat => "parse_float",
-            LibItem::ParseInteger => "parse_integer",
-            LibItem::Xu8 => "Xu8",
-            LibItem::Xu16 => "Xu16",
-            LibItem::Xu32 => "Xu32",
-            LibItem::Xu64 => "Xu64",
-            LibItem::Gf64 => "Gf64",
-            LibItem::Strcmp => "strcmp",
-            LibItem::Strncmp => "strncmp",
-            LibItem::Strcpy => "strcpy",
-            LibItem::Strcat => "strcat",
-            LibItem::Strncat => "strncat",
-            LibItem::Strchr => "strchr",
-            LibItem::Strrchr => "strrchr",
-            LibItem::Strstr => "strstr",
-            LibItem::Memcmp => "memcmp",
-            LibItem::Memchr => "memchr",
-        }
-    }
-
-    fn get_impl(self) -> &'static str {
-        match self {
-            LibItem::Strtod => strto::STRTOD,
-            LibItem::Strtol => strto::STRTOL,
-            LibItem::Strtoul => strto::STRTOUL,
-            LibItem::Atof => strto::ATOF,
-            LibItem::Atoi => strto::ATOI,
-            LibItem::Peek => utils::c_lib::PEEK,
-            LibItem::CountingBufRead => utils::c_lib::COUNTING_BUF_READ,
-            LibItem::IsEof => utils::c_lib::IS_EOF,
-            LibItem::ParseDecimal => utils::c_lib::PARSE_DECIMAL,
-            LibItem::ParseF64 => utils::c_lib::PARSE_F64,
-            LibItem::ParseFloat => utils::c_lib::PARSE_FLOAT,
-            LibItem::ParseInteger => utils::c_lib::PARSE_INTEGER,
-            LibItem::Xu8 => utils::c_lib::XU8,
-            LibItem::Xu16 => utils::c_lib::XU16,
-            LibItem::Xu32 => utils::c_lib::XU32,
-            LibItem::Xu64 => utils::c_lib::XU64,
-            LibItem::Gf64 => utils::c_lib::GF64,
-            LibItem::Strcmp => str_utils::STRCMP,
-            LibItem::Strncmp => str_utils::STRNCMP,
-            LibItem::Strcpy => str_utils::STRCPY,
-            LibItem::Strcat => str_utils::STRCAT,
-            LibItem::Strncat => str_utils::STRNCAT,
-            LibItem::Strchr => str_utils::STRCHR,
-            LibItem::Strrchr => str_utils::STRRCHR,
-            LibItem::Strstr => str_utils::STRSTR,
-            LibItem::Memcmp => mem_utils::MEMCMP,
-            LibItem::Memchr => mem_utils::MEMCHR,
-        }
     }
 }

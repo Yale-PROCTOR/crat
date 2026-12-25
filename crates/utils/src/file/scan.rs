@@ -4,13 +4,12 @@ use rustc_hash::FxHashSet;
 use rustc_hir::{self as hir, def::Res};
 use rustc_middle::ty::{IntTy, Ty, TyCtxt, TyKind, UintTy};
 use rustc_span::sym;
-use utils::{ast::unwrap_cast_and_paren, expr};
 use xj_scanf_core::{DataModel, Format, IntKind, Slot, c_bytes};
 
-use super::visitor::TransformVisitor;
+use crate::{ast::unwrap_cast_and_paren, expr};
 
 #[derive(Debug)]
-pub(super) struct Scan {
+pub struct Scan {
     format: String,
     targets: Vec<Target>,
 }
@@ -18,6 +17,7 @@ pub(super) struct Scan {
 #[derive(Debug)]
 enum Target {
     Scalar,
+    First,
     Pointer,
     Bytes { signed: bool },
 }
@@ -43,11 +43,7 @@ fn scalar_slot(ty: Ty<'_>) -> Option<Slot> {
 }
 
 impl Scan {
-    pub(super) fn new<'tcx>(
-        tcx: TyCtxt<'tcx>,
-        name: &str,
-        args: &[hir::Expr<'tcx>],
-    ) -> Option<Self> {
+    pub fn new<'tcx>(tcx: TyCtxt<'tcx>, name: &str, args: &[hir::Expr<'tcx>]) -> Option<Self> {
         let (fmt, args) = match (name, args) {
             ("scanf", [fmt, args @ ..]) | ("fscanf" | "sscanf", [_, fmt, args @ ..]) => (fmt, args),
             _ => return None,
@@ -95,6 +91,13 @@ impl Scan {
                     && typeck.expr_ty(place) == *pointee
                 {
                     (Target::Scalar, place)
+                } else if let hir::ExprKind::MethodCall(method, receiver, [], _) = inner.kind
+                    && method.ident.name.as_str() == "as_mut_ptr"
+                    && let TyKind::Array(elem, _) | TyKind::Slice(elem) =
+                        typeck.expr_ty(receiver).peel_refs().kind()
+                    && elem == pointee
+                {
+                    (Target::First, receiver)
                 } else {
                     (Target::Pointer, arg)
                 }
@@ -102,7 +105,15 @@ impl Scan {
             // The target slice borrows every destination at once. A C call
             // can instead write the same object through successive arguments.
             if args.len() > 1 {
-                let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = place.kind else {
+                let mut root = place;
+                if matches!(target, Target::First) {
+                    while let hir::ExprKind::Index(base, ..) | hir::ExprKind::AddrOf(_, _, base) =
+                        root.kind
+                    {
+                        root = base;
+                    }
+                }
+                let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = root.kind else {
                     return None;
                 };
                 let Res::Local(id) = path.res else { return None };
@@ -120,24 +131,23 @@ impl Scan {
             targets,
         })
     }
-}
 
-impl TransformVisitor<'_, '_, '_> {
-    pub(super) fn transform_scan(
-        &self,
-        scan: &Scan,
-        name: &str,
-        input: String,
-        args: &[P<Expr>],
-    ) -> Expr {
+    pub fn call(&self, name: &str, input: String, args: &[P<Expr>]) -> (Expr, bool) {
         let mut targets = Vec::new();
-        for (target, arg) in scan.targets.iter().zip(args) {
+        let mut bytemuck = false;
+        for (target, arg) in self.targets.iter().zip(args) {
             let target = match target {
                 Target::Scalar => {
                     let ExprKind::AddrOf(_, _, place) = &unwrap_cast_and_paren(arg).kind else {
                         unreachable!()
                     };
                     format!("&mut ({})", pprust::expr_to_string(place))
+                }
+                Target::First => {
+                    let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(arg).kind else {
+                        unreachable!()
+                    };
+                    format!("&mut ({})[0]", pprust::expr_to_string(&call.receiver))
                 }
                 Target::Pointer => format!("&mut *({})", pprust::expr_to_string(arg)),
                 Target::Bytes { signed } => {
@@ -146,7 +156,7 @@ impl TransformVisitor<'_, '_, '_> {
                     };
                     let buf = pprust::expr_to_string(&call.receiver);
                     if *signed {
-                        self.dependencies.bytemuck.set(true);
+                        bytemuck = true;
                         format!("&mut bytemuck::cast_slice_mut::<i8, u8>(&mut ({buf})[..])")
                     } else {
                         format!("&mut &mut ({buf})[..]")
@@ -155,14 +165,16 @@ impl TransformVisitor<'_, '_, '_> {
             };
             targets.push(target);
         }
-        self.dependencies.xj_scanf.set(true);
         let function = if name == "sscanf" {
             "sscanf"
         } else {
             "brscanf"
         };
-        let fmt = &scan.format;
+        let fmt = &self.format;
         let targets = targets.join(", ");
-        expr!("::xj_scanf::{function}({input}, {fmt}, &mut [{targets}])")
+        (
+            expr!("::xj_scanf::{function}({input}, {fmt}, &mut [{targets}])"),
+            bytemuck,
+        )
     }
 }

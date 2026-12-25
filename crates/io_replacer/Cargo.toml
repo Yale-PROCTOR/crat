@@ -9,7 +9,6 @@ etrace.workspace = true
 typed-arena.workspace = true
 tracing.workspace = true
 lazy_static.workspace = true
-xj_scanf_core = "0.1.0"
 
 [package.metadata.rust-analyzer]
 rustc_private = true

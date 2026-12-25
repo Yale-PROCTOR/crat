@@ -11,7 +11,6 @@ mod fopen;
 mod fprintf;
 mod fputc;
 mod fputs;
-mod fscanf;
 mod fseek;
 mod getdelim;
 mod hir_ctx;

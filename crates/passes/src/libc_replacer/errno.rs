@@ -12,7 +12,7 @@ use crate::rustc_hir::intravisit::Visitor as _;
 #[derive(Debug)]
 pub struct ErrnoCalls {
     pub checks: FxHashMap<HirId, ErrnoCheck>,
-    pub sources: FxHashSet<ForeignCall>,
+    pub strto_reads: FxHashMap<HirId, HirId>,
     pub assigns: FxHashSet<HirId>,
 }
 
@@ -20,7 +20,7 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
     let hir_to_thir = utils::ir::map_hir_to_thir(tcx);
 
     let mut checks = FxHashMap::default();
-    let mut sources = FxHashSet::default();
+    let mut strto_reads = FxHashMap::default();
     let mut assigns = FxHashSet::default();
     for def_id in tcx.hir_body_owners() {
         if tcx.def_kind(def_id) != DefKind::Fn {
@@ -54,37 +54,43 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
         let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
         let dominators = body.basic_blocks.dominators();
 
+        let source = |errno_call| {
+            let mut block = hir_id_to_location(errno_call, &hir_to_thir, &thir_to_mir)?.block;
+            loop {
+                block = dominators.immediate_dominator(block)?;
+                if let Some(call) = foreign_calls.get(&block) {
+                    return Some(call);
+                }
+            }
+        };
+        // A conversion status may also be read as an integer, e.g. by strerror.
+        for (read, errno_call) in visitor.ctx.errno_reads {
+            if let Some(call) = source(errno_call)
+                && matches!(call.name.as_str(), "strtod" | "strtol" | "strtoul")
+            {
+                strto_reads.insert(read, call.hir_id);
+            }
+        }
         for cmp in &visitor.ctx.errno_comparisons {
+            let call = some_or!(source(cmp.errno_call), continue);
+            if !matches!(call.name.as_str(), "pow" | "powf" | "powl") {
+                continue;
+            }
             let operand = tcx.hir_expect_expr(cmp.operand);
             let operand = some_or!(eval_to_int(operand, tcx), continue);
             let error_code = some_or!(ErrorCode::try_from_int(operand), continue);
-
-            let call_loc = some_or!(
-                hir_id_to_location(cmp.errno_call, &hir_to_thir, &thir_to_mir),
-                continue
-            );
-            let mut block = call_loc.block;
-            let source = loop {
-                let idom = some_or!(dominators.immediate_dominator(block), break None);
-                if let Some(call) = foreign_calls.get(&idom) {
-                    break Some(call);
-                }
-                block = idom;
-            };
-            let call = some_or!(source, continue);
             let check = ErrnoCheck {
                 source: *call,
                 code: error_code,
                 equals: cmp.equals,
             };
             checks.insert(cmp.hir_id, check);
-            sources.insert(*call);
         }
     }
 
     ErrnoCalls {
         checks,
-        sources,
+        strto_reads,
         assigns,
     }
 }
@@ -169,6 +175,7 @@ pub struct ForeignCall {
 struct HirCtx {
     errno_assignment_calls: FxHashSet<HirId>,
     errno_comparisons: Vec<ErrnoComparison>,
+    errno_reads: Vec<(HirId, HirId)>,
     foreign_calls: Vec<ForeignCall>,
 }
 
@@ -188,6 +195,22 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         intravisit::walk_expr(self, expr);
 
         match expr.kind {
+            ExprKind::Unary(UnOp::Deref, _) => {
+                if let Some(call) = self.errno_call_hir_id(expr) {
+                    if let Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id) {
+                        match parent.kind {
+                            ExprKind::Assign(lhs, ..) | ExprKind::AssignOp(_, lhs, _)
+                                if lhs.hir_id == expr.hir_id =>
+                            {
+                                return;
+                            }
+                            ExprKind::AddrOf(..) => return,
+                            _ => {}
+                        }
+                    }
+                    self.ctx.errno_reads.push((expr.hir_id, call));
+                }
+            }
             ExprKind::Assign(lhs, _, _) => {
                 if self.errno_call_hir_id(lhs).is_some() {
                     self.ctx.errno_assignment_calls.insert(expr.hir_id);

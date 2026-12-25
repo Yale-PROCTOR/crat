@@ -1,6 +1,10 @@
 fn run_test(code: &str, includes: &[&str], excludes: &[&str]) -> super::TransformationResult {
     let res = utils::compilation::run_compiler_on_str(code, super::replace_libc).unwrap();
     utils::compilation::run_compiler_on_str(&res.code, utils::type_check).expect(&res.code);
+    assert_eq!(res.proctor_libc, res.code.contains("::proctor_libc::"));
+    assert_eq!(res.xj_scanf, res.code.contains("::xj_scanf::"));
+    assert_eq!(res.code.contains("mod c_lib"), code.contains("mod c_lib"));
+    assert!(!res.code.contains("crate::c_lib::"));
     for include in includes {
         assert!(
             res.code.contains(include),
@@ -330,7 +334,7 @@ pub unsafe fn parse_len(
         "#,
         &[
             "std::ffi::CStr::from_bytes_until_nul",
-            "crate::c_lib::atoi",
+            "::proctor_libc::atoi",
             "bytemuck::cast_slice::<_",
             "(cursor.offset_by(start)).as_slice()",
             "(mut_cursor.offset_by(start)).as_deref().as_slice()",
@@ -343,7 +347,7 @@ pub unsafe fn parse_len(
 }
 
 #[test]
-fn test_string_compare_copy_and_concat_use_c_lib_helpers() {
+fn test_string_compare_copy_and_concat_use_proctor_libc() {
     run_test(
         r#"
 extern "C" {
@@ -364,11 +368,11 @@ pub unsafe fn foo(mut src: &[i8]) -> i32 {
 }
         "#,
         &[
-            "crate::c_lib::strcpy",
-            "crate::c_lib::strcat",
-            "crate::c_lib::strncat",
-            "crate::c_lib::strcmp",
-            "crate::c_lib::strncmp",
+            "::proctor_libc::strcpy",
+            "::proctor_libc::strcat",
+            "::proctor_libc::strncat",
+            "::proctor_libc::strcmp",
+            "::proctor_libc::strncmp",
         ],
         &[
             "strcmp(dst.as_ptr",
@@ -399,10 +403,10 @@ pub unsafe fn foo(mut input: &[i8], mut n: i32) -> i32 {
 }
         "#,
         &[
-            "std::fmt::format(format_args!",
-            "std::io::Cursor::new",
-            "crate::c_lib::sscanf_scan_d",
-            "crate::c_lib::Xu32",
+            "::proctor_libc::fprintf(",
+            "::xj_scanf::sscanf(",
+            "Argument::ULong",
+            "___dst[___len] = 0",
         ],
         &[
             "sprintf(buf.as_mut_ptr",
@@ -424,7 +428,7 @@ pub unsafe fn foo(mut buf: Box<[i8]>, n: i32) -> i32 {
     snprintf((&mut buf[..]).as_mut_ptr(), 64, b"%d\0" as *const u8 as *const i8, n)
 }
         "#,
-        &["std::fmt::format(format_args!", "bytemuck::cast_slice_mut"],
+        &["::proctor_libc::fprintf(", "bytemuck::cast_slice_mut"],
         &["bytemuck::cast_slice_mut(&mut ((&mut", "snprintf((&mut buf"],
     );
 }
@@ -443,7 +447,7 @@ pub unsafe fn foo(mut output_pointer: &mut [u8], n: i32) -> u8 {
     output_pointer[0]
 }
         "#,
-        &["std::fmt::format(format_args!", "&mut *(output_pointer)"],
+        &["::proctor_libc::fprintf(", "&mut *(output_pointer)"],
         &["let ___dst = ((output_pointer));", "sprintf(output_pointer"],
     );
 }
@@ -487,9 +491,9 @@ pub unsafe fn foo(mut input: &[i8], mut i: usize) -> i32 {
 }
         "#,
         &[
-            "crate::c_lib::sscanf_scan_d_zn",
-            "CountingBufRead",
-            "stream.consumed()",
+            "::xj_scanf::sscanf(",
+            "%d%zn",
+            "&mut (consumed)",
             "&mut ((&mut data)[i..])[0]",
         ],
         &["sscanf(input.as_ptr"],
@@ -513,11 +517,7 @@ pub unsafe fn foo(mut input: &[i8], mut consumed: i32, mut n: i32) -> i32 {
     )
 }
         "#,
-        &[
-            "crate::c_lib::sscanf_scan_n_d",
-            "*v1 = stream.consumed() as i32",
-            "return -1",
-        ],
+        &["::xj_scanf::sscanf(", "%n%d", "&mut (consumed)", "&mut (n)"],
         &["sscanf(input.as_ptr"],
     );
 }
@@ -543,10 +543,11 @@ pub unsafe fn foo(mut s: &[i8], mut bytes: &[u8]) -> i32 {
 }
         "#,
         &[
-            "from_bytes_until_nul",
-            "crate::c_lib::strstr",
-            "crate::c_lib::memchr",
-            "crate::c_lib::memcmp",
+            "::proctor_libc::strchr",
+            "::proctor_libc::strrchr",
+            "::proctor_libc::strstr",
+            "::proctor_libc::memchr",
+            "::proctor_libc::memcmp",
         ],
         &[
             "strchr(s.as_ptr",
@@ -744,5 +745,168 @@ pub unsafe fn foo(mut i: core::ffi::c_int, mut x: f64, mut y: f64) -> f64 {
             "(i as core::ffi::c_long) as f64 - 0 as f64",
         ],
         &["abs(i)", "sin(x)", "cos(y)", "atan2(y, x)", "difftime(i"],
+    );
+}
+
+#[test]
+fn test_libc_preserves_existing_io_module() {
+    let result = run_test(
+        r#"
+mod c_lib {
+    pub static mut STDOUT_ERROR: i32 = 0;
+    pub fn helper() -> i32 { 7 }
+}
+extern "C" { fn atoi(buf: *const i8) -> i32; }
+pub unsafe fn f(s: *const i8) -> i32 { atoi(s) }
+"#,
+        &[
+            "::proctor_libc::atoi",
+            "CStr::from_ptr",
+            "to_bytes_with_nul",
+            "pub fn helper()",
+            "STDOUT_ERROR",
+        ],
+        &["fn peek", "fn parse_integer", "from_raw_parts"],
+    );
+    assert_eq!(result.code.matches("mod c_lib").count(), 1);
+}
+
+#[test]
+fn test_libc_skips_locally_defined_names() {
+    run_test(
+        r#"
+unsafe fn atoi(x: *const i8) -> i32 { 7 }
+unsafe fn f(s: *const i8) -> i32 { atoi(s) }
+"#,
+        &["atoi(s)"],
+        &["proctor_libc", "xj_scanf"],
+    );
+}
+
+#[test]
+fn test_libc_numeric_conversions_keep_end_pointers_and_error_values() {
+    run_test(
+        r#"
+extern "C" {
+    fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64;
+    fn strtoul(s: *const i8, end: *mut *mut i8, base: i32) -> u64;
+    fn strtod(s: *const i8, end: *mut *mut i8) -> f64;
+    fn atof(s: *const i8) -> f64;
+    fn __errno_location() -> *mut i32;
+    fn report(code: i32);
+}
+pub unsafe fn f(s: &[i8], out: *mut *mut i8) -> i64 {
+    let mut end = std::ptr::null_mut();
+    let value = strtol(s.as_ptr(), &raw mut end, 10);
+    if *__errno_location() != 0 { report(*__errno_location()); }
+    let x = strtoul(end, out, 16);
+    let y = strtod(s.as_ptr(), std::ptr::null_mut());
+    let z = atof(s.as_ptr());
+    value + x as i64 + y as i64 + z as i64
+}
+"#,
+        &[
+            "::proctor_libc::strtol(",
+            "::proctor_libc::strtoul(",
+            "::proctor_libc::strtod(",
+            "::proctor_libc::atof(",
+            "___rest.as_ptr()",
+            "report(error0)",
+            "OutOfRange",
+        ],
+        &["*__errno_location()", "from_raw_parts", "num_traits"],
+    );
+}
+
+#[test]
+fn test_libc_sprintf_uses_bytes_and_snprintf_retains_the_full_count() {
+    run_test(
+        r##"
+extern "C" {
+    fn snprintf(s: *mut i8, n: usize, fmt: *const i8, ...) -> i32;
+    fn sprintf(s: *mut i8, fmt: *const i8, ...) -> i32;
+}
+pub unsafe fn f(b: &mut [i8], n: usize) -> i32 {
+    let written = sprintf(b.as_mut_ptr(), b"%s:%d\0".as_ptr() as *const i8,
+        b"\xff\0".as_ptr() as *const i8, -7i32);
+    written + snprintf(b.as_mut_ptr(), n, b"#%.2x%.2x%.2x\0" as *const u8 as *const i8,
+        255i32, 204i32, 0i32)
+}
+"##,
+        &[
+            "::proctor_libc::fprintf",
+            "Argument::String",
+            "___capacity != 0",
+            "___capacity - 1",
+            "___dst[___len] = 0",
+            "___count",
+        ],
+        &[
+            "format_args!",
+            ".to_str()",
+            "sprintf(b.as_mut_ptr",
+            "snprintf(b.as_mut_ptr",
+        ],
+    );
+}
+
+#[test]
+fn test_libc_string_stdio_native_fallbacks() {
+    run_test(
+        r#"
+extern "C" {
+    fn snprintf(s: *mut i8, n: usize, fmt: *const i8, ...) -> i32;
+    fn sscanf(s: *const i8, fmt: *const i8, ...) -> i32;
+}
+pub unsafe fn f(s: &[i8], fmt: *const i8) {
+    let mut n = 0i32;
+    let mut buf = [0i8; 16];
+    snprintf(buf.as_mut_ptr(), 16, fmt, 1);
+    snprintf(buf.as_mut_ptr(), 16, b"%n\0" as *const u8 as *const i8, &raw mut n);
+    snprintf(buf.as_mut_ptr(), 16, b"%ls\0" as *const u8 as *const i8, s.as_ptr());
+    sscanf(s.as_ptr(), b"%d%d\0" as *const u8 as *const i8, &raw mut n, &raw mut n);
+}
+"#,
+        &["snprintf(buf.as_mut_ptr", "sscanf(s.as_ptr"],
+        &["proctor_libc", "xj_scanf", "mod c_lib"],
+    );
+}
+
+#[test]
+fn test_libc_mutable_search_preserves_mutable_suffix() {
+    run_test(
+        r#"
+extern "C" {
+    fn memchr(s: *const std::ffi::c_void, byte: i32, n: usize) -> *mut std::ffi::c_void;
+    fn strchr(s: *const i8, byte: i32) -> *mut i8;
+}
+pub unsafe fn f(s: &mut [i8]) -> *mut i8 {
+    let _p = memchr(s.as_mut_ptr() as *const _, -1, s.len());
+    strchr(s.as_mut_ptr(), 42)
+}
+"#,
+        &[
+            "::proctor_libc::memchr_mut",
+            "[..___n]",
+            "::proctor_libc::strchr_mut",
+            "s.as_mut_ptr()",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn test_libc_borrows_array_behind_raw_pointer_explicitly() {
+    run_test(
+        r#"
+#![deny(dangerous_implicit_autorefs)]
+extern "C" { fn strlen(s: *const i8) -> usize; }
+struct Entry { name: [i8; 256] }
+unsafe fn length(e: *const Entry) -> usize {
+    strlen((*e).name.as_ptr())
+}
+"#,
+        &["CStr::from_bytes_until_nul", "&((*e).name)"],
+        &[".name)[..]"],
     );
 }

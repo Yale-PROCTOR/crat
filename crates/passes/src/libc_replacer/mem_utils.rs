@@ -5,8 +5,6 @@ use rustc_middle::ty;
 use rustc_span::{Symbol, sym};
 use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
 
-use crate::libc_replacer::LibItem;
-
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub fn transform_memcpy(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
         let ptr1 = self.array_of_ptr_or_offset(s1)?;
@@ -134,19 +132,22 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let s1 = self.c_byte_slice(s1)?;
         let s2 = self.c_byte_slice(s2)?;
         let n = pprust::expr_to_string(n);
-        self.lib_items.insert(LibItem::Memcmp);
         Some(utils::expr!(
-            "crate::c_lib::memcmp({s1}, {s2}, ({n}) as usize)"
+            "::proctor_libc::memcmp({s1}, {s2}, ({n}) as usize)"
         ))
     }
 
     pub fn transform_memchr(&mut self, s: &Expr, c: &Expr, n: &Expr) -> Option<Expr> {
-        let s = self.c_byte_slice(s)?;
+        let (slice, suffix, ptr) = self.search_input(s, false)?;
         let c = pprust::expr_to_string(c);
         let n = pprust::expr_to_string(n);
-        self.lib_items.insert(LibItem::Memchr);
+        let borrow = if suffix.is_empty() { "&" } else { "&mut " };
         Some(utils::expr!(
-            "crate::c_lib::memchr({s}, ({c}) as u8, ({n}) as usize)"
+            "{{
+                let ___n = ({n}) as usize;
+                ::proctor_libc::memchr{suffix}({borrow}({slice})[..___n], ({c}) as i32)
+                    .map_or(std::ptr::null_mut(), |s| {ptr}.cast::<std::ffi::c_void>())
+            }}"
         ))
     }
 
@@ -347,28 +348,6 @@ fn is_numeric_or_numeric_array(ty: ty::Ty<'_>) -> bool {
 fn is_i8_or_u8<'tcx>(ty: ty::Ty<'tcx>, tcx: ty::TyCtxt<'tcx>) -> bool {
     ty == tcx.types.i8 || ty == tcx.types.u8
 }
-
-pub const MEMCMP: &str = r#"
-pub fn memcmp(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    for i in 0..n {
-        let c1 = s1[i];
-        let c2 = s2[i];
-        if c1 != c2 {
-            return c1 as i32 - c2 as i32;
-        }
-    }
-    0
-}
-"#;
-
-pub const MEMCHR: &str = r#"
-pub fn memchr(s: &[u8], c: u8, n: usize) -> *mut std::ffi::c_void {
-    s[..n]
-        .iter()
-        .position(|&x| x == c)
-        .map_or(std::ptr::null_mut(), |i| s[i..].as_ptr() as *mut std::ffi::c_void)
-}
-"#;
 
 fn get_fn_name_from_expr(expr: &Expr) -> Option<Symbol> {
     if let ExprKind::Path(_, path) = &expr.kind

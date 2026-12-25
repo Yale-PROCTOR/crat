@@ -10,92 +10,72 @@ use rustc_hir::{
 };
 use rustc_middle::ty;
 
-use crate::libc_replacer::LibItem;
-
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn c_byte_slice(&mut self, s: &Expr) -> Option<String> {
-        if let Some((array, ty)) = utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx) {
-            if expr_has_with_borrow_call(array) {
-                return None;
-            }
-            let array = pprust::expr_to_string(array);
-            if ty == self.tcx.types.u8 {
-                return Some(format!("&({array})"));
-            } else if ty == self.tcx.types.i8 {
-                self.bytemuck = true;
-                return Some(format!("bytemuck::cast_slice::<_, u8>(&({array}))"));
-            }
-        }
+        self.byte_slice(s, false, false, &[])
+    }
 
-        if let Some((cursor, ty)) = self.slice_cursor_of_as_ptr(s, false, &[]) {
-            if ty == self.tcx.types.u8 {
-                return Some(cursor);
-            } else if ty == self.tcx.types.i8 {
-                self.bytemuck = true;
-                return Some(format!("bytemuck::cast_slice::<_, u8>({cursor})"));
-            }
-        }
-
-        if let ExprKind::Lit(lit) = &utils::ast::unwrap_cast_and_paren(s).kind
-            && lit.kind == token::LitKind::ByteStr
-        {
-            return Some(pprust::expr_to_string(utils::ast::unwrap_cast_and_paren(s)));
-        }
-
-        None
+    pub(super) fn c_char_slice(&mut self, s: &Expr) -> Option<String> {
+        self.byte_slice(s, true, false, &[])
     }
 
     pub(super) fn c_byte_slice_mut(&mut self, s: &Expr) -> Option<String> {
-        self.c_byte_slice_mut_rejecting_methods(s, &[])
+        self.byte_slice(s, false, true, &[])
     }
 
-    pub(super) fn c_byte_slice_mut_rejecting_methods(
+    pub(super) fn byte_slice(
         &mut self,
         s: &Expr,
-        method_names: &[&str],
+        signed: bool,
+        mutable: bool,
+        reject_methods: &[&str],
     ) -> Option<String> {
-        if let Some((array, ty)) = utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx) {
-            if expr_is_static_path(array, &self.ast_to_hir, self.tcx) {
+        let (slice, ty) = if let Some((array, ty)) =
+            utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx)
+        {
+            if expr_has_with_borrow_call(array)
+                || expr_has_method_call(array, reject_methods)
+                || (mutable && expr_is_static_path(array, &self.ast_to_hir, self.tcx))
+            {
                 return None;
             }
-            if expr_has_with_borrow_call(array) || expr_has_method_call(array, method_names) {
-                return None;
-            }
-            let already_mut_ref = self.expr_is_mut_ref(array);
-            let array = pprust::expr_to_string(array);
-            let array_ref = if already_mut_ref {
-                format!("&mut *({array})")
-            } else {
-                format!("&mut ({array})")
-            };
-            if ty == self.tcx.types.u8 {
-                return Some(array_ref);
-            } else if ty == self.tcx.types.i8 {
-                self.bytemuck = true;
-                return Some(format!("bytemuck::cast_slice_mut::<_, u8>({array_ref})"));
-            }
-        }
-
-        let (cursor, ty) = self.slice_cursor_of_as_ptr(s, true, method_names)?;
-        if ty == self.tcx.types.u8 {
-            Some(cursor)
-        } else if ty == self.tcx.types.i8 {
-            self.bytemuck = true;
-            Some(format!("bytemuck::cast_slice_mut::<_, u8>({cursor})"))
+            let code = pprust::expr_to_string(array);
+            let borrow = if mutable { "&mut " } else { "&" };
+            let deref = if self.expr_is_ref(array) { "*" } else { "" };
+            let borrow = format!("{borrow}{deref}({code})");
+            (borrow, ty)
+        } else if let Some(cursor) = self.slice_cursor_of_as_ptr(s, mutable, reject_methods) {
+            cursor
+        } else if !mutable
+            && let lit = utils::ast::unwrap_cast_and_paren(s)
+            && matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
+        {
+            (pprust::expr_to_string(lit), self.tcx.types.u8)
         } else {
-            None
+            return None;
+        };
+        if ty != self.tcx.types.u8 && ty != self.tcx.types.i8 {
+            return None;
         }
+        if signed == (ty == self.tcx.types.i8) {
+            return Some(slice);
+        }
+        self.bytemuck = true;
+        let cast = if mutable {
+            "cast_slice_mut"
+        } else {
+            "cast_slice"
+        };
+        let elem = if signed { "i8" } else { "u8" };
+        Some(format!("bytemuck::{cast}::<_, {elem}>({slice})"))
     }
 
-    fn expr_is_mut_ref(&self, expr: &Expr) -> bool {
+    fn expr_is_ref(&self, expr: &Expr) -> bool {
         self.ast_to_hir
             .get_expr(expr.id, self.tcx)
             .is_some_and(|hir_expr| {
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
-                matches!(
-                    typeck.expr_ty(hir_expr).kind(),
-                    ty::TyKind::Ref(_, _, mutability) if mutability.is_mut()
-                )
+                matches!(typeck.expr_ty(hir_expr).kind(), ty::TyKind::Ref(..))
             })
     }
 
@@ -178,81 +158,70 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    pub fn transform_strcmp(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
-        let s1 = self.c_byte_slice(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        self.lib_items.insert(LibItem::Strcmp);
-        self.lib_items.insert(LibItem::Strncmp);
-        Some(utils::expr!("crate::c_lib::strcmp({s1}, {s2})"))
-    }
-
-    pub fn transform_strncmp(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
-        let s1 = self.c_byte_slice(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        let n = pprust::expr_to_string(n);
-        self.lib_items.insert(LibItem::Strncmp);
-        Some(utils::expr!(
-            "crate::c_lib::strncmp({s1}, {s2}, ({n}) as usize)"
-        ))
-    }
-
-    pub fn transform_strcpy(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
-        if same_ptr_receiver_root(s1, s2) {
-            return None;
+    pub(super) fn transform_string(&mut self, name: &str, args: &[ptr::P<Expr>]) -> Option<Expr> {
+        let [first, second, rest @ ..] = args else { return None };
+        let n = rest.first().map(|e| pprust::expr_to_string(e));
+        match name {
+            "strcmp" | "strncmp" => {
+                let left = self.c_char_slice(first)?;
+                let right = self.c_char_slice(second)?;
+                let count = n.map_or_else(String::new, |n| format!(", ({n}) as usize"));
+                Some(utils::expr!(
+                    "::proctor_libc::{name}({left}, {right}{count})"
+                ))
+            }
+            "strcpy" | "strcat" | "strncat" => {
+                if same_ptr_receiver_root(first, second) {
+                    return None;
+                }
+                let dst = self.byte_slice(first, true, true, &[])?;
+                let src = self.c_char_slice(second)?;
+                if let Some(n) = n {
+                    Some(utils::expr!(
+                        "{{ let ___n = ({n}) as usize; ::proctor_libc::strncat({dst}, {src}, ___n).as_mut_ptr() }}"
+                    ))
+                } else {
+                    Some(utils::expr!(
+                        "::proctor_libc::{name}({dst}, {src}).as_mut_ptr()"
+                    ))
+                }
+            }
+            "strchr" | "strrchr" | "strstr" => {
+                let needle = if name == "strstr" {
+                    self.c_char_slice(second)?
+                } else {
+                    format!("({}) as i32", pprust::expr_to_string(second))
+                };
+                let (slice, suffix, ptr) = self.search_input(first, true)?;
+                Some(utils::expr!(
+                    "::proctor_libc::{name}{suffix}({slice}, {needle}).map_or(std::ptr::null_mut(), |s| {ptr})"
+                ))
+            }
+            _ => unreachable!(),
         }
-        let s1 = self.c_byte_slice_mut(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        self.lib_items.insert(LibItem::Strcpy);
-        Some(utils::expr!("crate::c_lib::strcpy({s1}, {s2}) as *mut i8"))
     }
 
-    pub fn transform_strcat(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
-        if same_ptr_receiver_root(s1, s2) {
-            return None;
+    // Preserve the ability to write through a pointer returned into a mutable buffer.
+    pub(super) fn search_input(
+        &mut self,
+        e: &Expr,
+        signed: bool,
+    ) -> Option<(String, &'static str, &'static str)> {
+        if let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(e).kind
+            && call.seg.ident.as_str() == "as_mut_ptr"
+        {
+            Some((
+                self.byte_slice(e, signed, true, &[])?,
+                "_mut",
+                "s.as_mut_ptr()",
+            ))
+        } else {
+            Some((
+                self.byte_slice(e, signed, false, &[])?,
+                "",
+                "s.as_ptr().cast_mut()",
+            ))
         }
-        let s1 = self.c_byte_slice_mut(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        self.lib_items.insert(LibItem::Strcat);
-        self.lib_items.insert(LibItem::Strncat);
-        Some(utils::expr!("crate::c_lib::strcat({s1}, {s2}) as *mut i8"))
-    }
-
-    pub fn transform_strncat(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
-        if same_ptr_receiver_root(s1, s2) {
-            return None;
-        }
-        let s1 = self.c_byte_slice_mut(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        let n = pprust::expr_to_string(n);
-        self.lib_items.insert(LibItem::Strncat);
-        Some(utils::expr!(
-            "{{ let ___n = ({n}) as usize; crate::c_lib::strncat({s1}, {s2}, ___n) as *mut i8 }}"
-        ))
-    }
-
-    pub fn transform_strchr(&mut self, s: &Expr, c: &Expr) -> Option<Expr> {
-        let s = self.c_byte_slice(s)?;
-        let c = pprust::expr_to_string(c);
-        self.lib_items.insert(LibItem::Strchr);
-        Some(utils::expr!(
-            "crate::c_lib::strchr({s}, ({c}) as u8) as *mut i8"
-        ))
-    }
-
-    pub fn transform_strrchr(&mut self, s: &Expr, c: &Expr) -> Option<Expr> {
-        let s = self.c_byte_slice(s)?;
-        let c = pprust::expr_to_string(c);
-        self.lib_items.insert(LibItem::Strrchr);
-        Some(utils::expr!(
-            "crate::c_lib::strrchr({s}, ({c}) as u8) as *mut i8"
-        ))
-    }
-
-    pub fn transform_strstr(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
-        let s1 = self.c_byte_slice(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        self.lib_items.insert(LibItem::Strstr);
-        Some(utils::expr!("crate::c_lib::strstr({s1}, {s2}) as *mut i8"))
     }
 
     pub fn transform_strcspn(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
@@ -390,80 +359,3 @@ fn leading_ident(s: &str) -> Option<&str> {
         .unwrap_or(s.len());
     Some(&s[..end])
 }
-
-pub const STRCMP: &str = r#"
-pub fn strcmp(s1: &[u8], s2: &[u8]) -> i32 {
-    strncmp(s1, s2, usize::MAX)
-}
-"#;
-
-pub const STRNCMP: &str = r#"
-pub fn strncmp(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    for i in 0..n {
-        let c1 = s1.get(i).copied().unwrap_or(0);
-        let c2 = s2.get(i).copied().unwrap_or(0);
-        if c1 != c2 || c1 == 0 {
-            return c1 as i32 - c2 as i32;
-        }
-    }
-    0
-}
-"#;
-
-pub const STRCPY: &str = r#"
-pub fn strcpy<'a>(dst: &'a mut [u8], src: &[u8]) -> *mut u8 {
-    let len = src.iter().position(|&c| c == 0).map_or(src.len(), |i| i + 1);
-    dst[..len].copy_from_slice(&src[..len]);
-    dst.as_mut_ptr()
-}
-"#;
-
-pub const STRCAT: &str = r#"
-pub fn strcat<'a>(dst: &'a mut [u8], src: &[u8]) -> *mut u8 {
-    strncat(dst, src, usize::MAX)
-}
-"#;
-
-pub const STRNCAT: &str = r#"
-pub fn strncat<'a>(dst: &'a mut [u8], src: &[u8], n: usize) -> *mut u8 {
-    let dst_len = dst.iter().position(|&c| c == 0).unwrap_or(dst.len());
-    let src_len = src.iter().position(|&c| c == 0).unwrap_or(src.len()).min(n);
-    dst[dst_len..dst_len + src_len].copy_from_slice(&src[..src_len]);
-    if dst_len + src_len < dst.len() {
-        dst[dst_len + src_len] = 0;
-    }
-    dst.as_mut_ptr()
-}
-"#;
-
-pub const STRCHR: &str = r#"
-pub fn strchr(s: &[u8], c: u8) -> *mut u8 {
-    let s = std::ffi::CStr::from_bytes_until_nul(s).unwrap().to_bytes_with_nul();
-    s.iter()
-        .position(|&x| x == c)
-        .map_or(std::ptr::null_mut(), |i| s[i..].as_ptr() as *mut u8)
-}
-"#;
-
-pub const STRRCHR: &str = r#"
-pub fn strrchr(s: &[u8], c: u8) -> *mut u8 {
-    let s = std::ffi::CStr::from_bytes_until_nul(s).unwrap().to_bytes_with_nul();
-    s.iter()
-        .rposition(|&x| x == c)
-        .map_or(std::ptr::null_mut(), |i| s[i..].as_ptr() as *mut u8)
-}
-"#;
-
-pub const STRSTR: &str = r#"
-pub fn strstr(haystack: &[u8], needle: &[u8]) -> *mut u8 {
-    let haystack = std::ffi::CStr::from_bytes_until_nul(haystack).unwrap().to_bytes();
-    let needle = std::ffi::CStr::from_bytes_until_nul(needle).unwrap().to_bytes();
-    if needle.is_empty() {
-        return haystack.as_ptr() as *mut u8;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map_or(std::ptr::null_mut(), |i| haystack[i..].as_ptr() as *mut u8)
-}
-"#;

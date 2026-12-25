@@ -685,7 +685,6 @@ dependencies = [
  "tracing",
  "typed-arena",
  "utils",
- "xj_scanf_core",
 ]
 
 [[package]]
@@ -1793,6 +1792,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "typed-arena",
+ "xj_scanf_core",
 ]
 
 [[package]]
