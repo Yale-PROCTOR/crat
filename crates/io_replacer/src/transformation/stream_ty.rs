@@ -312,6 +312,17 @@ impl StreamType<'_> {
         }
     }
 
+    pub(super) fn unwrapped(self) -> Self {
+        match self {
+            Self::Option(t)
+            | Self::Ptr(t)
+            | Self::Ref(t)
+            | Self::Box(t)
+            | Self::ManuallyDrop(t) => t.unwrapped(),
+            _ => self,
+        }
+    }
+
     pub(super) fn can_flush(self) -> bool {
         match self {
             Self::File | Self::Stdout | Self::Stderr | Self::BufWriter(_) => true,
@@ -687,7 +698,6 @@ impl StreamExpr for TypedExpr<'_> {
 pub(super) enum StdStream {
     Stdin,
     Stdout,
-    #[allow(unused)]
     Stderr,
 }
 
@@ -705,7 +715,6 @@ impl StdExpr {
         Self(StdStream::Stdout)
     }
 
-    #[allow(unused)]
     #[inline]
     pub(super) fn stderr() -> Self {
         Self(StdStream::Stderr)

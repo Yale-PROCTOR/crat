@@ -10,6 +10,10 @@ fn run_test_with_config(s: &str, config: super::Config, includes: &[&str], exclu
     code.push_str(s);
     let res =
         compilation::run_compiler_on_str(&code, |tcx| super::replace_io(config, tcx)).unwrap();
+    assert_eq!(
+        res.dependencies.proctor_libc.get(),
+        res.code.contains("::proctor_libc::")
+    );
     let stripped = res
         .code
         .strip_prefix(FORMATTED_PREAMBLE.as_str())
@@ -28,7 +32,7 @@ fn run_test_with_config(s: &str, config: super::Config, includes: &[&str], exclu
 fn test_stdin() {
     run_test(
         "unsafe fn f() { fgetc(stdin); }",
-        &["crate::c_lib::rs_fgetc", "std::io::stdin"],
+        &["::proctor_libc::fgetc", "std::io::stdin"],
         &[],
     );
 }
@@ -37,7 +41,7 @@ fn test_stdin() {
 fn test_stdout() {
     run_test(
         "unsafe fn f() { fputc('a' as i32, stdout); }",
-        &["crate::c_lib::rs_fputc", "std::io::stdout"],
+        &["::proctor_libc::fputc", "std::io::stdout"],
         &[],
     );
 }
@@ -51,7 +55,7 @@ unsafe fn f() {
     fputc('a' as i32, stream);
     fputc('b' as i32, stream);
 }",
-        &["crate::c_lib::rs_fputc", "std::io::stdout"],
+        &["::proctor_libc::fputc", "std::io::stdout"],
         &["FILE"],
     );
 }
@@ -66,7 +70,7 @@ unsafe fn f() {
     fputc('a' as i32, stream);
     fputc('b' as i32, stream);
 }",
-        &["crate::c_lib::rs_fputc", "std::io::stdout"],
+        &["::proctor_libc::fputc", "std::io::stdout"],
         &["FILE"],
     );
 }
@@ -75,7 +79,7 @@ unsafe fn f() {
 fn test_stderr() {
     run_test(
         "unsafe fn f() { fputc('a' as i32, stderr); }",
-        &["crate::c_lib::rs_fputc", "std::io::stderr"],
+        &["::proctor_libc::fputc", "std::io::stderr"],
         &[],
     );
 }
@@ -92,7 +96,7 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -113,7 +117,7 @@ unsafe fn f(filename: &[libc::c_char]) {
             "std::ffi::CStr::from_bytes_until_nul",
             "bytemuck::cast_slice(&(filename))",
             "std::fs::File::open",
-            "crate::c_lib::rs_fgetc",
+            "::proctor_libc::fgetc",
             "drop",
         ],
         &["std::ffi::CStr::from_ptr", "fopen", "fclose"],
@@ -136,7 +140,7 @@ unsafe fn f() {
         &[
             "std::ffi::CStr::from_bytes_until_nul(&(filename))",
             "std::fs::File::create",
-            "crate::c_lib::rs_fputc",
+            "::proctor_libc::fputc",
             "drop",
         ],
         &[
@@ -155,14 +159,8 @@ fn test_remove_slice_path() {
 unsafe fn f(path: &mut [libc::c_char]) -> libc::c_int {
     remove(path.as_mut_ptr())
 }"#,
-        &[
-            "crate::c_lib::rs_remove",
-            "std::ffi::CStr::from_bytes_until_nul",
-            "bytemuck::cast_slice",
-            "pub(crate) fn rs_remove(path: &str)",
-            "std::fs::remove_file(path)",
-        ],
-        &["std::ffi::CStr::from_ptr", "pub(crate) unsafe fn rs_remove"],
+        &["::proctor_libc::remove", "&(path)"],
+        &["std::ffi::CStr::from_ptr", "mod c_lib", ".to_str()"],
     );
 }
 
@@ -174,12 +172,11 @@ unsafe fn f(path: *mut libc::c_char) -> libc::c_int {
     remove(path)
 }"#,
         &[
-            "crate::c_lib::rs_remove",
-            "std::ffi::CStr::from_ptr((path) as",
-            ".to_str().unwrap()",
-            "pub(crate) fn rs_remove(path: &str)",
+            "::proctor_libc::remove",
+            "std::ffi::CStr::from_ptr((path)",
+            ".to_bytes_with_nul()",
         ],
-        &["pub(crate) unsafe fn rs_remove"],
+        &["mod c_lib", ".to_str()"],
     );
 }
 
@@ -190,14 +187,8 @@ fn test_rename_slice_paths() {
 unsafe fn f(old_path: &mut [libc::c_char], new_path: &mut [libc::c_char]) -> libc::c_int {
     rename(old_path.as_mut_ptr(), new_path.as_mut_ptr())
 }"#,
-        &[
-            "crate::c_lib::rs_rename",
-            "std::ffi::CStr::from_bytes_until_nul",
-            "bytemuck::cast_slice",
-            "pub(crate) fn rs_rename(old: &str, new: &str)",
-            "std::fs::rename(old, new)",
-        ],
-        &["std::ffi::CStr::from_ptr", "pub(crate) unsafe fn rs_rename"],
+        &["::proctor_libc::rename", "&(old_path)", "&(new_path)"],
+        &["std::ffi::CStr::from_ptr", "mod c_lib", ".to_str()"],
     );
 }
 
@@ -218,7 +209,7 @@ unsafe fn f() {
     );
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgets", "drop"],
+        &["::proctor_libc::fgets", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -235,7 +226,7 @@ unsafe fn f() {
     fputc('a' as i32, stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "drop"],
+        &["::proctor_libc::fputc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -252,7 +243,7 @@ unsafe fn f() {
     rewind(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_rewind", "drop"],
+        &["::proctor_libc::rewind", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -441,7 +432,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     fgetc(stream);
     return fgetc(stream);
 }",
-        &["crate::c_lib::rs_fgetc", "TT", "Read"],
+        &["::proctor_libc::fgetc", "TT", "Read"],
         &["FILE"],
     );
 }
@@ -454,7 +445,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     getc(stream);
     return getc(stream);
 }",
-        &["crate::c_lib::rs_fgetc", "TT", "Read"],
+        &["::proctor_libc::fgetc", "TT", "Read"],
         &["FILE"],
     );
 }
@@ -467,7 +458,7 @@ unsafe fn f() -> libc::c_int {
     getchar();
     return getchar();
 }",
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["getchar"],
     );
 }
@@ -491,10 +482,11 @@ unsafe fn f(mut stream: *mut FILE) {
     );
 }",
         &[
-            "crate::c_lib::rs_fgets",
+            "::proctor_libc::fgets",
             "TT",
             "Read",
-            "if available.is_empty() {\n                if let Some(eof) = eof { *eof = 1; }\n                break;",
+            ".map_or(std::ptr::null_mut()",
+            "s.as_mut_ptr()",
         ],
         &["FILE"],
     );
@@ -518,7 +510,7 @@ unsafe fn f() {
         stdin,
     );
 }",
-        &["crate::c_lib::rs_fgets", "lock"],
+        &["::proctor_libc::fgets", "lock"],
         &["FILE"],
     );
 }
@@ -543,7 +535,7 @@ unsafe fn f(mut stream: *mut FILE) {
         stream,
     );
 }",
-        &["crate::c_lib::rs_fread", "TT", "Read"],
+        &["::proctor_libc::fread", "TT", "Read"],
         &["FILE"],
     );
 }
@@ -568,7 +560,7 @@ unsafe fn f() {
         stdin,
     );
 }",
-        &["crate::c_lib::rs_fread"],
+        &["::proctor_libc::fread"],
         &[],
     );
 }
@@ -669,8 +661,8 @@ unsafe extern "C" fn f(
     args_0 = args.clone();
     vfprintf(stream, fmt, args_0.as_va_list());
 }"#,
-        &["crate::c_lib::rs_vfprintf", "TT", "Write"],
-        &["FILE"],
+        &["vfprintf(stream, fmt, args_0.as_va_list())", "FILE"],
+        &["mod c_lib", "proctor_libc", "std::io::Write"],
     );
 }
 
@@ -683,8 +675,8 @@ unsafe extern "C" fn f(mut fmt: *const libc::c_char, mut args: ...) {
     args_0 = args.clone();
     vprintf(fmt, args_0.as_va_list());
 }"#,
-        &["crate::c_lib::rs_vfprintf", "std::io::stdout"],
-        &[],
+        &["vprintf(fmt, args_0.as_va_list())"],
+        &["mod c_lib", "proctor_libc", "std::io::stdout"],
     );
 }
 
@@ -738,7 +730,7 @@ unsafe fn f(mut s2: *const libc::c_char) {
     fprintf(stdout, s1, 0 as libc::c_int);
     fprintf(stderr, s2, 0 as libc::c_int);
 }"#,
-        &["write!", "crate::c_lib::rs_fprintf"],
+        &["write!", "::proctor_libc::fprintf"],
         &[],
     );
 }
@@ -752,8 +744,89 @@ unsafe fn f(mut s2: *const libc::c_char) {
     printf(s1, 0 as libc::c_int);
     printf(s2, 0 as libc::c_int);
 }"#,
-        &["write!", "crate::c_lib::rs_fprintf"],
+        &["write!", "::proctor_libc::printf"],
         &[],
+    );
+}
+
+#[test]
+fn test_printf_typed_arguments() {
+    run_test(
+        r#"
+unsafe fn f(fmt: *const libc::c_char, s: *const i8, p: *mut libc::c_void) -> i32 {
+    printf(fmt, -1i32, 2u32, -3i64, 4u64, 5.0f64, s, p)
+}"#,
+        &[
+            "::proctor_libc::printf",
+            "Argument::Int(",
+            "Argument::UInt(",
+            "Argument::Long(",
+            "Argument::ULong(",
+            "Argument::Double(",
+            "Argument::String(",
+            "Argument::Pointer(",
+            ".to_bytes_with_nul()",
+        ],
+        &["mod c_lib", "formatting_options", "VaList", ".to_str()"],
+    );
+}
+
+#[test]
+fn test_fprintf_byte_and_pointer_formats() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, p: *const i8, c: i32) -> i32 {
+    fprintf(stream, b"%p %c %.2x\0" as *const u8 as *const i8, p, c, 4u32)
+}"#,
+        &[
+            "::proctor_libc::fprintf",
+            "Argument::Pointer",
+            "Argument::Int",
+            "Argument::UInt",
+        ],
+        &["mod c_lib", "Argument::String", "as char", "FILE"],
+    );
+}
+
+#[test]
+fn test_printf_integer_derived_format_keeps_native_stream() {
+    run_test(
+        r#"
+unsafe fn f(words: *const i64) {
+    printf(*words as *const i8, *words.add(1));
+    fputc(10, stdout);
+}"#,
+        &["printf(*words as *const i8", "fputc(10, stdout)"],
+        &["proctor_libc", "std::io::stdout", "mod c_lib", "CStr"],
+    );
+}
+
+#[test]
+fn test_printf_precision_bounded_array_without_nul() {
+    run_test(
+        r#"
+unsafe fn f() -> i32 {
+    let bytes: [i8; 3] = [65, 66, 67];
+    printf(b"%.*s\0" as *const u8 as *const i8, 3i32, bytes.as_ptr())
+}"#,
+        &["::proctor_libc::printf", "Argument::String(&(bytes))"],
+        &["CStr", "from_raw_parts", "mod c_lib"],
+    );
+}
+
+#[test]
+fn test_printf_nested_stream_call() {
+    run_test(
+        r#"
+unsafe fn f(fmt: *const i8) -> i32 {
+    printf(fmt, fgetc(stdin))
+}"#,
+        &[
+            "::proctor_libc::printf",
+            "Argument::Int",
+            "::proctor_libc::fgetc",
+        ],
+        &["mod c_lib"],
     );
 }
 
@@ -798,8 +871,13 @@ unsafe fn f() {
         s,
     );
 }"#,
-        &["write!"],
-        &["printf"],
+        &[
+            "::proctor_libc::printf",
+            "Argument::Int",
+            "Argument::String",
+            "___precision_",
+        ],
+        &["mod c_lib", "std::ffi::CStr::from_bytes_until_nul"],
     );
 }
 
@@ -875,10 +953,10 @@ unsafe fn f(
     fputs(cursor.offset_by(start).as_ptr(), stdout);
 }"#,
         &[
-            "std::ffi::CStr::from_bytes_until_nul",
-            "bytemuck::cast_slice((cursor.offset_by(start)).as_slice())",
+            "Argument::String",
+            "(cursor.offset_by(start)).as_slice()",
             "(mut_cursor.offset_by(start)).as_deref().as_slice()",
-            "crate::c_lib::rs_fputs",
+            "::proctor_libc::fputs",
         ],
         &["std::ffi::CStr::from_ptr"],
     );
@@ -905,8 +983,8 @@ fn test_perror() {
 unsafe fn f() {
     perror(b"a\0" as *const u8 as *const libc::c_char);
 }"#,
-        &["crate::c_lib::rs_perror"],
-        &[],
+        &["perror("],
+        &["mod c_lib", "rs_perror", "proctor_libc"],
     );
 }
 
@@ -918,7 +996,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     fputc('a' as i32, stream);
     return fputc('b' as i32, stream);
 }",
-        &["crate::c_lib::rs_fputc", "TT", "Write"],
+        &["::proctor_libc::fputc", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -931,7 +1009,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     putc('a' as i32, stream);
     return putc('b' as i32, stream);
 }",
-        &["crate::c_lib::rs_fputc", "TT", "Write"],
+        &["::proctor_libc::fputc", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -944,7 +1022,7 @@ unsafe fn f() -> libc::c_int {
     putchar('a' as i32);
     return putchar('b' as i32);
 }",
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["putchar"],
     );
 }
@@ -957,7 +1035,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     fputs(b"a\0" as *const u8 as *const libc::c_char, stream);
     return fputs(b"b\0" as *const u8 as *const libc::c_char, stream);
 }"#,
-        &["crate::c_lib::rs_fputs", "TT", "Write"],
+        &["::proctor_libc::fputs", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -975,7 +1053,7 @@ unsafe fn f() -> libc::c_int {
     puts(b"a\0" as *const u8 as *const libc::c_char);
     return puts(c.as_mut_ptr()) + puts(b"b\0" as *const u8 as *const libc::c_char);
 }"#,
-        &["crate::c_lib::rs_puts"],
+        &["::proctor_libc::puts"],
         &[],
     );
 }
@@ -998,7 +1076,7 @@ unsafe fn f(mut stream: *mut FILE) {
         stream,
     );
 }"#,
-        &["crate::c_lib::rs_fwrite", "TT", "Write"],
+        &["::proctor_libc::fwrite", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -1021,7 +1099,7 @@ unsafe fn f() {
         stdout,
     );
 }"#,
-        &["crate::c_lib::rs_fwrite"],
+        &["::proctor_libc::fwrite"],
         &[],
     );
 }
@@ -1034,8 +1112,157 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     fflush(stream);
     return fflush(stream);
 }",
-        &["crate::c_lib::rs_fflush", "TT", "Write"],
+        &["std::io::Write::flush", "TT", "Write"],
         &["FILE"],
+    );
+}
+
+#[test]
+fn test_binary_element_counts_and_indicators() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, buf: *mut libc::c_void, size: usize, n: usize) -> bool {
+    let read = fread(buf, size as libc::c_ulong, n as libc::c_ulong, stream);
+    let eof = feof(stream);
+    let error = ferror(stream);
+    let written = fwrite(buf, size as libc::c_ulong, read, stdout);
+    written == read && error == 0 && eof == 0
+}"#,
+        &[
+            "::proctor_libc::fread",
+            "::proctor_libc::fwrite",
+            "___v < ___len",
+            "___status.is_ok()",
+            "___status.is_err()",
+            "checked_div(___size).unwrap_or(0) as u64",
+            "___len == 0",
+        ],
+        &["mod c_lib", "FILE"],
+    );
+}
+
+#[test]
+fn test_fgets_eof_on_partial_line() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE) -> i32 {
+    let mut buf: [i8; 12] = [0; 12];
+    fgets(buf.as_mut_ptr(), 12, stream);
+    feof(stream)
+}"#,
+        &[
+            "::proctor_libc::fgets",
+            "___reader.limit()",
+            "___status.is_ok()",
+            "_eof = 1",
+        ],
+        &["mod c_lib", "FILE"],
+    );
+}
+
+#[test]
+fn test_exit_flushes_rust_stdout_after_status_evaluation() {
+    run_test(
+        r#"
+extern "C" { fn exit(status: i32) -> !; }
+unsafe fn status() -> i32 { putchar(65) }
+unsafe fn f() -> ! { exit(status()) }
+"#,
+        &[
+            "let ___status = status();",
+            "std::io::Write::flush(&mut std::io::stdout())",
+            "exit(___status)",
+        ],
+        &["mod c_lib", "rs_fflush", "std::process::exit"],
+    );
+}
+
+#[test]
+fn test_immediate_exit_and_user_function_do_not_flush() {
+    run_test(
+        r#"
+extern "C" { fn _exit(status: i32) -> !; }
+fn exit(status: i32) {}
+unsafe fn f() -> ! {
+    putchar(65);
+    exit(1);
+    _exit(2)
+}
+"#,
+        &["exit(1)", "_exit(2)"],
+        &["Write::flush", "rs_fflush"],
+    );
+}
+
+#[test]
+fn test_fflush_null_includes_native_streams() {
+    run_test(
+        r#"
+unsafe fn f() -> i32 {
+    fflush(0 as *mut FILE);
+    fflush(std::ptr::null_mut())
+}"#,
+        &[
+            "Write::flush",
+            "std::io::stdout()",
+            "std::io::stderr()",
+            "fflush(std::ptr::null_mut())",
+        ],
+        &["rs_fflush", "mod c_lib", "proctor_libc"],
+    );
+}
+
+#[test]
+fn test_clearerr_resets_stdout_error_seen_by_native_stream() {
+    run_test(
+        r#"
+unsafe fn check(mut stream: *mut FILE) -> i32 {
+    ferror(stream)
+}
+unsafe fn output() {
+    fputc(1, stdout);
+    clearerr(stdout);
+}
+unsafe fn report() -> i32 {
+    check(stdout)
+}"#,
+        &[
+            "STDOUT_ERROR = 1",
+            "STDOUT_ERROR = 0",
+            "crate::c_lib::STDOUT_ERROR",
+        ],
+        &["rs_fputc"],
+    );
+}
+
+#[test]
+fn test_fflush_error_indicator() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE) -> i32 {
+    if fflush(stream) == 0 { return 0; }
+    ferror(stream)
+}"#,
+        &["std::io::Write::flush", "_error = 1", "-1"],
+        &["mod c_lib", "rs_fflush", "proctor_libc"],
+    );
+}
+
+#[test]
+fn test_fseek_returns_status() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, offset: libc::c_long, whence: i32) -> i32 {
+    fseek(stream, offset, whence)
+}"#,
+        &[
+            "::proctor_libc::fseek",
+            "SeekFrom::Start",
+            "SeekFrom::End",
+            "SeekFrom::Current",
+            "_ => -1",
+        ],
+        &["mod c_lib", "FILE"],
     );
 }
 
@@ -1047,7 +1274,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_long {
     ftell(stream);
     return ftell(stream);
 }",
-        &["crate::c_lib::rs_ftell", "TT", "Seek"],
+        &["::proctor_libc::ftell", "TT", "Seek"],
         &["FILE"],
     );
 }
@@ -1060,7 +1287,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_long {
     ftello(stream);
     return ftello(stream);
 }",
-        &["crate::c_lib::rs_ftell", "TT", "Seek"],
+        &["::proctor_libc::ftell", "TT", "Seek"],
         &["FILE", "ftello"],
     );
 }
@@ -1073,7 +1300,7 @@ unsafe fn f(mut stream: *mut FILE) {
     rewind(stream);
     rewind(stream);
 }",
-        &["crate::c_lib::rs_rewind", "TT", "Seek"],
+        &["::proctor_libc::rewind", "TT", "Seek"],
         &["FILE"],
     );
 }
@@ -1151,7 +1378,7 @@ unsafe fn f() {
     g(stream2);
     fclose(stream2);
 }"#,
-        &["AsRawFd", "as_raw_fd", "crate::c_lib::rs_fgetc"],
+        &["AsRawFd", "as_raw_fd", "::proctor_libc::fgetc"],
         &["FILE", "fileno"],
     );
 }
@@ -1174,13 +1401,30 @@ unsafe fn f() {
 }
 
 #[test]
+fn test_null_mut_arg_infers_stream_type() {
+    run_test(
+        r#"
+unsafe fn close_stream(mut fp: *mut FILE) {
+    if !fp.is_null() {
+        fclose(fp);
+    }
+}
+unsafe fn f() {
+    close_stream(std::ptr::null_mut());
+}"#,
+        &["close_stream::<std::fs::File>(None)"],
+        &["FILE", "null_mut", "fclose"],
+    );
+}
+
+#[test]
 fn test_second_arg() {
     run_test(
         "
 unsafe fn f(mut c: libc::c_int, mut stream: *mut FILE) {
     fputc(c, stream);
 }",
-        &["Write", "TT", "crate::c_lib::rs_fputc"],
+        &["Write", "TT", "::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -1194,7 +1438,7 @@ unsafe fn f(mut stream: *mut FILE) {
     fputc('a' as i32, stream);
     putchar('a' as i32);
 }",
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1208,7 +1452,7 @@ unsafe fn f(mut p: *mut libc::c_void) {
     fputc('a' as i32, stream);
     putchar('a' as i32);
 }",
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1228,7 +1472,7 @@ unsafe fn f() {
     putchar('a' as i32);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1249,7 +1493,7 @@ unsafe fn f() {
     putchar('a' as i32);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1266,7 +1510,7 @@ unsafe fn f(mut p: *mut libc::c_void) {
     fputc('a' as i32, stream);
     putchar('a' as i32);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1281,7 +1525,7 @@ unsafe fn f(mut p: *mut libc::c_void) {
     fputc('a' as i32, stream);
     putchar('a' as i32);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1307,7 +1551,7 @@ unsafe fn f(mut p: *mut libc::c_void) {
     fclose(s.stream);
     fgetc(stdin);
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &[],
     );
 }
@@ -1321,7 +1565,7 @@ unsafe fn f(mut p: *mut libc::c_void) -> *mut FILE {
     let mut stream: *mut FILE = p as *mut FILE;
     return stream;
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &[],
     );
 }
@@ -1337,7 +1581,7 @@ unsafe fn f(mut stream: *mut FILE) {
     }
     fputc('a' as i32, stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &[],
     );
 }
@@ -1353,7 +1597,7 @@ unsafe extern "C" fn f(mut x: libc::c_int, mut args: ...) {
     fputc(x, stream);
     fputc(x, stdout);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE"],
+        &["::proctor_libc::fputc", "FILE"],
         &[],
     );
 }
@@ -1373,7 +1617,7 @@ unsafe fn f() {
     fclose(stream);
     fgetc(stdin);
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &[],
     );
 }
@@ -1398,8 +1642,56 @@ unsafe fn f() {
     fgetc(s.f);
     fclose(s.f);
 }"#,
-        &["File", "open", "crate::c_lib::rs_fgetc", "drop"],
+        &["File", "open", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
+    );
+}
+
+#[test]
+fn test_init_stream_field_in_raw_storage() {
+    run_test(
+        r#"
+#[repr(C)]
+struct Output {
+    stream: *mut FILE,
+}
+unsafe fn f(outputs: *mut Output, i: isize) {
+    (*outputs.offset(i)).stream = std::ptr::null_mut();
+    (*outputs.offset(i)).stream = fopen(
+        b"a\0" as *const u8 as *const libc::c_char,
+        b"w\0" as *const u8 as *const libc::c_char,
+    );
+    fputc(65, (*outputs.offset(i)).stream);
+    fclose((*outputs.offset(i)).stream);
+}"#,
+        &[
+            "BufWriter",
+            "std::ptr::write(&raw mut",
+            "(*outputs.offset(i)).stream =",
+            ".take()",
+        ],
+        &["FILE", "ptr::write(&mut", ".stream = None"],
+    );
+}
+
+#[test]
+fn test_null_stream_field_through_reference_uses_assignment() {
+    run_test(
+        r#"
+#[repr(C)]
+struct Output {
+    stream: *mut FILE,
+}
+unsafe fn f(output: &mut Output) {
+    (*output).stream = std::ptr::null_mut();
+    (*output).stream = fopen(
+        b"a\0" as *const u8 as *const libc::c_char,
+        b"w\0" as *const u8 as *const libc::c_char,
+    );
+    fclose((*output).stream);
+}"#,
+        &[".stream = None", ".take()"],
+        &["FILE", "ptr::write"],
     );
 }
 
@@ -1426,7 +1718,7 @@ unsafe fn f(mut p: *mut s) {
 }"#,
         &[
             "std::fs::File::open",
-            "crate::c_lib::rs_fgetc",
+            "::proctor_libc::fgetc",
             "drop",
             "is_none",
         ],
@@ -1458,7 +1750,7 @@ unsafe fn f(mut p: *mut s) {
         fclose(borrowed.f);
     }
 }"#,
-        &["std::fs::File::open", "crate::c_lib::rs_fgetc", "drop"],
+        &["std::fs::File::open", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -1487,7 +1779,7 @@ unsafe fn f() {
     g(&mut s);
     fclose(stream);
 }"#,
-        &["File", "open", "crate::c_lib::rs_fgetc", "drop"],
+        &["File", "open", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -1518,7 +1810,7 @@ unsafe fn f() {
     g(&mut s);
     fclose(stream);
 }"#,
-        &["File", "open", "crate::c_lib::rs_fgetc", "drop"],
+        &["File", "open", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -1535,7 +1827,7 @@ unsafe fn f(mut stream: *mut FILE) {
     g(stream);
     g(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "TT", "Write"],
+        &["::proctor_libc::fputc", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -1552,7 +1844,7 @@ unsafe fn f() {
     g(stdout);
     g(stdout);
 }"#,
-        &["crate::c_lib::rs_fputc", "TT", "Write"],
+        &["::proctor_libc::fputc", "TT", "Write"],
         &["FILE"],
     );
 }
@@ -1572,7 +1864,7 @@ unsafe fn f() {
     }
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_error ="],
+        &["::proctor_libc::fgetc", "_error ="],
         &["FILE", "ferror"],
     );
 }
@@ -1592,7 +1884,7 @@ unsafe fn f() {
     }
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_eof ="],
+        &["::proctor_libc::fgetc", "_eof ="],
         &["FILE", "feof"],
     );
 }
@@ -1618,7 +1910,7 @@ unsafe fn f() {
     }
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_error ="],
+        &["::proctor_libc::fgetc", "_error ="],
         &["FILE", "ferror"],
     );
 }
@@ -1647,7 +1939,7 @@ unsafe fn f() {
     }
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_error =", "_eof ="],
+        &["::proctor_libc::fgetc", "_error =", "_eof ="],
         &["FILE", "ferror", "feof"],
     );
 }
@@ -1679,7 +1971,7 @@ unsafe fn f() {
     }
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_error =", "_eof ="],
+        &["::proctor_libc::fgetc", "_error =", "_eof ="],
         &["FILE", "ferror", "feof"],
     );
 }
@@ -1702,7 +1994,7 @@ unsafe fn f() {
     g(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "_error =", "_error: i32"],
+        &["::proctor_libc::fgetc", "_error =", "_error: i32"],
         &["FILE", "ferror"],
     );
 }
@@ -1728,7 +2020,7 @@ unsafe fn f() {
     fclose(stream);
 }"#,
         &[
-            "crate::c_lib::rs_fgetc",
+            "::proctor_libc::fgetc",
             "_error =",
             "_eof =",
             "_error: i32",
@@ -1752,7 +2044,7 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fclose"],
     );
 }
@@ -1772,8 +2064,8 @@ unsafe fn f() {
 }"#,
         &[
             "File",
-            "crate::c_lib::rs_fgetc",
-            "crate::c_lib::rs_fputc",
+            "::proctor_libc::fgetc",
+            "::proctor_libc::fputc",
             "drop",
         ],
         &["FILE", "fclose"],
@@ -1805,7 +2097,7 @@ unsafe fn f(mut x: libc::c_int) {
         pclose(stream);
     }
 }"#,
-        &["Box", "crate::c_lib::rs_fgetc", "drop"],
+        &["Box", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "popen", "fclose"],
     );
 }
@@ -1868,7 +2160,7 @@ unsafe fn f(mut x: libc::c_int) {
         pclose(stream);
     }
 }"#,
-        &["Box", "crate::c_lib::rs_fgetc", "drop"],
+        &["Box", "::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "popen", "fileno", "fclose"],
     );
 }
@@ -1882,7 +2174,7 @@ unsafe fn f(mut x: libc::c_int) {
     fputc('a' as i32, stream);
     fputc('a' as i32, stream);
 }"#,
-        &["Box", "crate::c_lib::rs_fputc"],
+        &["Box", "::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -1897,7 +2189,7 @@ unsafe fn f(mut mode: *const libc::c_char) {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "crate::c_lib::rs_fopen", "drop"],
+        &["::proctor_libc::fgetc", "crate::c_lib::rs_fopen", "drop"],
         &["FILE", "fclose"],
     );
 }
@@ -1912,7 +2204,7 @@ unsafe fn f() {
     fputc('a' as i32, stream);
     fclose(stream);
 }"#,
-        &["tempfile", "crate::c_lib::rs_fputc", "drop"],
+        &["tempfile", "::proctor_libc::fputc", "drop"],
         &["FILE", "tmpfile", "fclose"],
     );
 }
@@ -1931,7 +2223,7 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fdopen", "fclose"],
     );
 }
@@ -1971,7 +2263,7 @@ unsafe fn f() {
     fgetc((*s).stream);
     fclose((*s).stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -1993,7 +2285,7 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -2014,7 +2306,7 @@ unsafe fn f() {
     let mut stream: *mut FILE = g();
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "into_inner", "drop"],
+        &["::proctor_libc::fgetc", "into_inner", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -2035,7 +2327,7 @@ unsafe fn f() {
     let mut stream: *mut FILE = g();
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "into_inner", "drop"],
+        &["::proctor_libc::fputc", "into_inner", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -2068,7 +2360,7 @@ unsafe fn f(mut x: libc::c_int) {
         pclose(stream);
     }
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fopen", "fclose"],
     );
 }
@@ -2107,7 +2399,7 @@ unsafe fn f() {
     fputc('a' as i32, stream);
     fputc('b' as i32, stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2124,7 +2416,7 @@ unsafe fn f() {
     stream = stdout;
     fputc('a' as i32, stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2153,7 +2445,7 @@ unsafe fn f() {
     fputc('b' as i32, (*s).stream);
     fclose((*s).stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2176,7 +2468,7 @@ unsafe fn f() {
     fputc('a' as i32, s.stream);
     fputc('b' as i32, s.stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2205,7 +2497,7 @@ unsafe fn f() {
     fputc('b' as i32, (*s).stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2236,7 +2528,7 @@ unsafe fn f() {
     fputc('a' as i32, s.stream);
     fputc('b' as i32, s.stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2267,7 +2559,7 @@ unsafe fn f() {
     fputc('a' as i32, s.stream);
     fputc('b' as i32, s.stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2300,7 +2592,7 @@ unsafe fn f(mut x: libc::c_int) {
     fgetc(s.stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2322,7 +2614,7 @@ unsafe fn f(mut x: libc::c_int, mut s: *const s) {
     fputc('a' as i32, stream);
     fputc('b' as i32, stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -2356,7 +2648,7 @@ unsafe fn f(mut x: libc::c_int) {
     fgetc(t.stream);
     fclose(t.stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "Copy", "Clone"],
+        &["::proctor_libc::fgetc", "Copy", "Clone"],
         &["FILE"],
     );
 }
@@ -2395,7 +2687,7 @@ unsafe fn f(mut x: libc::c_int) {
     fgetc((*r.t).s.stream);
     fclose((*r.t).s.stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "Copy", "Clone"],
+        &["::proctor_libc::fgetc", "Copy", "Clone"],
         &["FILE"],
     );
 }
@@ -2442,7 +2734,7 @@ unsafe fn f(mut x: libc::c_int) {
     fgetc(s.stream);
     fclose(s.stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE", "Copy", "Clone"],
     );
 }
@@ -2468,7 +2760,7 @@ unsafe fn f(mut x: libc::c_int) {
     fgetc(u.stream);
     fclose(u.stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2485,7 +2777,7 @@ unsafe fn f() {
     fgetc(stream);
     fgetc(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2514,7 +2806,7 @@ unsafe fn f() {
         ),
     );
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2534,7 +2826,7 @@ unsafe fn f() {
     g(0 as *mut FILE);
     g(stdin);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2555,7 +2847,7 @@ unsafe fn f() {
     stream0 = stdin;
     g(0 as *mut FILE);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["FILE"],
     );
 }
@@ -2577,7 +2869,7 @@ unsafe fn f() {
     fgetc(stream0);
     g(stream0);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop"],
+        &["::proctor_libc::fgetc", "drop"],
         &["FILE", "fclose"],
     );
 }
@@ -2613,7 +2905,7 @@ unsafe fn f(mut x: libc::c_int) {
         &[
             "BufRead",
             "scan_d",
-            "crate::c_lib::rs_fputc",
+            "::proctor_libc::fputc",
             "crate::c_lib::rs_fopen",
         ],
         &["FILE", "fscanf", "fclose"],
@@ -2634,7 +2926,7 @@ unsafe fn f(mut p: *mut libc::c_void) {
     let mut stream: *mut FILE = p as *mut FILE;
     h.unwrap()(p as *mut FILE);
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &["getchar"],
     );
 }
@@ -2655,7 +2947,7 @@ unsafe fn f() {
     fclose(stream);
     getchar();
 }"#,
-        &["crate::c_lib::rs_fgetc", "FILE"],
+        &["::proctor_libc::fgetc", "FILE"],
         &["getchar"],
     );
 }
@@ -2675,7 +2967,7 @@ unsafe fn f() {
     funlockfile(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "lock", "unlock"],
+        &["::proctor_libc::fputc", "lock", "unlock"],
         &["flockfile", "funlockfile"],
     );
 }
@@ -2690,7 +2982,7 @@ unsafe fn f() {
     fputc('b' as i32, stderr);
     funlockfile(stderr);
 }"#,
-        &["crate::c_lib::rs_fputc", "lock", "drop"],
+        &["::proctor_libc::fputc", "lock", "drop"],
         &["flockfile", "funlockfile"],
     );
 }
@@ -2706,7 +2998,7 @@ unsafe fn f(mut x: libc::c_int) {
     fputc('b' as i32, stream);
     funlockfile(stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "lock", "drop"],
+        &["::proctor_libc::fputc", "lock", "drop"],
         &["flockfile", "funlockfile"],
     );
 }
@@ -2741,7 +3033,7 @@ unsafe fn f() {
     fclose(u.y.stream);
 }"#,
         &[
-            "crate::c_lib::rs_fgetc",
+            "::proctor_libc::fgetc",
             "File",
             "ManuallyDrop",
             "ptr::write",
@@ -2760,7 +3052,7 @@ unsafe fn f() {
     fflush(stream[0 as libc::c_int as usize]);
     putchar('a' as i32);
 }"#,
-        &["crate::c_lib::rs_fputc", "FILE", "fflush"],
+        &["::proctor_libc::fputc", "FILE", "fflush"],
         &["putchar"],
     );
 }
@@ -2788,7 +3080,7 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc", "drop", "File"],
+        &["::proctor_libc::fgetc", "drop", "File"],
         &["fopen", "fclose", "FILE"],
     );
 }
@@ -2809,7 +3101,7 @@ unsafe fn f() {
         &[
             "open_temp(&raw mut",
             "tempfile",
-            "crate::c_lib::rs_fputc",
+            "::proctor_libc::fputc",
             "drop",
         ],
         &["FILE", "tmpfile", "fclose"],
@@ -2839,7 +3131,7 @@ unsafe fn f(mut fmt: *const libc::c_char) {
     fclose(stream);
     putchar('a' as i32);
 }"#,
-        &["crate::c_lib::rs_fputc", "fopen", "fclose", "FILE"],
+        &["::proctor_libc::fputc", "fopen", "fclose", "FILE"],
         &["putchar"],
     );
 }
@@ -2867,7 +3159,7 @@ unsafe fn f() {
     g(Some(h1 as unsafe extern "C" fn(*mut FILE) -> ()));
     g(Some(h2 as unsafe extern "C" fn(*mut FILE) -> ()));
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["fopen", "fclose", "FILE", "TT"],
     );
 }
@@ -2916,7 +3208,7 @@ unsafe fn f() {
         1 as libc::c_int,
     );
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["fopen", "fclose", "FILE", "TT"],
     );
 }
@@ -2967,7 +3259,7 @@ unsafe fn f() {
     (s.func).unwrap()(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["fopen", "fclose", "FILE"],
     );
 }
@@ -2996,7 +3288,7 @@ unsafe fn f() {
     g(stream, Some(h as unsafe extern "C" fn(*mut FILE) -> ()));
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["fopen", "fclose", "FILE"],
     );
 }
@@ -3029,7 +3321,7 @@ unsafe fn e() {
     f(stream);
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fgetc"],
+        &["::proctor_libc::fgetc"],
         &["fopen", "fclose", "FILE"],
     );
 }
@@ -3058,7 +3350,7 @@ unsafe fn f() {
     g(stream, Some(h1 as unsafe extern "C" fn(*mut FILE) -> ()));
     fclose(stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["fopen", "fclose", "FILE"],
     );
 }
@@ -3083,7 +3375,7 @@ unsafe fn f(mut s: *mut s) {
     h.unwrap()((*s).stream);
     h.unwrap()((*s).stream);
 }"#,
-        &["crate::c_lib::rs_fputc", "Stdout"],
+        &["::proctor_libc::fputc", "Stdout"],
         &["FILE"],
     );
 }
@@ -3121,7 +3413,7 @@ pub unsafe extern "C" fn f(mut x: libc::c_int, mut s: *mut s) {
     fputc('a' as i32, stream);
     fputc('b' as i32, stream);
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -3143,7 +3435,7 @@ pub unsafe extern "C" fn f(mut x: libc::c_int, mut s: *mut s) {
         fputc('b' as i32, stream);
     }
 }"#,
-        &["crate::c_lib::rs_fputc"],
+        &["::proctor_libc::fputc"],
         &["FILE"],
     );
 }
@@ -3191,9 +3483,7 @@ unsafe fn foo(mut s: Option<&mut s>) {
 const PREAMBLE: &str = r#"
 #![feature(extern_types)]
 #![feature(c_variadic)]
-#![feature(formatting_options)]
 #![feature(derive_clone_copy)]
-#![feature(coverage_attribute)]
 #[macro_use]
 extern crate c2rust_bitfields;
 use ::libc;

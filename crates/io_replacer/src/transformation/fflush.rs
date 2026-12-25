@@ -1,30 +1,37 @@
-use rustc_ast::*;
+use rustc_ast::Expr;
+use rustc_ast_pretty::pprust;
+use utils::expr;
 
 use super::{
     stream_ty::*,
-    transform::LibItem,
     visitor::{IndicatorCheck, TransformVisitor},
 };
 
 impl TransformVisitor<'_, '_, '_> {
-    #[inline]
     pub(super) fn transform_fflush<S: StreamExpr>(
         &self,
         stream: &S,
         ic: IndicatorCheck<'_>,
     ) -> Expr {
-        let stream_str = stream.borrow_for(StreamTrait::Write);
-        self.lib_items.borrow_mut().insert(LibItem::Fflush);
-        self.update_error_no_eof(ic, format!("crate::c_lib::rs_fflush({stream_str})"), stream)
+        let writer = stream.borrow_for(StreamTrait::Write);
+        let on_error = self.error_handling_no_eof(ic, stream);
+        expr!(
+            "match std::io::Write::flush({writer}) {{
+            Ok(()) => 0,
+            Err(_) => {{ {on_error} -1 }}
+        }}"
+        )
     }
-}
 
-pub(super) static FFLUSH: &str = r#"
-#[inline]
-pub(crate) fn rs_fflush<W: std::io::Write>(mut stream: W) -> (i32, i32) {
-    match stream.flush() {
-        Ok(_) => (0, 0),
-        Err(_) => (-1, 1),
+    pub(super) fn transform_fflush_all(&self, original: &Expr) -> Expr {
+        // Native fflush(NULL) still owns the flush of any untranslated streams.
+        let stdout = self.transform_fflush(&StdExpr::stdout(), IndicatorCheck::default());
+        let stderr = self.transform_fflush(&StdExpr::stderr(), IndicatorCheck::default());
+        expr!(
+            "({}) | ({}) | ({})",
+            pprust::expr_to_string(&stdout),
+            pprust::expr_to_string(&stderr),
+            pprust::expr_to_string(original)
+        )
     }
 }
-"#;

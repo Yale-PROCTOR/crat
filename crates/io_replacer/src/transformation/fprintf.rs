@@ -2,7 +2,8 @@ use std::{fmt::Write as _, ops::Deref};
 
 use rustc_ast::*;
 use rustc_ast_pretty::pprust;
-use rustc_span::Symbol;
+use rustc_hir as hir;
+use rustc_middle::ty::{IntTy, TyCtxt, TyKind, UintTy};
 use utils::{
     expr,
     file::fprintf::{self, Conversion, FlagChar, Width},
@@ -11,30 +12,38 @@ use utils::{
 use super::{
     likely_lit::LikelyLit,
     stream_ty::*,
-    transform::LibItem,
     visitor::{IndicatorCheck, TransformVisitor},
 };
 
-pub(super) const FPRINTF_ITEMS: [LibItem; 8] = [
-    LibItem::Fprintf,
-    LibItem::Vfprintf,
-    LibItem::Xu8,
-    LibItem::Xu16,
-    LibItem::Xu32,
-    LibItem::Xu64,
-    LibItem::Gf64,
-    LibItem::Af64,
-];
-
-pub(super) const VFPRINTF_ITEMS: [LibItem; 7] = [
-    LibItem::Vfprintf,
-    LibItem::Xu8,
-    LibItem::Xu16,
-    LibItem::Xu32,
-    LibItem::Xu64,
-    LibItem::Gf64,
-    LibItem::Af64,
-];
+pub(super) fn needs_native_printf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    name: &str,
+    args: &[hir::Expr<'tcx>],
+) -> bool {
+    if name.starts_with('v') {
+        return true;
+    }
+    let index = usize::from(name == "fprintf");
+    let Some(fmt) = args.get(index) else { return true };
+    let typeck = tcx.typeck(fmt.hir_id.owner);
+    // An interpreter can pass its entire argument stack as machine words.
+    // Literal integer arguments are typed, but an integer-derived format
+    // pointer gives us no way to distinguish numbers from string addresses.
+    let mut inner = fmt;
+    while let hir::ExprKind::Cast(src, _) = inner.kind {
+        if typeck.expr_ty(src).is_integral() {
+            return true;
+        }
+        inner = src;
+    }
+    if matches!(inner.kind, hir::ExprKind::Lit(_)) {
+        return false;
+    }
+    args[index + 1..].iter().any(|arg| {
+        let ty = typeck.expr_ty(arg);
+        !ty.is_numeric() && !ty.is_raw_ptr()
+    })
+}
 
 impl TransformVisitor<'_, '_, '_> {
     pub(super) fn transform_fprintf<S: StreamExpr, E: Deref<Target = Expr>>(
@@ -44,47 +53,157 @@ impl TransformVisitor<'_, '_, '_> {
         args: &[E],
         ctx: FprintfCtx<'_>,
     ) -> Expr {
-        match LikelyLit::from_expr(fmt) {
-            LikelyLit::Lit(fmt) => return self.transform_fprintf_lit(stream, fmt, args, ctx),
-            LikelyLit::Path(_, span) => {
-                let loc = self.hir.bound_span_to_loc[&span];
-                let static_span = self.hir.loc_to_binding_span[&loc];
-                if let Some(fmt) = self.analysis_res.static_span_to_lit.get(&static_span) {
-                    return self.transform_fprintf_lit(stream, *fmt, args, ctx);
+        let literal = match LikelyLit::from_expr(fmt) {
+            LikelyLit::Lit(lit) => Some(lit),
+            LikelyLit::Path(span) => self
+                .hir
+                .bound_span_to_loc
+                .get(&span)
+                .and_then(|loc| self.hir.loc_to_binding_span.get(loc))
+                .and_then(|span| self.analysis_res.static_span_to_lit.get(span))
+                .copied(),
+            _ => None,
+        };
+        let mut specs = vec![];
+        if let Some(lit) = literal {
+            let buf = utils::unescape_byte_str(lit.as_str());
+            if ctx.wide {
+                let buf = buf
+                    .chunks_exact(4)
+                    .map(|c| {
+                        u32::from_le_bytes(c.try_into().unwrap())
+                            .try_into()
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                return self.transform_fprintf_lit(stream, &buf, args, ctx);
+            }
+            let buf = buf.split(|b| *b == 0).next().unwrap();
+            if !buf.contains(&b'$') {
+                specs = fprintf::parse_specs(buf);
+                if std::str::from_utf8(buf).is_ok()
+                    && specs.iter().all(|spec| {
+                        matches!(
+                            spec.conversion,
+                            Conversion::Int
+                                | Conversion::Unsigned
+                                | Conversion::Str
+                                | Conversion::Percent
+                        ) && spec.flags.is_empty()
+                            && spec.width.is_none()
+                            && spec.precision.is_none()
+                    })
+                    && args.len()
+                        == specs
+                            .iter()
+                            .filter(|spec| spec.conversion != Conversion::Percent)
+                            .count()
+                {
+                    return self.transform_fprintf_lit(stream, buf, args, ctx);
                 }
             }
-            _ => {}
         }
-        let stream_str = stream.borrow_for(StreamTrait::Write);
-        let fmt = pprust::expr_to_string(fmt);
-        let mut s = format!("crate::c_lib::rs_fprintf({stream_str}, {fmt}");
-        for arg in args {
-            let arg = pprust::expr_to_string(arg);
-            s.push_str(", ");
-            s.push_str(&arg);
+
+        let mut conversions = vec![];
+        for spec in specs {
+            if spec.width == Some(Width::Asterisk) {
+                conversions.push(None);
+            }
+            if spec.precision == Some(Width::Asterisk) {
+                conversions.push(None);
+            }
+            if spec.conversion != Conversion::Percent {
+                conversions.push(Some(spec));
+            }
         }
-        s.push(')');
-        self.lib_items.borrow_mut().extend(FPRINTF_ITEMS);
-        self.update_error_no_eof(ctx.ic, s, stream)
+        let mut setup = String::new();
+        let mut arguments = String::new();
+        for (i, arg) in args.iter().enumerate() {
+            let spec = conversions.get(i).and_then(Option::as_ref);
+            let next = conversions.get(i + 1).and_then(Option::as_ref);
+            let code = pprust::expr_to_string(arg);
+            let arg = if next.is_some_and(|s| {
+                s.conversion == Conversion::Str && s.precision == Some(Width::Asterisk)
+            }) {
+                write!(setup, "let ___precision_{i} = ({code}) as i32;").unwrap();
+                format!("Int(___precision_{i})")
+            } else if spec.is_some_and(|s| s.conversion == Conversion::Pointer) {
+                format!("Pointer(({code}) as usize)")
+            } else if let Some(spec) = spec
+                && spec.conversion == Conversion::Str
+            {
+                let bytes = match spec.precision {
+                    None => self.c_string_bytes(arg),
+                    Some(width) => self.signed_byte_slice(arg).unwrap_or_else(|| {
+                        let limit = match width {
+                            Width::Decimal(n) => format!("{n}usize"),
+                            Width::Asterisk => format!("___precision_{} as usize", i - 1),
+                        };
+                        // A precision-bounded %s may have no terminator. The
+                        // allocation can also end at a NUL before the limit.
+                        format!(
+                            "{{
+                            let ___p = ({code}) as *const i8;
+                            let mut ___n = 0;
+                            while ___n < {limit} {{
+                                ___n += 1;
+                                if *___p.add(___n - 1) == 0 {{ break; }}
+                            }}
+                            if ___n == 0 {{ &[] }} else {{ std::slice::from_raw_parts(___p, ___n) }}
+                        }}"
+                        )
+                    }),
+                };
+                format!("String({bytes})")
+            } else {
+                self.printf_argument(arg)
+            };
+            write!(arguments, "::proctor_libc::Argument::{arg}, ").unwrap();
+        }
+        let fmt = self.c_string_bytes(fmt);
+        let call = if stream.ty() == StreamType::Stdout {
+            format!("::proctor_libc::printf({fmt}, &[{arguments}])")
+        } else {
+            let writer = stream.borrow_for(StreamTrait::Write);
+            format!("::proctor_libc::fprintf({writer}, {fmt}, &[{arguments}])")
+        };
+        let result = self.write_result(ctx.ic, call, stream);
+        if setup.is_empty() {
+            result
+        } else {
+            expr!("{{ {setup} {} }}", pprust::expr_to_string(&result))
+        }
+    }
+
+    fn printf_argument(&self, arg: &Expr) -> String {
+        let code = pprust::expr_to_string(arg);
+        let hir = self
+            .ast_to_hir
+            .get_expr(utils::ast::unwrap_paren(arg).id, self.tcx)
+            .unwrap();
+        let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
+        match ty.kind() {
+            TyKind::Int(IntTy::I64 | IntTy::Isize) => format!("Long(({code}) as i64)"),
+            TyKind::Int(_) => format!("Int(({code}) as i32)"),
+            TyKind::Uint(UintTy::U64 | UintTy::Usize) => format!("ULong(({code}) as u64)"),
+            TyKind::Uint(_) => format!("UInt(({code}) as u32)"),
+            TyKind::Float(_) => format!("Double(({code}) as f64)"),
+            TyKind::RawPtr(pointee, _) if *pointee == self.tcx.types.i8 => {
+                format!("String({})", self.c_string_bytes(arg))
+            }
+            TyKind::RawPtr(..) => format!("Pointer(({code}) as usize)"),
+            _ => format!("LongDouble({code})"),
+        }
     }
 
     pub(super) fn transform_fprintf_lit<S: StreamExpr, E: Deref<Target = Expr>>(
         &self,
         stream: &S,
-        fmt: Symbol,
+        buf: &[u8],
         args: &[E],
         ctx: FprintfCtx<'_>,
     ) -> Expr {
-        let mut buf = utils::unescape_byte_str(fmt.as_str());
-        if ctx.wide {
-            let mut new_buf: Vec<u8> = vec![];
-            for c in buf.chunks_exact(4) {
-                let c = u32::from_le_bytes(c.try_into().unwrap());
-                new_buf.push(c.try_into().unwrap());
-            }
-            buf = new_buf;
-        }
-        let rsfmt = to_rust_format(&buf);
+        let rsfmt = to_rust_format(buf);
         assert!(args.len() >= rsfmt.casts.len());
         let mut new_args = String::new();
         let mut width_args = String::new();
@@ -146,19 +265,6 @@ impl TransformVisitor<'_, '_, '_> {
 }}, "
                 )
                 .unwrap(),
-                "crate::c_lib::Xu8" | "crate::c_lib::Xu16" | "crate::c_lib::Xu32"
-                | "crate::c_lib::Xu64" | "crate::c_lib::Gf64" | "crate::c_lib::Af64" => {
-                    match cast {
-                        "crate::c_lib::Xu8" => self.lib_items.borrow_mut().insert(LibItem::Xu8),
-                        "crate::c_lib::Xu16" => self.lib_items.borrow_mut().insert(LibItem::Xu16),
-                        "crate::c_lib::Xu32" => self.lib_items.borrow_mut().insert(LibItem::Xu32),
-                        "crate::c_lib::Xu64" => self.lib_items.borrow_mut().insert(LibItem::Xu64),
-                        "crate::c_lib::Gf64" => self.lib_items.borrow_mut().insert(LibItem::Gf64),
-                        "crate::c_lib::Af64" => self.lib_items.borrow_mut().insert(LibItem::Af64),
-                        _ => panic!(),
-                    };
-                    write!(args, "{cast}(({arg_str}) as _), ").unwrap()
-                }
                 _ => write!(args, "({arg_str}) as {cast}, ").unwrap(),
             }
         }
@@ -200,25 +306,6 @@ impl TransformVisitor<'_, '_, '_> {
                 self.error_handling_no_eof(ctx.ic, stream),
             )
         }
-    }
-
-    #[inline]
-    pub(super) fn transform_vfprintf<S: StreamExpr>(
-        &self,
-        stream: &S,
-        fmt: &Expr,
-        args: &Expr,
-        ic: IndicatorCheck<'_>,
-    ) -> Expr {
-        let stream_str = stream.borrow_for(StreamTrait::Write);
-        let fmt = pprust::expr_to_string(fmt);
-        let args = pprust::expr_to_string(args);
-        self.lib_items.borrow_mut().extend(VFPRINTF_ITEMS);
-        self.update_error_no_eof(
-            ic,
-            format!("crate::c_lib::rs_vfprintf({stream_str}, {fmt}, {args})"),
-            stream,
-        )
     }
 }
 
@@ -326,695 +413,3 @@ pub(super) fn to_rust_format(mut remaining: &[u8]) -> RustFormat {
         width_args,
     }
 }
-
-pub(super) const FPRINTF: &str = r#"
-#[inline]
-pub(crate) unsafe extern "C" fn rs_fprintf<W: std::io::Write>(
-    stream: W,
-    fmt: *const i8,
-    args: ...
-) -> (i32, i32) {
-    let mut args_0: ::std::ffi::VaListImpl;
-    args_0 = args.clone();
-    rs_vfprintf(stream, fmt, args_0.as_va_list())
-}
-"#;
-
-pub(super) const VFPRINTF: &str = r#"
-pub(crate) unsafe fn rs_vfprintf<W: std::io::Write>(
-    mut stream: W,
-    fmt: *const i8,
-    mut args: std::ffi::VaList,
-) -> (i32, i32) {
-    let fmt = std::ffi::CStr::from_ptr(fmt as _);
-    let mut state = PrintfState::Percent;
-    let mut flags = Vec::new();
-    let mut width = None;
-    let mut precision = None;
-    let mut length = None;
-    let mut conversion = None;
-    let mut count = 0;
-    for c in fmt.to_bytes() {
-        if state == PrintfState::Percent {
-            if *c == b'%' {
-                state = PrintfState::Flag;
-            } else {
-                match stream.write_all(&[*c]) {
-                    Ok(_) => count += 1,
-                    Err(_) => return (-1, 1),
-                }
-            }
-        } else if (b'1'..=b'9').contains(c) || (*c == b'0' && state != PrintfState::Flag) {
-            match state {
-                PrintfState::Flag => {
-                    width = Some(PrintfWidth::Decimal((c - b'0') as usize));
-                    state = PrintfState::Width;
-                }
-                PrintfState::Width => {
-                    let Some(PrintfWidth::Decimal(n)) = &mut width else { panic!() };
-                    *n = *n * 10 + (c - b'0') as usize;
-                }
-                PrintfState::Precision => match &mut precision {
-                    None => precision = Some(PrintfWidth::Decimal((c - b'0') as usize)),
-                    Some(PrintfWidth::Decimal(n)) => *n = *n * 10 + (c - b'0') as usize,
-                    _ => panic!(),
-                },
-                _ => panic!(),
-            }
-        } else if let Some(flag) = PrintfFlagChar::from_u8(*c) {
-            flags.push(flag);
-        } else if *c == b'*' {
-            match state {
-                PrintfState::Flag => {
-                    width = Some(PrintfWidth::Asterisk);
-                    state = PrintfState::Period;
-                }
-                PrintfState::Precision => {
-                    precision = Some(PrintfWidth::Asterisk);
-                    state = PrintfState::Length;
-                }
-                _ => panic!(),
-            }
-        } else if *c == b'.' {
-            if matches!(
-                state,
-                PrintfState::Flag | PrintfState::Width | PrintfState::Period
-            ) {
-                state = PrintfState::Precision;
-            } else {
-                panic!()
-            }
-        } else if let Some(len) = PrintfLengthMod::from_u8(*c) {
-            match len {
-                PrintfLengthMod::Short => match state {
-                    PrintfState::Flag
-                    | PrintfState::Width
-                    | PrintfState::Period
-                    | PrintfState::Precision
-                    | PrintfState::Length => {
-                        state = PrintfState::H;
-                    }
-                    PrintfState::H => {
-                        length = Some(PrintfLengthMod::Char);
-                        state = PrintfState::Conversion;
-                    }
-                    _ => panic!(),
-                },
-                PrintfLengthMod::Long => match state {
-                    PrintfState::Flag
-                    | PrintfState::Width
-                    | PrintfState::Period
-                    | PrintfState::Precision
-                    | PrintfState::Length => {
-                        state = PrintfState::L;
-                    }
-                    PrintfState::L => {
-                        length = Some(PrintfLengthMod::LongLong);
-                        state = PrintfState::Conversion;
-                    }
-                    _ => panic!(),
-                },
-                _ => {
-                    length = Some(len);
-                    state = PrintfState::Conversion;
-                }
-            }
-        } else if let Some(conv) = PrintfConversion::from_u8(*c) {
-            match state {
-                PrintfState::Flag
-                | PrintfState::Width
-                | PrintfState::Period
-                | PrintfState::Precision
-                | PrintfState::Length
-                | PrintfState::Conversion => {
-                    conversion = Some(conv);
-                }
-                PrintfState::H => {
-                    length = Some(PrintfLengthMod::Short);
-                    conversion = Some(conv);
-                }
-                PrintfState::L => {
-                    length = Some(PrintfLengthMod::Long);
-                    conversion = Some(conv);
-                }
-                _ => panic!(),
-            }
-        } else {
-            panic!()
-        }
-        if let Some(conversion) = conversion.take() {
-            let mut opt = std::fmt::FormattingOptions::new();
-            let mut minus = false;
-            for flag in flags.drain(..) {
-                match flag {
-                    PrintfFlagChar::Apostrophe => panic!(),
-                    PrintfFlagChar::Minus => {
-                        minus = true;
-                    }
-                    PrintfFlagChar::Plus => {
-                        opt.sign(Some(std::fmt::Sign::Plus));
-                    }
-                    PrintfFlagChar::Space => panic!(),
-                    PrintfFlagChar::Hash => {
-                        opt.alternate(true);
-                    }
-                    PrintfFlagChar::Zero => {
-                        opt.sign_aware_zero_pad(true);
-                    }
-                }
-            }
-            if minus {
-                opt.align(Some(std::fmt::Alignment::Left));
-            } else {
-                opt.align(Some(std::fmt::Alignment::Right));
-            }
-            if let Some(width) = width.take() {
-                match width {
-                    PrintfWidth::Asterisk => {
-                        let width = args.arg::<u32>() as u16;
-                        opt.width(Some(width));
-                    }
-                    PrintfWidth::Decimal(n) => {
-                        opt.width(Some(n as u16));
-                    }
-                }
-            }
-            if let Some(precision) = precision.take() {
-                match precision {
-                    PrintfWidth::Asterisk => {
-                        let precision = args.arg::<u32>() as u16;
-                        opt.precision(Some(precision));
-                    }
-                    PrintfWidth::Decimal(n) => {
-                        opt.precision(Some(n as u16));
-                    }
-                }
-            }
-            match conversion {
-                PrintfConversion::Double => {
-                    if opt.get_precision().is_none() {
-                        opt.precision(Some(6));
-                    }
-                }
-                PrintfConversion::Pointer => {
-                    opt.alternate(true);
-                }
-                _ => {}
-            }
-            let mut s = String::new();
-            let mut fmt = std::fmt::Formatter::new(&mut s, opt);
-            match (conversion, length.take()) {
-                (PrintfConversion::Int, None) => {
-                    let v = args.arg::<i32>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Int, Some(PrintfLengthMod::Char)) => {
-                    let v = args.arg::<i32>() as i8;
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Int, Some(PrintfLengthMod::Short)) => {
-                    let v = args.arg::<i32>() as i16;
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (
-                    PrintfConversion::Int,
-                    Some(
-                        PrintfLengthMod::Long
-                        | PrintfLengthMod::LongLong
-                        | PrintfLengthMod::IntMax
-                        | PrintfLengthMod::Size,
-                    ),
-                ) => {
-                    let v = args.arg::<i64>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Int, Some(PrintfLengthMod::PtrDiff)) => {
-                    let v = args.arg::<u64>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Int, Some(PrintfLengthMod::LongDouble)) => panic!(),
-                (PrintfConversion::Octal, None) => {
-                    let v = args.arg::<u32>();
-                    if std::fmt::Octal::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Octal, Some(PrintfLengthMod::Char)) => {
-                    let v = args.arg::<u32>() as u8;
-                    if std::fmt::Octal::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Octal, Some(PrintfLengthMod::Short)) => {
-                    let v = args.arg::<u32>() as u16;
-                    if std::fmt::Octal::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (
-                    PrintfConversion::Octal,
-                    Some(
-                        PrintfLengthMod::Long
-                        | PrintfLengthMod::LongLong
-                        | PrintfLengthMod::IntMax
-                        | PrintfLengthMod::Size
-                        | PrintfLengthMod::PtrDiff,
-                    ),
-                ) => {
-                    let v = args.arg::<u64>();
-                    if std::fmt::Octal::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Octal, Some(PrintfLengthMod::LongDouble)) => panic!(),
-                (PrintfConversion::Unsigned, None) => {
-                    let v = args.arg::<u32>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Unsigned, Some(PrintfLengthMod::Char)) => {
-                    let v = args.arg::<u32>() as u8;
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Unsigned, Some(PrintfLengthMod::Short)) => {
-                    let v = args.arg::<u32>() as u16;
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (
-                    PrintfConversion::Unsigned,
-                    Some(
-                        PrintfLengthMod::Long
-                        | PrintfLengthMod::LongLong
-                        | PrintfLengthMod::IntMax
-                        | PrintfLengthMod::Size
-                        | PrintfLengthMod::PtrDiff,
-                    ),
-                ) => {
-                    let v = args.arg::<u64>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Unsigned, Some(PrintfLengthMod::LongDouble)) => panic!(),
-                (PrintfConversion::Hexadecimal, None) => {
-                    let v = args.arg::<u32>();
-                    if std::fmt::LowerHex::fmt(&Xu32(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Hexadecimal, Some(PrintfLengthMod::Char)) => {
-                    let v = args.arg::<u32>() as u8;
-                    if std::fmt::LowerHex::fmt(&Xu8(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Hexadecimal, Some(PrintfLengthMod::Short)) => {
-                    let v = args.arg::<u32>() as u16;
-                    if std::fmt::LowerHex::fmt(&Xu16(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (
-                    PrintfConversion::Hexadecimal,
-                    Some(
-                        PrintfLengthMod::Long
-                        | PrintfLengthMod::LongLong
-                        | PrintfLengthMod::IntMax
-                        | PrintfLengthMod::Size
-                        | PrintfLengthMod::PtrDiff,
-                    ),
-                ) => {
-                    let v = args.arg::<u64>();
-                    if std::fmt::LowerHex::fmt(&Xu64(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Hexadecimal, Some(PrintfLengthMod::LongDouble)) => panic!(),
-                (PrintfConversion::HexadecimalUpper, None) => {
-                    let v = args.arg::<u32>();
-                    if std::fmt::UpperHex::fmt(&Xu32(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::HexadecimalUpper, Some(PrintfLengthMod::Char)) => {
-                    let v = args.arg::<u32>() as u8;
-                    if std::fmt::UpperHex::fmt(&Xu8(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::HexadecimalUpper, Some(PrintfLengthMod::Short)) => {
-                    let v = args.arg::<u32>() as u16;
-                    if std::fmt::UpperHex::fmt(&Xu16(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (
-                    PrintfConversion::HexadecimalUpper,
-                    Some(
-                        PrintfLengthMod::Long
-                        | PrintfLengthMod::LongLong
-                        | PrintfLengthMod::IntMax
-                        | PrintfLengthMod::Size
-                        | PrintfLengthMod::PtrDiff,
-                    ),
-                ) => {
-                    let v = args.arg::<u64>();
-                    if std::fmt::UpperHex::fmt(&Xu64(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::HexadecimalUpper, Some(PrintfLengthMod::LongDouble)) => panic!(),
-                (PrintfConversion::Double, None | Some(PrintfLengthMod::Long)) => {
-                    let v = args.arg::<f64>();
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Double, _) => panic!(),
-                (PrintfConversion::DoubleExp, None | Some(PrintfLengthMod::Long)) => {
-                    let v = args.arg::<f64>();
-                    if std::fmt::LowerExp::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::DoubleExp, _) => panic!(),
-                (PrintfConversion::DoubleAuto, None | Some(PrintfLengthMod::Long)) => {
-                    let v = args.arg::<f64>();
-                    if std::fmt::Display::fmt(&Gf64(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::DoubleAuto, _) => panic!(),
-                (PrintfConversion::DoubleHex, None | Some(PrintfLengthMod::Long)) => {
-                    let v = args.arg::<f64>();
-                    if std::fmt::Display::fmt(&Af64(v), &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::DoubleHex, _) => panic!(),
-                (PrintfConversion::Char, _) => {
-                    let v = args.arg::<u32>() as u8 as char;
-                    if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Str, None) => {
-                    let v = args.arg::<*const u8>();
-                    let v = std::ffi::CStr::from_ptr(v as _);
-                    if let Ok(v) = v.to_str() {
-                        if std::fmt::Display::fmt(&v, &mut fmt).is_err() {
-                            return (-1, 1);
-                        }
-                    } else {
-                        let v = v.to_bytes();
-                        match stream.write_all(v) {
-                            Ok(_) => count += v.len() as i32,
-                            Err(_) => return (-1, 1),
-                        }
-                        state = PrintfState::Percent;
-                        continue;
-                    }
-                }
-                (PrintfConversion::Str, _) => panic!(),
-                (PrintfConversion::Pointer, _) => {
-                    let v = args.arg::<*const std::ffi::c_void>() as usize;
-                    if std::fmt::LowerHex::fmt(&v, &mut fmt).is_err() {
-                        return (-1, 1);
-                    }
-                }
-                (PrintfConversion::Num | PrintfConversion::C | PrintfConversion::S, _) => {
-                    panic!()
-                }
-                (PrintfConversion::Percent, _) => s.push('%'),
-            }
-            match stream.write_all(s.as_bytes()) {
-                Ok(_) => count += s.len() as i32,
-                Err(_) => return (-1, 1),
-            }
-            state = PrintfState::Percent;
-        }
-    }
-    (count, 0)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintfState {
-    Percent,
-    Flag,
-    Width,
-    Period,
-    Precision,
-    Length,
-    H,
-    L,
-    Conversion,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintfFlagChar {
-    Apostrophe,
-    Minus,
-    Plus,
-    Space,
-    Hash,
-    Zero,
-}
-impl PrintfFlagChar {
-    #[inline]
-    pub(super) fn from_u8(c: u8) -> Option<Self> {
-        match c {
-            b'\'' => Some(Self::Apostrophe),
-            b'-' => Some(Self::Minus),
-            b'+' => Some(Self::Plus),
-            b' ' => Some(Self::Space),
-            b'#' => Some(Self::Hash),
-            b'0' => Some(Self::Zero),
-            _ => None,
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintfWidth {
-    Asterisk,
-    Decimal(usize),
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintfLengthMod {
-    Char,
-    Short,
-    Long,
-    LongLong,
-    IntMax,
-    Size,
-    PtrDiff,
-    LongDouble,
-}
-impl PrintfLengthMod {
-    #[inline]
-    pub(super) fn from_u8(c: u8) -> Option<Self> {
-        match c {
-            b'h' => Some(Self::Short),
-            b'l' => Some(Self::Long),
-            b'j' => Some(Self::IntMax),
-            b'z' => Some(Self::Size),
-            b't' => Some(Self::PtrDiff),
-            b'L' => Some(Self::LongDouble),
-            _ => None,
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PrintfConversion {
-    Int,
-    Octal,
-    Unsigned,
-    Hexadecimal,
-    HexadecimalUpper,
-    Double,
-    DoubleExp,
-    DoubleAuto,
-    DoubleHex,
-    Char,
-    Str,
-    Pointer,
-    Num,
-    C,
-    S,
-    Percent,
-}
-impl PrintfConversion {
-    #[inline]
-    pub(super) fn from_u8(c: u8) -> Option<Self> {
-        match c {
-            b'd' | b'i' => Some(Self::Int),
-            b'o' => Some(Self::Octal),
-            b'u' => Some(Self::Unsigned),
-            b'x' => Some(Self::Hexadecimal),
-            b'X' => Some(Self::HexadecimalUpper),
-            b'f' | b'F' => Some(Self::Double),
-            b'e' | b'E' => Some(Self::DoubleExp),
-            b'g' | b'G' => Some(Self::DoubleAuto),
-            b'a' | b'A' => Some(Self::DoubleHex),
-            b'c' => Some(Self::Char),
-            b's' => Some(Self::Str),
-            b'p' => Some(Self::Pointer),
-            b'n' => Some(Self::Num),
-            b'C' => Some(Self::C),
-            b'S' => Some(Self::S),
-            b'%' => Some(Self::Percent),
-            _ => None,
-        }
-    }
-}
-"#;
-
-pub(super) const AF64: &str = r#"
-pub(crate) struct Af64(pub(crate) f64);
-impl std::fmt::Display for Af64 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let v = self.0;
-        if v.is_nan() {
-            return f.write_str("nan");
-        }
-        if v.is_infinite() {
-            if v.is_sign_negative() {
-                f.write_str("-")?;
-            }
-            return f.write_str("inf");
-        }
-        let bits = v.to_bits();
-        let sign = (bits >> 63) != 0;
-        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-        let frac_bits = bits & ((1u64 << 52) - 1);
-        if sign {
-            f.write_str("-")?;
-        }
-        if exp_bits == 0 && frac_bits == 0 {
-            return f.write_str("0x0p+0");
-        }
-        let mut leading = if exp_bits == 0 { 0u8 } else { 1u8 };
-        let mut e2: i32 = if exp_bits == 0 {
-            -1022
-        } else {
-            exp_bits - 1023
-        };
-        let mut nibbles = [0u8; 13];
-        for (i, nibble) in nibbles.iter_mut().enumerate() {
-            let shift = 52 - 4 * (i + 1);
-            *nibble = ((frac_bits >> shift) & 0xF) as u8;
-        }
-        match f.precision() {
-            None => {
-                let mut len = 13;
-                while len > 0 && nibbles[len - 1] == 0 {
-                    len -= 1;
-                }
-                f.write_str("0x")?;
-                write!(f, "{}", hex_digit_char(leading) as char)?;
-                if len > 0 {
-                    f.write_str(".")?;
-                    write_hex_bytes(f, &nibbles[..len])?;
-                }
-                write!(f, "p{e2:+}")
-            }
-            Some(p) => {
-                let keep = p.min(13);
-                if keep < 13 {
-                    round_hex_ties_to_even(&mut leading, &mut nibbles, keep);
-                    if leading >= 2 {
-                        leading = 1;
-                        e2 += 1;
-                    }
-                }
-                f.write_str("0x")?;
-                write!(f, "{}", hex_digit_char(leading) as char)?;
-                if p > 0 {
-                    f.write_str(".")?;
-                    write_hex_bytes(f, &nibbles[..keep])?;
-                    for _ in 0..(p.saturating_sub(13)) {
-                        f.write_str("0")?;
-                    }
-                } else if f.alternate() {
-                    f.write_str(".")?;
-                }
-                write!(f, "p{e2:+}")
-            }
-        }
-    }
-}
-#[inline]
-fn hex_digit_char(d: u8) -> u8 {
-    if d < 10 {
-        b'0' + d
-    } else {
-        b'a' + (d - 10)
-    }
-}
-#[inline]
-fn write_hex_bytes(f: &mut std::fmt::Formatter<'_>, digits: &[u8]) -> std::fmt::Result {
-    let mut buf = [0u8; 13];
-    for (i, &d) in digits.iter().enumerate() {
-        buf[i] = hex_digit_char(d);
-    }
-    let s = std::str::from_utf8(&buf[..digits.len()]).unwrap();
-    f.write_str(s)
-}
-fn round_hex_ties_to_even(leading: &mut u8, digits: &mut [u8; 13], keep: usize) {
-    if keep >= 13 {
-        return;
-    }
-    let next = digits[keep];
-    let rest_nonzero = digits[(keep + 1)..].iter().any(|&d| d != 0);
-    let round_up = if next > 8 {
-        true
-    } else if next < 8 {
-        false
-    } else if rest_nonzero {
-        true
-    } else {
-        let last = if keep == 0 {
-            *leading
-        } else {
-            digits[keep - 1]
-        };
-        (last & 1) == 1
-    };
-    for d in &mut digits[keep..] {
-        *d = 0;
-    }
-    if round_up {
-        if keep == 0 {
-            *leading = leading.saturating_add(1);
-        } else {
-            let mut i = keep - 1;
-            loop {
-                if digits[i] < 15 {
-                    digits[i] += 1;
-                    break;
-                } else {
-                    digits[i] = 0;
-                    if i == 0 {
-                        *leading = leading.saturating_add(1);
-                        break;
-                    }
-                    i -= 1;
-                }
-            }
-        }
-    }
-}
-"#;

@@ -1,15 +1,13 @@
-use rustc_ast::*;
+use rustc_ast::Expr;
 use rustc_ast_pretty::pprust;
 use utils::expr;
 
 use super::{
     stream_ty::*,
-    transform::LibItem,
     visitor::{IndicatorCheck, TransformVisitor},
 };
 
 impl TransformVisitor<'_, '_, '_> {
-    #[inline]
     pub(super) fn transform_fgets<S: StreamExpr>(
         &self,
         stream: &S,
@@ -17,85 +15,50 @@ impl TransformVisitor<'_, '_, '_> {
         n: &Expr,
         ic: IndicatorCheck<'_>,
     ) -> Expr {
-        let stream_str = stream.borrow_for(StreamTrait::BufRead);
-        let s_str = pprust::expr_to_string(s);
-        let n_str = pprust::expr_to_string(n);
-        let err_eof_args = self.err_eof_args(ic);
-        self.lib_items.borrow_mut().insert(LibItem::Fgets);
-
-        if let Some((array, ty)) = self.array_of_as_ptr(s) {
-            if ty == self.tcx.types.i8 {
-                let array = pprust::expr_to_string(array);
-                return expr!(
-                    "crate::c_lib::rs_fgets(
-                        &mut ({array})[..({n_str}) as usize],
-                        {stream_str},
-                        {err_eof_args},
-                    )"
-                );
-            } else if ty == self.tcx.types.u8 {
-                let array = pprust::expr_to_string(array);
+        let reader = stream.borrow_for(StreamTrait::BufRead);
+        let n = pprust::expr_to_string(n);
+        let buf = if let Some((array, ty)) = self.array_of_as_ptr(s)
+            && (ty == self.tcx.types.i8 || ty == self.tcx.types.u8)
+        {
+            let array = pprust::expr_to_string(array);
+            let buf = format!("&mut ({array})[..___len]");
+            if ty == self.tcx.types.u8 {
                 self.dependencies.bytemuck.set(true);
-                return expr!(
-                    "crate::c_lib::rs_fgets(
-                        bytemuck::cast_slice_mut(&mut ({array})[..({n_str}) as usize]),
-                        {stream_str},
-                        {err_eof_args},
-                    ) as *mut u8"
-                );
+                format!("bytemuck::cast_slice_mut({buf})")
+            } else {
+                buf
             }
-        }
+        } else {
+            let s = pprust::expr_to_string(s);
+            format!("std::slice::from_raw_parts_mut(({s}) as *mut i8, ___len)")
+        };
 
+        let mut setup = String::new();
+        let reader = if ic.eof {
+            // Count consumed bytes, including embedded NULs, to recognize an
+            // unterminated final line without reading an extra byte.
+            setup = format!("let mut ___reader = std::io::Read::take({reader}, ___len as u64);");
+            "&mut ___reader".to_string()
+        } else if matches!(stream.ty().unwrapped(), StreamType::Stdin) {
+            format!("&mut {reader}")
+        } else {
+            reader
+        };
+        let result = self.read_result(
+            ic,
+            format!("::proctor_libc::fgets({buf}, {reader})"),
+            "___v.as_ref().is_none_or(|s| {
+                let remaining = ___reader.limit() as usize;
+                remaining > 1 && s[___len - remaining - 1] != 10
+            })",
+        );
+        let result = pprust::expr_to_string(&result);
         expr!(
-            "crate::c_lib::rs_fgets(
-                std::slice::from_raw_parts_mut(({s_str}) as _, ({n_str}) as _),
-                {stream_str},
-                {err_eof_args},
-            )"
+            "{{
+            let ___len = ({n}).max(0) as usize;
+            {setup}
+            ({result}).map_or(std::ptr::null_mut(), |s| s.as_mut_ptr())
+        }}"
         )
     }
 }
-
-pub(super) static FGETS: &str = r#"
-pub(crate) fn rs_fgets<R: std::io::BufRead>(
-    s: &mut [i8],
-    mut stream: R,
-    err: Option<&mut i32>,
-    eof: Option<&mut i32>,
-) -> *mut i8 {
-    let mut pos = 0;
-    while pos < s.len() - 1 {
-        let available = match stream.fill_buf() {
-            Ok(buf) => buf,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    if let Some(eof) = eof {
-                        *eof = 1;
-                    }
-                } else if let Some(err) = err {
-                    *err = 1;
-                }
-                return std::ptr::null_mut();
-            }
-        };
-        if available.is_empty() {
-            if let Some(eof) = eof {
-                *eof = 1;
-            }
-            break;
-        }
-        s[pos] = available[0] as i8;
-        stream.consume(1);
-        pos += 1;
-        if s[pos - 1] == b'\n' as i8 {
-            break;
-        }
-    }
-    if pos == 0 {
-        std::ptr::null_mut()
-    } else {
-        s[pos] = 0;
-        s.as_mut_ptr()
-    }
-}
-"#;

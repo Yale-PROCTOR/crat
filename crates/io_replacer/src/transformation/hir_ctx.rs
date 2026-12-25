@@ -36,6 +36,8 @@ impl HirLoc {
 
 #[derive(Debug, Default)]
 pub(super) struct HirCtx {
+    pub(super) uses_stdout: bool,
+    pub(super) native_printf: FxHashSet<Span>,
     /// location to binding occurrence span
     /// * global (var): ident span
     /// * global (fn): ident span
@@ -297,6 +299,11 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         }
                     }
                     let name = api_list::normalize_api_name(name.as_str());
+                    if matches!(name, "printf" | "fprintf" | "vprintf" | "vfprintf")
+                        && super::fprintf::needs_native_printf(self.tcx, name, args)
+                    {
+                        self.ctx.native_printf.insert(expr.span);
+                    }
                     let i = match name {
                         "fscanf" | "fgetc" | "getc" | "fprintf" | "fflush" | "feof" | "ferror"
                         | "clearerr" | "flockfile" | "funlockfile" => 0,
@@ -364,6 +371,15 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         intravisit::walk_path(self, path);
 
         if let Some(loc) = HirLoc::from_res(path.res) {
+            if let HirLoc::Global(def_id) = loc
+                && let Some(name) = utils::ir::def_id_to_symbol(def_id, self.tcx)
+                && matches!(
+                    api_list::normalize_api_name(name.as_str()),
+                    "stdout" | "printf" | "wprintf" | "putchar" | "puts"
+                )
+            {
+                self.ctx.uses_stdout = true;
+            }
             self.add_bound(loc, path.span);
         }
     }

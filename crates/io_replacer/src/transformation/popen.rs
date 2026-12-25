@@ -43,7 +43,7 @@ fn is_popen_read(arg: &LikelyLit<'_>) -> Option<bool> {
             let f = is_popen_read(f);
             if t == f { t } else { None }
         }
-        LikelyLit::Path(_, _) | LikelyLit::Other(_) => None,
+        LikelyLit::Path(_) | LikelyLit::Other(_) => None,
     }
 }
 

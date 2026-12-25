@@ -28,7 +28,7 @@ impl TransformVisitor<'_, '_, '_> {
         match LikelyLit::from_expr(fmt) {
             LikelyLit::Lit(fmt) => self.transform_fscanf_fmt_lit(stream, fmt.as_str(), args, ic),
             LikelyLit::If(_, _, _) => todo!(),
-            LikelyLit::Path(_, _) => todo!(),
+            LikelyLit::Path(_) => todo!(),
             LikelyLit::Other(_) => todo!(),
         }
     }

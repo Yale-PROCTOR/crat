@@ -281,9 +281,9 @@ dependencies = [
 
 [[package]]
 name = "proctor-libc"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8507878bec5bbd6e22b3d2e08b94f97f35aeeefe9436ff7b4df5ad0065e4860"
+checksum = "3b7a83866ab698b5fce955330090eff4010b633660fc58d55fbd4c023be59632"
 dependencies = [
  "bytemuck",
  "f128",

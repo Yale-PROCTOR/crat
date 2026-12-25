@@ -1,5 +1,3 @@
-use std::ops::Deref as _;
-
 use etrace::some_or;
 use rustc_abi::{FIRST_VARIANT, FieldIdx};
 use rustc_ast::visit::Visitor as _;
@@ -70,14 +68,16 @@ pub struct Statistics {
     pub unsupported_num: usize,
 }
 
-pub(super) fn analyze<'a>(arena: &'a Arena<ExprLoc>, tcx: TyCtxt<'_>) -> AnalysisResult<'a> {
+pub(super) fn analyze<'a>(
+    arena: &'a Arena<ExprLoc>,
+    tcx: TyCtxt<'_>,
+    krate: &rustc_ast::Crate,
+    native_printf: &FxHashSet<Span>,
+) -> AnalysisResult<'a> {
     let start = std::time::Instant::now();
-    let stolen = tcx.resolver_for_lowering().borrow();
-    let (_, krate) = stolen.deref();
     let mut ast_visitor = AstVisitor::default();
     ast_visitor.visit_crate(krate);
     let static_span_to_lit = ast_visitor.static_span_to_lit;
-    drop(stolen);
 
     let error_analysis = error_analysis::analyze(arena, tcx);
     let error_analysis_time = start.elapsed().as_millis();
@@ -147,6 +147,7 @@ pub(super) fn analyze<'a>(arena: &'a Arena<ExprLoc>, tcx: TyCtxt<'_>) -> Analysi
     let arena = Arena::new();
     let mut analyzer = Analyzer {
         tcx,
+        native_printf,
         loc_ind_map: &loc_ind_map,
         fn_ptrs: FxHashSet::default(),
         permission_graph,
@@ -372,6 +373,7 @@ pub(super) fn analyze<'a>(arena: &'a Arena<ExprLoc>, tcx: TyCtxt<'_>) -> Analysi
 }
 
 struct Analyzer<'a, 'tcx> {
+    native_printf: &'a FxHashSet<Span>,
     tcx: TyCtxt<'tcx>,
     loc_ind_map: &'a FxHashMap<MirLoc, LocId>,
     fn_ptrs: FxHashSet<LocalDefId>,
@@ -634,6 +636,15 @@ impl<'tcx> Analyzer<'_, 'tcx> {
                 assert!(matches!(value, ConstValue::ZeroSized));
                 let TyKind::FnDef(def_id, _) = ty.kind() else { unreachable!() };
                 if let Some(kind) = def_id_api_kind(def_id, self.tcx) {
+                    if self.native_printf.contains(&term.source_info.span) {
+                        let stream = if matches!(kind, ApiKind::StdioOperation) {
+                            self.loc_ind_map[&MirLoc::Stdout]
+                        } else {
+                            self.transfer_operand(&args[0].node, ctx)
+                        };
+                        self.unsupported.add(stream, UnsupportedReason::Variadic);
+                        return;
+                    }
                     match kind {
                         ApiKind::Open(origin) => {
                             let x = self.transfer_place(*destination, ctx);

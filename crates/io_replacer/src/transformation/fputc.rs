@@ -1,64 +1,42 @@
-use rustc_ast::*;
+use rustc_ast::Expr;
 use rustc_ast_pretty::pprust;
+use utils::expr;
 
 use super::{
     stream_ty::*,
-    transform::LibItem,
     visitor::{IndicatorCheck, TransformVisitor},
 };
 
 impl TransformVisitor<'_, '_, '_> {
-    #[inline]
     pub(super) fn transform_fputc<S: StreamExpr>(
         &self,
         stream: &S,
         c: &Expr,
         ic: IndicatorCheck<'_>,
     ) -> Expr {
-        let stream_str = stream.borrow_for(StreamTrait::Write);
+        let writer = stream.borrow_for(StreamTrait::Write);
         let c = pprust::expr_to_string(c);
-        self.lib_items.borrow_mut().insert(LibItem::Fputc);
-        self.update_error_no_eof(
-            ic,
-            format!("crate::c_lib::rs_fputc({c}, {stream_str})"),
-            stream,
-        )
+        self.write_result(ic, format!("::proctor_libc::fputc({c}, {writer})"), stream)
     }
 
-    #[inline]
     pub(super) fn transform_fputwc<S: StreamExpr>(
         &self,
         stream: &S,
         c: &Expr,
         ic: IndicatorCheck<'_>,
     ) -> Expr {
-        let stream_str = stream.borrow_for(StreamTrait::Write);
+        let writer = stream.borrow_for(StreamTrait::Write);
         let c = pprust::expr_to_string(c);
-        self.lib_items.borrow_mut().insert(LibItem::Fputwc);
-        self.update_error_no_eof(
-            ic,
-            format!("crate::c_lib::rs_fputwc({c}, {stream_str})"),
-            stream,
+        let on_error = self.error_handling_no_eof(ic, stream);
+        expr!(
+            r#"{{
+            use std::io::Write;
+            let ___c = {c};
+            match write!({writer}, "{{}}", std::char::from_u32(___c as u32).unwrap()) {{
+                Ok(()) => ___c,
+                Err(_) => {{ {on_error} -1 }}
+            }}
+        }}"#
         )
     }
 }
-
-pub(super) static FPUTC: &str = r#"
-#[inline]
-pub(crate) fn rs_fputc<W: std::io::Write>(c: i32, mut stream: W) -> (i32, i32) {
-    let c = c as u8;
-    match stream.write_all(&[c]) {
-        Ok(_) => (c as i32, 0),
-        Err(_) => (-1, 1),
-    }
-}
-"#;
-
-pub(super) static FWPUTC: &str = r#"
-pub(crate) fn rs_fputwc<W: std::io::Write>(c: i32, mut stream: W) -> (i32, i32) {
-    match write!(stream, "{}", std::char::from_u32(c as _).unwrap()) {
-        Ok(_) => (c, 0),
-        Err(_) => (-1, 1),
-    }
-}
-"#;

@@ -1,8 +1,4 @@
-use std::{
-    cell::RefCell,
-    fmt::Write as _,
-    ops::{Deref, DerefMut},
-};
+use std::{cell::RefCell, fmt::Write as _, ops::DerefMut};
 
 use etrace::some_or;
 use rustc_abi::FieldIdx;
@@ -100,6 +96,17 @@ impl Parameter {
 fn remove_cast(expr: &Expr) -> &Expr {
     let ExprKind::Cast(expr, _) = &expr.kind else { return expr };
     remove_cast(expr)
+}
+
+fn is_null_stream(expr: &Expr) -> bool {
+    match &utils::ast::unwrap_cast_and_paren(expr).kind {
+        ExprKind::Lit(lit) => lit.symbol.as_str() == "0",
+        ExprKind::Call(callee, args) if args.is_empty() => {
+            matches!(&callee.kind, ExprKind::Path(_, path)
+                if matches!(path.segments.last().unwrap().ident.as_str(), "null" | "null_mut"))
+        }
+        _ => false,
+    }
 }
 
 fn upgrade_deref_mut(expr: &mut Expr) {
@@ -242,8 +249,10 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
 
     #[inline]
     fn replace_expr(&mut self, old: &mut Expr, new: Expr) {
-        let span = old.span;
+        // The enclosing printf can still need the original type of a rewritten argument.
+        let (id, span) = (old.id, old.span);
         *old = new;
+        old.id = id;
         old.span = span;
     }
 
@@ -401,11 +410,6 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
         self.analysis_res.unsupported.get_reasons(loc_id)
     }
 
-    fn stderr_unsuppoted_reasons(&self) -> BitSet16<UnsupportedReason> {
-        let loc_id = self.analysis_res.loc_ind_map[&MirLoc::Stderr];
-        self.analysis_res.unsupported.get_reasons(loc_id)
-    }
-
     fn get_unsupported_reasons(&self, loc: MirLoc) -> BitSet16<UnsupportedReason> {
         let loc_id = self.analysis_res.loc_ind_map[&loc];
         self.analysis_res.unsupported.get_reasons(loc_id)
@@ -417,6 +421,16 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
         }
         let (ExprKind::Paren(e) | ExprKind::Field(e, _)) = &lhs.kind else { return false };
         self.should_prevent_drop(e)
+    }
+
+    fn is_raw_pointer_field(&self, lhs: &Expr) -> bool {
+        let ExprKind::Field(base, _) = &utils::ast::unwrap_paren(lhs).kind else { return false };
+        let ExprKind::Unary(UnOp::Deref, ptr) = &utils::ast::unwrap_paren(base).kind else {
+            return false;
+        };
+        self.ast_to_hir
+            .get_expr(utils::ast::unwrap_paren(ptr).id, self.tcx)
+            .is_some_and(|e| self.tcx.typeck(e.hir_id.owner).expr_ty(e).is_raw_ptr())
     }
 
     pub(super) fn array_of_as_ptr<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, ty::Ty<'tcx>)> {
@@ -436,6 +450,35 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
         Some(format!(
             "std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()"
         ))
+    }
+
+    pub(super) fn c_string_bytes(&self, e: &Expr) -> String {
+        self.signed_byte_slice(e).unwrap_or_else(|| {
+            self.dependencies.bytemuck.set(true);
+            format!(
+                "bytemuck::cast_slice({}.to_bytes_with_nul())",
+                self.cstr_expr(e)
+            )
+        })
+    }
+
+    pub(super) fn signed_byte_slice(&self, e: &Expr) -> Option<String> {
+        let base = utils::ast::unwrap_cast_and_paren(e);
+        let bytes = if matches!(&base.kind, ExprKind::Lit(lit) if lit.kind == rustc_ast::token::LitKind::ByteStr)
+        {
+            pprust::expr_to_string(base)
+        } else {
+            let (slice, ty) = self.byte_slice_from_as_ptr(e)?;
+            if ty == self.tcx.types.i8 {
+                return Some(slice);
+            }
+            if !ty.is_numeric() {
+                return None;
+            }
+            slice
+        };
+        self.dependencies.bytemuck.set(true);
+        Some(format!("bytemuck::cast_slice({bytes})"))
     }
 
     pub(super) fn cstr_expr(&self, e: &Expr) -> String {
@@ -856,6 +899,9 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                     let orig_name = utils::ir::def_id_to_symbol(*def_id, self.tcx).unwrap();
                     let orig_name = orig_name.as_str();
                     let name = api_list::normalize_api_name(orig_name);
+                    if self.hir.native_printf.contains(&expr_span) {
+                        return;
+                    }
                     match name {
                         "fopen" => {
                             let new_expr = self.transform_fopen(&args[0], &args[1]);
@@ -979,7 +1025,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let stream = TypedExpr::new(&args[3], ty);
                             let ic = self.indicator_check(&args[3]);
                             let new_expr =
-                                self.transform_fread(&stream, &args[0], &args[1], &args[2], ic);
+                                self.transform_binary_io(&stream, name, args, *def_id, ic);
                             self.replace_expr(expr, new_expr);
                         }
                         "getdelim" => {
@@ -1045,27 +1091,41 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 0, |s| {
+                                        expr!("{{ {} }}", self.standard_error_update(s, 0))
+                                    })
+                                {
+                                    self.replace_expr(expr, new_expr);
+                                }
                                 return;
                             }
                             upgrade_deref_mut(&mut args[0]);
                             let ic = self.indicator_check(&args[0]);
-                            let new_expr = expr!("{}", self.clear(ic));
-                            self.replace_expr(expr, new_expr);
+                            let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
+                            let stream = TypedExpr::new(&args[0], ty);
+                            let clear = self.clear(ic);
+                            let standard = self.standard_error_update(&stream, 0);
+                            self.replace_expr(expr, expr!("{{ {standard} {clear} }}"));
                         }
                         "fprintf" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[0]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fprintf",
-                                    orig_name,
-                                    &[],
-                                    &args[0],
-                                    &args[1..],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().extend(fprintf::FPRINTF_ITEMS);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 0, |s| {
+                                        self.transform_fprintf(
+                                            s,
+                                            &args[1],
+                                            &args[2..],
+                                            fprintf::FprintfCtx {
+                                                wide: false,
+                                                retval_used: true,
+                                                ic: IndicatorCheck::default(),
+                                            },
+                                        )
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
@@ -1120,56 +1180,16 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                                 self.transform_fprintf(&stream, &args[0], &args[1..], ctx);
                             self.replace_expr(expr, new_expr);
                         }
-                        "vfprintf" => {
-                            if let Some(loc) = self.loc_if_unsupported(&args[0]) {
-                                let reasons = self.get_unsupported_reasons(loc);
-                                self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[0]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_vfprintf",
-                                    orig_name,
-                                    &[],
-                                    &args[0],
-                                    &args[1..],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().extend(fprintf::VFPRINTF_ITEMS);
-                                    self.replace_expr(expr, new_expr);
-                                }
-                                return;
-                            }
-                            upgrade_deref_mut(&mut args[0]);
-                            let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
-                            let stream = TypedExpr::new(&args[0], ty);
-                            let ic = self.indicator_check(&args[0]);
-                            let new_expr = self.transform_vfprintf(&stream, &args[1], &args[2], ic);
-                            self.replace_expr(expr, new_expr);
-                        }
-                        "vprintf" => {
-                            if self.is_stdout_unsupported {
-                                let reasons = self.stdout_unsuppoted_reasons();
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            let stream = StdExpr::stdout();
-                            let ic = self.indicator_check_std("stdout");
-                            let new_expr = self.transform_vfprintf(&stream, &args[0], &args[1], ic);
-                            self.replace_expr(expr, new_expr);
-                        }
+                        "vfprintf" | "vprintf" | "perror" => {}
                         "fputc" | "putc" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[1]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[1]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fputc",
-                                    orig_name,
-                                    &args[0..1],
-                                    &args[1],
-                                    &[],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().insert(LibItem::Fputc);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 1, |s| {
+                                        self.transform_fputc(s, &args[0], IndicatorCheck::default())
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
@@ -1196,16 +1216,15 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             if let Some(loc) = self.loc_if_unsupported(&args[1]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[1]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fputwc",
-                                    orig_name,
-                                    &args[0..1],
-                                    &args[1],
-                                    &[],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().insert(LibItem::Fputwc);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 1, |s| {
+                                        self.transform_fputwc(
+                                            s,
+                                            &args[0],
+                                            IndicatorCheck::default(),
+                                        )
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
@@ -1221,16 +1240,11 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             if let Some(loc) = self.loc_if_unsupported(&args[1]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[1]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fputs_unchecked",
-                                    orig_name,
-                                    &args[0..1],
-                                    &args[1],
-                                    &[],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().insert(LibItem::FputsUnchecked);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 1, |s| {
+                                        self.transform_fputs(s, &args[0], IndicatorCheck::default())
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
@@ -1252,29 +1266,21 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let new_expr = self.transform_puts(&args[0], ic);
                             self.replace_expr(expr, new_expr);
                         }
-                        "perror" => {
-                            if self.is_stderr_unsupported {
-                                let reasons = self.stderr_unsuppoted_reasons();
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            let new_expr = self.transform_perror(&args[0]);
-                            self.replace_expr(expr, new_expr);
-                        }
                         "fwrite" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[3]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[3]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fwrite_unchecked",
-                                    orig_name,
-                                    &args[0..3],
-                                    &args[3],
-                                    &[],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().insert(LibItem::FwriteUnchecked);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 3, |s| {
+                                        self.transform_binary_io(
+                                            s,
+                                            name,
+                                            args,
+                                            *def_id,
+                                            IndicatorCheck::default(),
+                                        )
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
@@ -1284,29 +1290,49 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let stream = TypedExpr::new(&args[3], ty);
                             let ic = self.indicator_check(&args[3]);
                             let new_expr =
-                                self.transform_fwrite(&stream, &args[0], &args[1], &args[2], ic);
+                                self.transform_binary_io(&stream, name, args, *def_id, ic);
                             self.replace_expr(expr, new_expr);
+                        }
+                        "exit"
+                            if orig_name == "exit"
+                                && self.hir.uses_stdout
+                                && !self.is_stdout_unsupported
+                                && matches!(
+                                    self.tcx.hir_node_by_def_id(*def_id),
+                                    hir::Node::ForeignItem(_)
+                                )
+                                && args.len() == 1 =>
+                        {
+                            // C exit flushes libc streams, but cannot see Rust's buffered stdout.
+                            let status = pprust::expr_to_string(&args[0]);
+                            let callee = pprust::expr_to_string(callee);
+                            self.replace_expr(
+                                expr,
+                                expr!(
+                                    "{{
+                                let ___status = {status};
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                                {callee}(___status)
+                            }}"
+                                ),
+                            );
                         }
                         "fflush" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {
                                 let reasons = self.get_unsupported_reasons(loc);
                                 self.unsupported_reasons.push(reasons);
-                                let origins = self.bound_expr_origins(&args[0]);
-                                if let Some(new_expr) = self.transform_unsupported(
-                                    "rs_fflush",
-                                    orig_name,
-                                    &args[..0],
-                                    &args[0],
-                                    &[],
-                                    origins,
-                                ) {
-                                    self.lib_items.borrow_mut().insert(LibItem::Fflush);
+                                if let Some(new_expr) =
+                                    self.transform_unsupported(callee, args, 0, |s| {
+                                        self.transform_fflush(s, IndicatorCheck::default())
+                                    })
+                                {
                                     self.replace_expr(expr, new_expr);
                                 }
                                 return;
                             }
-                            if matches!(remove_cast(&args[0]).kind, ExprKind::Lit(_)) {
-                                self.replace_expr(expr, expr!("0"));
+                            if is_null_stream(&args[0]) {
+                                let new_expr = self.transform_fflush_all(expr);
+                                self.replace_expr(expr, new_expr);
                             } else {
                                 upgrade_deref_mut(&mut args[0]);
                                 let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
@@ -1409,18 +1435,14 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let new_expr = self.transform_funlockfile(&stream, name);
                             self.replace_expr(expr, new_expr);
                         }
-                        "rename" => {
-                            let old = self.cstr_to_str_expr(&args[0]);
-                            let new = self.cstr_to_str_expr(&args[1]);
-                            let new_expr = expr!("crate::c_lib::rs_rename({}, {})", old, new);
-                            self.lib_items.borrow_mut().insert(LibItem::Rename);
-                            self.replace_expr(expr, new_expr);
-                        }
-                        "remove" => {
-                            let path = self.cstr_to_str_expr(&args[0]);
-                            let new_expr = expr!("crate::c_lib::rs_remove({})", path);
-                            self.lib_items.borrow_mut().insert(LibItem::Remove);
-                            self.replace_expr(expr, new_expr);
+                        "rename" | "remove" => {
+                            self.dependencies.proctor_libc.set(true);
+                            let paths = args
+                                .iter()
+                                .map(|arg| self.c_string_bytes(arg))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.replace_expr(expr, expr!("::proctor_libc::{name}({paths}).0"));
                         }
                         "setvbuf" | "setbuf" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {
@@ -1458,7 +1480,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                                 }
                                 let p = Parameter::new(*def_id, i);
                                 let param_pot = some_or!(self.param_pot(p), continue);
-                                let is_null = matches!(remove_cast(arg).kind, ExprKind::Lit(_));
+                                let is_null = is_null_stream(arg);
                                 let permissions = param_pot.permissions;
                                 upgrade_deref_mut(arg);
                                 self.convert_rhs(arg, param_pot);
@@ -1593,15 +1615,20 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                     return;
                 }
                 let lhs_pot = some_or!(self.bound_expr_pot(lhs), return);
+                // A null store may initialize a stream field in malloc'd storage.
+                // Assigning None would first drop the uninitialized stream.
+                let init_raw_field = matches!(lhs_pot.ty, StreamType::Option(t) if !t.is_copyable())
+                    && is_null_stream(rhs)
+                    && self.is_raw_pointer_field(lhs);
                 self.convert_rhs(rhs, lhs_pot);
 
                 let ic = self.indicator_check(lhs);
                 let s = self.clear(ic);
 
-                if self.should_prevent_drop(lhs) {
+                if init_raw_field || self.should_prevent_drop(lhs) {
                     let lhs = pprust::expr_to_string(lhs);
                     let rhs = pprust::expr_to_string(rhs);
-                    let new_expr = expr!("std::ptr::write(&mut ({}), {})", lhs, rhs);
+                    let new_expr = expr!("std::ptr::write(&raw mut ({}), {})", lhs, rhs);
                     self.replace_expr(expr, new_expr);
                 }
 
@@ -1662,66 +1689,61 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
 }
 
 impl TransformVisitor<'_, '_, '_> {
-    fn transform_unsupported<E: Deref<Target = Expr>>(
-        &mut self,
-        rs_name: &str,
-        c_name: &str,
-        before_args: &[E],
-        stream: &Expr,
-        after_args: &[E],
-        origins: Option<BitSet8<Origin>>,
+    fn transform_unsupported(
+        &self,
+        callee: &Expr,
+        args: &[P<Expr>],
+        index: usize,
+        transform: impl std::ops::Fn(&StdExpr) -> Expr,
     ) -> Option<Expr> {
-        let stdout =
-            origins.is_none_or(|o| o.contains(Origin::Stdout)) && !self.is_stdout_unsupported;
-        let stderr =
-            origins.is_none_or(|o| o.contains(Origin::Stderr)) && !self.is_stderr_unsupported;
-        if !stdout && !stderr {
+        let origins = self.bound_expr_origins(&args[index]);
+        let mut branches = String::new();
+        for (origin, unsupported, item, symbol, stream) in [
+            (
+                Origin::Stdout,
+                self.is_stdout_unsupported,
+                LibItem::Stdout,
+                "STDOUT",
+                StdExpr::stdout(),
+            ),
+            (
+                Origin::Stderr,
+                self.is_stderr_unsupported,
+                LibItem::Stderr,
+                "STDERR",
+                StdExpr::stderr(),
+            ),
+        ] {
+            if !unsupported && origins.is_none_or(|o| o.contains(origin)) {
+                self.lib_items.borrow_mut().insert(item);
+                let e = pprust::expr_to_string(&transform(&stream));
+                write!(
+                    branches,
+                    "if ___stream == crate::c_lib::{symbol} as _ {{ {e} }} else "
+                )
+                .unwrap();
+            }
+        }
+        if branches.is_empty() {
             return None;
         }
-        let stream = pprust::expr_to_string(stream);
-        let mut new_expr = String::new();
-        if stdout {
-            if self.analysis_res.unsupported_stdout_errors {
-                write!(
-                    new_expr,
-                    "if {stream} == crate::c_lib::STDOUT as _ {{ let (___v, ___error) = crate::c_lib::{rs_name}("
-                )
-                .unwrap();
-                write_args(&mut new_expr, before_args, "std::io::stdout()", after_args);
-                new_expr.push_str("); crate::c_lib::STDOUT_ERROR = ___error; ___v } else ");
-            } else {
-                write!(
-                    new_expr,
-                    "if {stream} == crate::c_lib::STDOUT as _ {{ crate::c_lib::{rs_name}("
-                )
-                .unwrap();
-                write_args(&mut new_expr, before_args, "std::io::stdout()", after_args);
-                new_expr.push_str(").0 } else ");
-            }
-        }
-        if stderr {
-            if self.analysis_res.unsupported_stderr_errors {
-                write!(
-                    new_expr,
-                    "if {stream} == crate::c_lib::STDERR as _ {{ let (___v, ___error) = crate::c_lib::{rs_name}("
-                )
-                .unwrap();
-                write_args(&mut new_expr, before_args, "std::io::stderr()", after_args);
-                new_expr.push_str("); crate::c_lib::STDERR_ERROR = ___error; ___v } else ");
-            } else {
-                write!(
-                    new_expr,
-                    "if {stream} == crate::c_lib::STDERR as _ {{ crate::c_lib::{rs_name}("
-                )
-                .unwrap();
-                write_args(&mut new_expr, before_args, "std::io::stderr()", after_args);
-                new_expr.push_str(").0 } else ");
-            }
-        }
-        write!(new_expr, "{{ {c_name}(").unwrap();
-        write_args(&mut new_expr, before_args, &stream, after_args);
-        new_expr.push_str(") }");
-        Some(expr!("{}", new_expr))
+        let stream = pprust::expr_to_string(&args[index]);
+        let callee = pprust::expr_to_string(callee);
+        let args = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                if i == index {
+                    "___stream".to_string()
+                } else {
+                    pprust::expr_to_string(arg)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(expr!(
+            "{{ let ___stream = {stream}; {branches} {{ {callee}({args}) }} }}"
+        ))
     }
 
     fn transform_unsupported_ferror(
@@ -1739,13 +1761,18 @@ impl TransformVisitor<'_, '_, '_> {
         }
         let stream = pprust::expr_to_string(stream);
         if stream == "stdout" {
+            self.lib_items.borrow_mut().insert(LibItem::StdoutError);
             return (Some(expr!("crate::c_lib::STDOUT_ERROR")), false);
         }
         if stream == "stderr" {
+            self.lib_items.borrow_mut().insert(LibItem::StderrError);
             return (Some(expr!("crate::c_lib::STDERR_ERROR")), false);
         }
         let mut new_expr = String::new();
         if stdout {
+            self.lib_items
+                .borrow_mut()
+                .extend([LibItem::Stdout, LibItem::StdoutError]);
             write!(
                 new_expr,
                 "if {stream} == crate::c_lib::STDOUT as _ {{ crate::c_lib::STDOUT_ERROR }} else ",
@@ -1753,6 +1780,9 @@ impl TransformVisitor<'_, '_, '_> {
             .unwrap();
         }
         if stderr {
+            self.lib_items
+                .borrow_mut()
+                .extend([LibItem::Stderr, LibItem::StderrError]);
             write!(
                 new_expr,
                 "if {stream} == crate::c_lib::STDERR as _ {{ crate::c_lib::STDERR_ERROR }} else ",
@@ -1804,35 +1834,7 @@ impl TransformVisitor<'_, '_, '_> {
         ic: IndicatorCheck<'_>,
         stream: &S,
     ) -> String {
-        let mut update = String::new();
-        let ty = stream.ty();
-        if ty.must_stdout() {
-            if self.analysis_res.unsupported_stdout_errors {
-                update.push_str("crate::c_lib::STDOUT_ERROR = 1;");
-            }
-        } else if ty.must_stderr() {
-            if self.analysis_res.unsupported_stderr_errors {
-                update.push_str("crate::c_lib::STDERR_ERROR = 1;");
-            }
-        } else if ty.may_std()
-            && (self.analysis_res.unsupported_stdout_errors
-                || self.analysis_res.unsupported_stderr_errors)
-        {
-            let stream = stream.borrow_for(StreamTrait::AsRawFd);
-            self.lib_items.borrow_mut().insert(LibItem::AsRawFd);
-            write!(
-                update,
-                "{{ let fd = crate::c_lib::AsRawFd::as_raw_fd({stream});"
-            )
-            .unwrap();
-            if self.analysis_res.unsupported_stdout_errors {
-                update.push_str("if fd == 1 { crate::c_lib::STDOUT_ERROR = 1; }");
-            }
-            if self.analysis_res.unsupported_stderr_errors {
-                update.push_str("if fd == 2 { crate::c_lib::STDERR_ERROR = 1; }");
-            }
-            update.push('}');
-        }
+        let mut update = self.standard_error_update(stream, 1);
         if ic.error {
             let ind = self.tracked_loc_to_index[ic.name.unwrap()];
             write!(update, "___v_{ind}_error = 1;").unwrap();
@@ -1840,23 +1842,21 @@ impl TransformVisitor<'_, '_, '_> {
         update
     }
 
-    pub(super) fn update_error_no_eof<S: StreamExpr>(
-        &self,
-        ic: IndicatorCheck<'_>,
-        e: String,
-        stream: &S,
-    ) -> Expr {
+    fn standard_error_update<S: StreamExpr>(&self, stream: &S, value: i32) -> String {
         let mut update = String::new();
         let ty = stream.ty();
         if ty.must_stdout() {
             if self.analysis_res.unsupported_stdout_errors {
-                update.push_str("crate::c_lib::STDOUT_ERROR = ___error;");
+                self.lib_items.borrow_mut().insert(LibItem::StdoutError);
+                write!(update, "crate::c_lib::STDOUT_ERROR = {value};").unwrap();
             }
         } else if ty.must_stderr() {
             if self.analysis_res.unsupported_stderr_errors {
-                update.push_str("crate::c_lib::STDERR_ERROR = ___error;");
+                self.lib_items.borrow_mut().insert(LibItem::StderrError);
+                write!(update, "crate::c_lib::STDERR_ERROR = {value};").unwrap();
             }
         } else if ty.may_std()
+            && ty.can_flush()
             && (self.analysis_res.unsupported_stdout_errors
                 || self.analysis_res.unsupported_stderr_errors)
         {
@@ -1868,68 +1868,65 @@ impl TransformVisitor<'_, '_, '_> {
             )
             .unwrap();
             if self.analysis_res.unsupported_stdout_errors {
-                update.push_str("if fd == 1 { crate::c_lib::STDOUT_ERROR = ___error; }");
+                self.lib_items.borrow_mut().insert(LibItem::StdoutError);
+                write!(
+                    update,
+                    "if fd == 1 {{ crate::c_lib::STDOUT_ERROR = {value}; }}"
+                )
+                .unwrap();
             }
             if self.analysis_res.unsupported_stderr_errors {
-                update.push_str("if fd == 2 { crate::c_lib::STDERR_ERROR = ___error; }");
+                self.lib_items.borrow_mut().insert(LibItem::StderrError);
+                write!(
+                    update,
+                    "if fd == 2 {{ crate::c_lib::STDERR_ERROR = {value}; }}"
+                )
+                .unwrap();
             }
             update.push('}');
         }
-        if ic.error {
-            let ind = self.tracked_loc_to_index[ic.name.unwrap()];
-            write!(update, "___v_{ind}_error = ___error;").unwrap();
-        }
-        if update.is_empty() {
-            expr!("{}.0", e)
-        } else {
-            expr!("{{ let (___v, ___error) = {}; {}  ___v }}", e, update,)
-        }
+        update
     }
-}
 
-fn write_args<E: Deref<Target = Expr>>(
-    new_expr: &mut String,
-    before_args: &[E],
-    stream: &str,
-    after_args: &[E],
-) {
-    for arg in before_args {
-        let arg = pprust::expr_to_string(arg);
-        write!(new_expr, "{arg}, ").unwrap();
+    pub(super) fn write_result<S: StreamExpr>(
+        &self,
+        ic: IndicatorCheck<'_>,
+        call: String,
+        stream: &S,
+    ) -> Expr {
+        self.dependencies.proctor_libc.set(true);
+        let update = self.error_handling_no_eof(ic, stream);
+        if update.is_empty() {
+            expr!("{call}.0")
+        } else {
+            expr!("{{ let (___v, ___status) = {call}; if ___status.is_err() {{ {update} }} ___v }}")
+        }
     }
-    new_expr.push_str(stream);
-    for arg in after_args {
-        let arg = pprust::expr_to_string(arg);
-        write!(new_expr, ", {arg}").unwrap();
+
+    pub(super) fn read_result(&self, ic: IndicatorCheck<'_>, call: String, eof: &str) -> Expr {
+        self.dependencies.proctor_libc.set(true);
+        if !ic.error && !ic.eof {
+            return expr!("{call}.0");
+        }
+        let ind = self.tracked_loc_to_index[ic.name.unwrap()];
+        let mut update = String::new();
+        if ic.error {
+            write!(update, "if ___status.is_err() {{ ___v_{ind}_error = 1; }}").unwrap();
+        }
+        if ic.eof {
+            write!(
+                update,
+                "if ___status.is_ok() && ({eof}) {{ ___v_{ind}_eof = 1; }}"
+            )
+            .unwrap();
+        }
+        expr!("{{ let (___v, ___status) = {call}; {update} ___v }}")
     }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct IndicatorCheck<'a> {
     name: Option<&'a ExprLoc>,
-    eof: bool,
+    pub(super) eof: bool,
     error: bool,
 }
-
-pub(super) const RENAME: &str = r#"
-#[inline]
-pub(crate) fn rs_rename(old: &str, new: &str) -> i32 {
-    std::fs::rename(old, new).map_or(-1, |_| 0)
-}
-"#;
-
-pub(super) const REMOVE: &str = r#"
-#[inline]
-pub(crate) fn rs_remove(path: &str) -> i32 {
-    match std::fs::remove_file(path) {
-        Ok(()) => 0,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::IsADirectory {
-                std::fs::remove_dir(path).map_or(-1, |_| 0)
-            } else {
-                -1
-            }
-        }
-    }
-}
-"#;

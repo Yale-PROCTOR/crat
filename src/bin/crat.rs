@@ -618,6 +618,14 @@ fn main() {
                 let res =
                     run_compiler_on_path(&file, |tcx| io_replacer::replace_io(config.io, tcx))
                         .unwrap();
+                if res.dependencies.proctor_libc.get() {
+                    utils::dependency::ensure_crates_io_dependency(
+                        &dir.join("Cargo.toml"),
+                        "proctor-libc",
+                        "0.4.0",
+                    )
+                    .unwrap();
+                }
                 std::fs::write(&file, res.code).unwrap();
                 if res.dependencies.tempfile.get() {
                     utils::add_dependency(&dir, "tempfile", "3.19.1");

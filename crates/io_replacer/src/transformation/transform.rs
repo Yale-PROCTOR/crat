@@ -15,7 +15,7 @@ use rustc_middle::{
     mir,
     ty::{TyCtxt, TyKind},
 };
-use rustc_span::{Span, Symbol, def_id::LocalDefId, sym};
+use rustc_span::{Span, def_id::LocalDefId};
 use serde::Deserialize;
 use typed_arena::Arena;
 use utils::{bit_set::BitSet16, file::api_list::Permission};
@@ -45,6 +45,7 @@ pub struct TransformationResult {
 
 #[derive(Debug, Default)]
 pub struct Dependencies {
+    pub proctor_libc: Cell<bool>,
     pub tempfile: Cell<bool>,
     pub bytemuck: Cell<bool>,
     pub num_traits: Cell<bool>,
@@ -53,8 +54,16 @@ pub struct Dependencies {
 pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
     let mut krate = utils::ast::expanded_ast(tcx);
 
+    // collect information from HIR
+    let mut hir_visitor = HirVisitor {
+        tcx,
+        ctx: HirCtx::default(),
+    };
+    tcx.hir_visit_all_item_likes_in_crate(&mut hir_visitor);
+    let mut hir_ctx = hir_visitor.ctx;
+
     let arena = Arena::new();
-    let analysis_res = file_analysis::analyze(&arena, tcx);
+    let analysis_res = file_analysis::analyze(&arena, tcx, &krate, &hir_ctx.native_printf);
 
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -83,13 +92,6 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         .map(|(i, loc)| (*loc, i))
         .collect();
 
-    // collect information from HIR
-    let mut hir_visitor = HirVisitor {
-        tcx,
-        ctx: HirCtx::default(),
-    };
-    tcx.hir_visit_all_item_likes_in_crate(&mut hir_visitor);
-    let mut hir_ctx = hir_visitor.ctx;
     let return_locals: FxHashMap<_, _> = hir_ctx
         .return_locals
         .iter()
@@ -404,6 +406,11 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
             _ => continue,
         };
         let loc_id = analysis_res.loc_ind_map[&loc];
+        if analysis_res.unsupported.contains(loc_id) {
+            for span in &hir_ctx.loc_to_bound_spans[hir_loc] {
+                unsupported.insert(*span, loc);
+            }
+        }
         hir_loc_to_loc_id.insert(*hir_loc, loc_id);
         let permissions = analysis_res.permissions[loc_id];
         let origins = analysis_res.origins[loc_id];
@@ -544,45 +551,12 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         lib_items.insert(LibItem::ChildClose);
     }
 
-    krate.items.push(rustc_ast::ptr::P(lib_mod(
-        &bounds,
-        &lib_items,
-        &parsing_fns,
-    )));
-
-    if !krate.attrs.iter().any(|attr| {
-        if let rustc_ast::AttrKind::Normal(attr) = &attr.kind
-            && attr.item.path.segments.last().unwrap().ident.name == sym::feature
-            && let Some(arg) = utils::ast::get_attr_arg(&attr.item.args)
-            && arg.as_str() == "formatting_options"
-        {
-            true
-        } else {
-            false
-        }
-    }) {
-        krate.attrs.push(utils::ast::make_inner_attribute(
-            sym::feature,
-            Symbol::intern("formatting_options"),
-            tcx,
-        ));
-    }
-    if !krate.attrs.iter().any(|attr| {
-        if let rustc_ast::AttrKind::Normal(attr) = &attr.kind
-            && attr.item.path.segments.last().unwrap().ident.name == sym::feature
-            && let Some(arg) = utils::ast::get_attr_arg(&attr.item.args)
-            && arg == sym::coverage_attribute
-        {
-            true
-        } else {
-            false
-        }
-    }) {
-        krate.attrs.push(utils::ast::make_inner_attribute(
-            sym::feature,
-            sym::coverage_attribute,
-            tcx,
-        ));
+    if !lib_items.is_empty() || !parsing_fns.is_empty() || bounds.iter().any(|b| b.count() > 1) {
+        krate.items.push(rustc_ast::ptr::P(lib_mod(
+            &bounds,
+            &lib_items,
+            &parsing_fns,
+        )));
     }
 
     let code = pprust::crate_to_string_for_macros(&krate);
@@ -602,18 +576,6 @@ fn lib_mod(
     parsing_fns: &FxHashMap<String, String>,
 ) -> rustc_ast::Item {
     let mut m = "mod c_lib {".to_string();
-    m.push_str(
-        r#"
-        pub static mut STDOUT_ERROR: i32 = 0;
-        pub static mut STDERR_ERROR: i32 = 0;
-        unsafe extern "C" {
-            #[link_name = "stdout"]
-            pub static mut STDOUT: *mut std::ffi::c_void;
-            #[link_name = "stderr"]
-            pub static mut STDERR: *mut std::ffi::c_void;
-        }
-        "#,
-    );
     for bound in bounds {
         if bound.count() <= 1 {
             continue;
@@ -678,6 +640,10 @@ fn mir_local_span(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum LibItem {
+    Stdout,
+    Stderr,
+    StdoutError,
+    StderrError,
     Peek,
     CountingBufRead,
     IsEof,
@@ -694,34 +660,8 @@ pub(super) enum LibItem {
     ParseUnsigned,
     ParseHexadecimal,
     ParseInteger,
-    Fprintf,
-    Vfprintf,
-    Xu8,
-    Xu16,
-    Xu32,
-    Xu64,
-    Gf64,
-    Af64,
-    Fgetc,
-    Fgets,
     Getdelim,
     Getline,
-    Fread,
-    Fputc,
-    Fputwc,
-    Fputs,
-    FputsUnchecked,
-    Puts,
-    Perror,
-    Fwrite,
-    FwriteUnchecked,
-    Fflush,
-    Seek,
-    Fseek,
-    Ftell,
-    Rewind,
-    Rename,
-    Remove,
     Lock,
     Fopen,
     AsRawFd,
@@ -732,6 +672,22 @@ pub(super) enum LibItem {
 }
 
 static LIB_ITEMS_ARRAY: &[(LibItem, &str)] = &[
+    (
+        LibItem::Stdout,
+        r#"unsafe extern "C" { #[link_name = "stdout"] pub static mut STDOUT: *mut std::ffi::c_void; }"#,
+    ),
+    (
+        LibItem::Stderr,
+        r#"unsafe extern "C" { #[link_name = "stderr"] pub static mut STDERR: *mut std::ffi::c_void; }"#,
+    ),
+    (
+        LibItem::StdoutError,
+        "pub static mut STDOUT_ERROR: i32 = 0;",
+    ),
+    (
+        LibItem::StderrError,
+        "pub static mut STDERR_ERROR: i32 = 0;",
+    ),
     (LibItem::Peek, utils::c_lib::PEEK),
     (LibItem::CountingBufRead, utils::c_lib::COUNTING_BUF_READ),
     (LibItem::IsEof, utils::c_lib::IS_EOF),
@@ -748,34 +704,8 @@ static LIB_ITEMS_ARRAY: &[(LibItem, &str)] = &[
     (LibItem::ParseUnsigned, super::fscanf::PARSE_UNSIGNED),
     (LibItem::ParseHexadecimal, super::fscanf::PARSE_HEXADECIMAL),
     (LibItem::ParseInteger, utils::c_lib::PARSE_INTEGER),
-    (LibItem::Fprintf, super::fprintf::FPRINTF),
-    (LibItem::Vfprintf, super::fprintf::VFPRINTF),
-    (LibItem::Xu8, utils::c_lib::XU8),
-    (LibItem::Xu16, utils::c_lib::XU16),
-    (LibItem::Xu32, utils::c_lib::XU32),
-    (LibItem::Xu64, utils::c_lib::XU64),
-    (LibItem::Gf64, utils::c_lib::GF64),
-    (LibItem::Af64, super::fprintf::AF64),
-    (LibItem::Fgetc, super::fgetc::FGETC),
-    (LibItem::Fgets, super::fgets::FGETS),
     (LibItem::Getdelim, super::getdelim::GETDELIM),
     (LibItem::Getline, super::getdelim::GETLINE),
-    (LibItem::Fread, super::fread::FREAD),
-    (LibItem::Fputc, super::fputc::FPUTC),
-    (LibItem::Fputwc, super::fputc::FWPUTC),
-    (LibItem::Fputs, super::fputs::FPUTS),
-    (LibItem::FputsUnchecked, super::fputs::FPUTS_UNCHECKED),
-    (LibItem::Puts, super::fputs::PUTS),
-    (LibItem::Perror, super::fputs::PERROR),
-    (LibItem::Fwrite, super::fwrite::FWRITE),
-    (LibItem::FwriteUnchecked, super::fwrite::FWRITE_UNCHECKED),
-    (LibItem::Fflush, super::fflush::FFLUSH),
-    (LibItem::Seek, super::fseek::SEEK),
-    (LibItem::Fseek, super::fseek::FSEEK),
-    (LibItem::Ftell, super::fseek::FTELL),
-    (LibItem::Rewind, super::fseek::REWIND),
-    (LibItem::Rename, super::visitor::RENAME),
-    (LibItem::Remove, super::visitor::REMOVE),
     (LibItem::Lock, super::flockfile::LOCK),
     (LibItem::Fopen, super::fopen::FOPEN),
     (LibItem::AsRawFd, super::fileno::AS_RAW_FD),

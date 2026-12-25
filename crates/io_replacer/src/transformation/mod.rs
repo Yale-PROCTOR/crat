@@ -1,5 +1,6 @@
 use super::*;
 
+mod binary_io;
 mod close;
 mod fflush;
 mod fgetc;
@@ -10,10 +11,8 @@ mod fopen;
 mod fprintf;
 mod fputc;
 mod fputs;
-mod fread;
 mod fscanf;
 mod fseek;
-mod fwrite;
 mod getdelim;
 mod hir_ctx;
 mod popen;

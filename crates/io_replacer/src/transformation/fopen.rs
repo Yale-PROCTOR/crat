@@ -27,7 +27,7 @@ impl TransformVisitor<'_, '_, '_> {
                     expr!("if {} {{ {} }} else {{ {} }}", c, t, f)
                 }
             }
-            LikelyLit::Path(_, _) => self.make_open_expr(OpenMode::Unknown, path, mode_expr),
+            LikelyLit::Path(_) => self.make_open_expr(OpenMode::Unknown, path, mode_expr),
             LikelyLit::Other(_) => todo!(),
         }
     }
@@ -141,7 +141,7 @@ impl OpenMode {
                 let f = Self::from_likely_lit(f);
                 if t == f { t } else { Self::Unknown }
             }
-            LikelyLit::Path(_, _) => Self::Unknown,
+            LikelyLit::Path(_) => Self::Unknown,
             LikelyLit::Other(_) => todo!(),
         }
     }
