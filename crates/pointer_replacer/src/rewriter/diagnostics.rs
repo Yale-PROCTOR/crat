@@ -181,6 +181,7 @@ pub enum DecisionReason {
     BorrowFieldArrayLike,
     BorrowFieldNeedsCursor,
     BorrowFieldShapeUnnamedFields,
+    BorrowFieldShapeUnboundLifetime,
     BorrowFieldShapePreserveCopy,
     BorrowFieldShapeByValueOutput,
     BorrowFieldConflictDemotion,
@@ -281,6 +282,7 @@ impl DecisionReason {
             Self::BorrowFieldArrayLike => "borrow_field_array_like",
             Self::BorrowFieldNeedsCursor => "borrow_field_needs_cursor",
             Self::BorrowFieldShapeUnnamedFields => "borrow_field_shape_unnamed_fields",
+            Self::BorrowFieldShapeUnboundLifetime => "borrow_field_shape_unbound_lifetime",
             Self::BorrowFieldShapePreserveCopy => "borrow_field_shape_preserve_copy",
             Self::BorrowFieldShapeByValueOutput => "borrow_field_shape_by_value_output",
             Self::BorrowFieldConflictDemotion => "borrow_field_conflict_demotion",
@@ -459,6 +461,7 @@ impl DecisionDiagnostics {
                     | DecisionReason::BorrowFieldPromotedShared => borrow_selected += 1,
                     DecisionReason::BorrowFieldConflictDemotion
                     | DecisionReason::BorrowFieldShapeUnnamedFields
+                    | DecisionReason::BorrowFieldShapeUnboundLifetime
                     | DecisionReason::BorrowFieldShapePreserveCopy
                     | DecisionReason::BorrowFieldShapeByValueOutput => borrow_demoted += 1,
                     DecisionReason::OwnershipFieldSelectedOptBox => ownership_selected += 1,

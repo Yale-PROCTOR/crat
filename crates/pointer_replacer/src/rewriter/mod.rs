@@ -635,6 +635,10 @@ fn slice_cursor_mod_str() -> &'static str {
             SliceCursorMut { base: &mut self.base[..], pos: self.pos }
         }
 
+        pub fn as_shared(&self) -> SliceCursor<'_, T> {
+            SliceCursor { base: self.base, pos: self.pos }
+        }
+
         pub fn as_deref(self) -> SliceCursor<'a, T> {
             SliceCursor { base: self.base, pos: self.pos }
         }
@@ -673,6 +677,10 @@ fn slice_cursor_mod_str() -> &'static str {
         }
 
         pub fn as_slice_mut(&mut self) -> &mut [T] {
+            &mut self.base[self.pos..]
+        }
+
+        pub fn into_slice_mut(self) -> &'a mut [T] {
             &mut self.base[self.pos..]
         }
     }
