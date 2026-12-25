@@ -48,7 +48,7 @@ pub struct Dependencies {
     pub proctor_libc: Cell<bool>,
     pub tempfile: Cell<bool>,
     pub bytemuck: Cell<bool>,
-    pub num_traits: Cell<bool>,
+    pub xj_scanf: Cell<bool>,
 }
 
 pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
@@ -63,7 +63,7 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
     let mut hir_ctx = hir_visitor.ctx;
 
     let arena = Arena::new();
-    let analysis_res = file_analysis::analyze(&arena, tcx, &krate, &hir_ctx.native_printf);
+    let analysis_res = file_analysis::analyze(&arena, tcx, &krate, &hir_ctx.native_variadic);
 
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -515,7 +515,6 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         bounds: FxHashSet::default(),
         bound_num: 0,
         lib_items: RefCell::new(FxHashSet::default()),
-        parsing_fns: RefCell::new(FxHashMap::default()),
         guards: FxHashSet::default(),
         unsupported_reasons: vec![],
     };
@@ -528,11 +527,9 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         bounds,
         bound_num,
         unsupported_reasons,
-        parsing_fns,
         lib_items,
         ..
     } = visitor;
-    let parsing_fns = parsing_fns.into_inner();
     let mut lib_items = lib_items.into_inner();
 
     if bounds
@@ -551,12 +548,10 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
         lib_items.insert(LibItem::ChildClose);
     }
 
-    if !lib_items.is_empty() || !parsing_fns.is_empty() || bounds.iter().any(|b| b.count() > 1) {
-        krate.items.push(rustc_ast::ptr::P(lib_mod(
-            &bounds,
-            &lib_items,
-            &parsing_fns,
-        )));
+    if !lib_items.is_empty() || bounds.iter().any(|b| b.count() > 1) {
+        krate
+            .items
+            .push(rustc_ast::ptr::P(lib_mod(&bounds, &lib_items)));
     }
 
     let code = pprust::crate_to_string_for_macros(&krate);
@@ -570,11 +565,7 @@ pub fn replace_io(config: Config, tcx: TyCtxt<'_>) -> TransformationResult {
     }
 }
 
-fn lib_mod(
-    bounds: &FxHashSet<TraitBound>,
-    lib_items: &FxHashSet<LibItem>,
-    parsing_fns: &FxHashMap<String, String>,
-) -> rustc_ast::Item {
+fn lib_mod(bounds: &FxHashSet<TraitBound>, lib_items: &FxHashSet<LibItem>) -> rustc_ast::Item {
     let mut m = "mod c_lib {".to_string();
     for bound in bounds {
         if bound.count() <= 1 {
@@ -599,9 +590,6 @@ fn lib_mod(
     }
     for lib_item in lib_items {
         m.push_str(LIB_ITEMS[lib_item]);
-    }
-    for s in parsing_fns.values() {
-        m.push_str(s);
     }
     m.push('}');
     utils::item!("{m}")
@@ -644,22 +632,6 @@ pub(super) enum LibItem {
     Stderr,
     StdoutError,
     StderrError,
-    Peek,
-    CountingBufRead,
-    IsEof,
-    ParseChar,
-    ParseScanSet,
-    ParseString,
-    ParseF32,
-    ParseF64,
-    ParseF128,
-    ParseFloat,
-    ParseDecimal,
-    ParseIntAuto,
-    ParseOctal,
-    ParseUnsigned,
-    ParseHexadecimal,
-    ParseInteger,
     Getdelim,
     Getline,
     Lock,
@@ -688,22 +660,6 @@ static LIB_ITEMS_ARRAY: &[(LibItem, &str)] = &[
         LibItem::StderrError,
         "pub static mut STDERR_ERROR: i32 = 0;",
     ),
-    (LibItem::Peek, utils::c_lib::PEEK),
-    (LibItem::CountingBufRead, utils::c_lib::COUNTING_BUF_READ),
-    (LibItem::IsEof, utils::c_lib::IS_EOF),
-    (LibItem::ParseChar, super::fscanf::PARSE_CHAR),
-    (LibItem::ParseScanSet, super::fscanf::PARSE_SCAN_SET),
-    (LibItem::ParseString, super::fscanf::PARSE_STRING),
-    (LibItem::ParseF32, super::fscanf::PARSE_F32),
-    (LibItem::ParseF64, utils::c_lib::PARSE_F64),
-    (LibItem::ParseF128, super::fscanf::PARSE_F128),
-    (LibItem::ParseFloat, utils::c_lib::PARSE_FLOAT),
-    (LibItem::ParseDecimal, utils::c_lib::PARSE_DECIMAL),
-    (LibItem::ParseIntAuto, super::fscanf::PARSE_INT_AUTO),
-    (LibItem::ParseOctal, super::fscanf::PARSE_OCTAL),
-    (LibItem::ParseUnsigned, super::fscanf::PARSE_UNSIGNED),
-    (LibItem::ParseHexadecimal, super::fscanf::PARSE_HEXADECIMAL),
-    (LibItem::ParseInteger, utils::c_lib::PARSE_INTEGER),
     (LibItem::Getdelim, super::getdelim::GETDELIM),
     (LibItem::Getline, super::getdelim::GETLINE),
     (LibItem::Lock, super::flockfile::LOCK),

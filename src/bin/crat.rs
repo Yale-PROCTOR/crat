@@ -626,15 +626,20 @@ fn main() {
                     )
                     .unwrap();
                 }
+                if res.dependencies.xj_scanf.get() {
+                    utils::dependency::ensure_crates_io_dependency(
+                        &dir.join("Cargo.toml"),
+                        "xj_scanf",
+                        "0.3.0",
+                    )
+                    .unwrap();
+                }
                 std::fs::write(&file, res.code).unwrap();
                 if res.dependencies.tempfile.get() {
                     utils::add_dependency(&dir, "tempfile", "3.19.1");
                 }
                 if res.dependencies.bytemuck.get() && !utils::has_dependency(&dir, "bytemuck") {
                     utils::add_dependency(&dir, "bytemuck", "1.24.0");
-                }
-                if res.dependencies.num_traits.get() {
-                    utils::add_dependency(&dir, "num-traits", "0.2.19");
                 }
             }
             Pass::PointerStructArrays

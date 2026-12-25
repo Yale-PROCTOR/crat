@@ -14,6 +14,10 @@ fn run_test_with_config(s: &str, config: super::Config, includes: &[&str], exclu
         res.dependencies.proctor_libc.get(),
         res.code.contains("::proctor_libc::")
     );
+    assert_eq!(
+        res.dependencies.xj_scanf.get(),
+        res.code.contains("::xj_scanf::")
+    );
     let stripped = res
         .code
         .strip_prefix(FORMATTED_PREAMBLE.as_str())
@@ -291,8 +295,133 @@ unsafe fn f() -> libc::c_int {
     scanf(b"%d\0" as *const u8 as *const libc::c_char, &mut x as *mut libc::c_int);
     return x;
 }"#,
-        &["stdin", "scan_d"],
-        &["scanf"],
+        &["stdin", "::xj_scanf::brscanf(", "b\"%d\"", "&mut (x)"],
+        &["mod c_lib", "scanf!"],
+    );
+}
+
+#[test]
+fn test_scanf_bounded_c_buffer() {
+    run_test(
+        r#"
+unsafe fn f() -> i32 {
+    let mut word = [0i8; 101];
+    scanf(b"%100s\0" as *const u8 as *const i8, word.as_mut_ptr())
+}"#,
+        &[
+            "::xj_scanf::brscanf(",
+            "stdin()",
+            ".lock()",
+            "%100s",
+            "bytemuck::cast_slice_mut",
+        ],
+        &["mod c_lib", "Vec::new", "from_raw_parts", "scanf!"],
+    );
+}
+
+#[test]
+fn test_fscanf_float_pointer() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, dst: *mut f64, i: isize) -> i32 {
+    fscanf(stream, b" %le\0".as_ptr() as *const i8, dst.offset(i))
+}"#,
+        &["::xj_scanf::brscanf(", " %le", "&mut *(dst.offset(i))"],
+        &["FILE", "mod c_lib", "num_traits"],
+    );
+}
+
+#[test]
+fn test_sscanf_literals_and_bytes() {
+    run_test(
+        r#"
+unsafe fn f(input: *const i8) -> i32 {
+    let mut n = 0i32;
+    let mut word = [0u8; 10];
+    let mut pair = [0u8; 2];
+    sscanf(input, b"%d%%:%9[a-z]%2c\0" as *const u8 as *const i8,
+        &raw mut n, word.as_mut_ptr(), pair.as_mut_ptr())
+}"#,
+        &[
+            "::xj_scanf::sscanf(",
+            "CStr::from_ptr",
+            "%d%%:%9[a-z]%2c",
+            "&mut (n)",
+            "word",
+            "pair",
+        ],
+        &["mod c_lib", "scanf!", "bytemuck"],
+    );
+}
+
+#[test]
+fn test_fscanf_preserves_observed_stream_indicators() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE) -> i32 {
+    let mut n = 0i32;
+    let alias = stream;
+    fscanf(stream, b"%d\0" as *const u8 as *const i8, &raw mut n);
+    feof(alias) + ferror(stream)
+}"#,
+        &["fscanf(stream,", "feof(alias)", "ferror(stream)", "FILE"],
+        &["xj_scanf", "mod c_lib"],
+    );
+}
+
+#[test]
+fn test_fscanf_keeps_dynamic_format_and_other_reads_native() {
+    run_test(
+        r#"
+unsafe fn f(mut stream: *mut FILE, fmt: *const i8) -> i32 {
+    let mut n = 0i32;
+    fscanf(stream, fmt, &raw mut n);
+    fgetc(stream)
+}"#,
+        &["fscanf(stream, fmt", "fgetc(stream)", "FILE"],
+        &["xj_scanf", "BufRead", "proctor_libc"],
+    );
+}
+
+#[test]
+fn test_scanf_keeps_unsupported_stdin_native() {
+    run_test(
+        r#"
+unsafe fn f(p: *mut *mut u8) -> i32 {
+    scanf(b"%p\0" as *const u8 as *const i8, p);
+    getchar()
+}"#,
+        &["scanf(", "getchar()"],
+        &["xj_scanf", "std::io::stdin", "proctor_libc"],
+    );
+}
+
+#[test]
+fn test_sscanf_rejects_unbounded_or_invalid_targets() {
+    run_test(
+        r#"
+unsafe fn f(input: *const i8, p: *mut i8) {
+    let mut n = 0i32;
+    sscanf(input, b"%s\0" as *const u8 as *const i8, p);
+    sscanf(input, b"%d%d\0" as *const u8 as *const i8, &raw mut n, &raw mut n);
+    sscanf(input, b"%ld\0" as *const u8 as *const i8, &raw mut n);
+    sscanf(input, b"%d\0" as *const u8 as *const i8);
+    sscanf(input, b"%d%p\0" as *const u8 as *const i8, &raw mut n);
+}"#,
+        &["sscanf(input,"],
+        &["xj_scanf", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn test_vfscanf() {
+    run_test(
+        r#"
+unsafe extern "C" fn f(mut stream: *mut FILE, fmt: *const i8, mut args: ...) {
+    vfscanf(stream, fmt, args.as_va_list());
+}"#,
+        &["vfscanf(stream, fmt, args.as_va_list())", "FILE"],
+        &["xj_scanf", "BufRead"],
     );
 }
 
@@ -310,13 +439,8 @@ unsafe fn f() -> libc::c_int {
     );
     return r + x + n as libc::c_int;
 }"#,
-        &[
-            "stdin",
-            "scan_d_z_n",
-            "CountingBufRead",
-            "stream.consumed()",
-        ],
-        &["scanf"],
+        &["stdin", "::xj_scanf::brscanf(", "%d%zn", "&mut (n)"],
+        &["mod c_lib", "CountingBufRead"],
     );
 }
 
@@ -346,7 +470,12 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
         &mut h as *mut libc::c_double,
     );
 }"#,
-        &["BufRead", "scan_d_h_d_l_d_u_h_u_l_u_g_l_g", "TT"],
+        &[
+            "BufRead",
+            "::xj_scanf::brscanf(",
+            "%d %hd %ld %u %hu %lu %g %lg",
+            "TT",
+        ],
         &["FILE", "fscanf"],
     );
 }
@@ -365,12 +494,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
         &mut x as *mut libc::c_int,
     );
 }"#,
-        &[
-            "BufRead",
-            "scan_n_d",
-            "CountingBufRead",
-            "stream.consumed()",
-        ],
+        &["BufRead", "::xj_scanf::brscanf(", "%n%d", "&mut (consumed)"],
         &["FILE", "fscanf"],
     );
 }
@@ -389,7 +513,13 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
         buf2.as_mut_ptr(),
     );
 }"#,
-        &["BufRead", "scan_no_assign_s_s_w10_s", "TT"],
+        &[
+            "BufRead",
+            "::xj_scanf::brscanf(",
+            "%*s %s %10s",
+            "bytemuck::cast_slice_mut",
+            "TT",
+        ],
         &["FILE", "fscanf"],
     );
 }
@@ -401,7 +531,7 @@ fn test_fscanf_scan_set() {
 unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
     return fscanf(stream, b"%*[^\n]\0" as *const u8 as *const libc::c_char);
 }"#,
-        &["BufRead", "scan_no_assign_false_10", "TT"],
+        &["BufRead", "::xj_scanf::brscanf(", "%*[^", "&mut []", "TT"],
         &["FILE", "fscanf"],
     );
 }
@@ -419,7 +549,7 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_char {
     );
     return x;
 }"#,
-        &["BufRead", "scan_c", "TT"],
+        &["BufRead", "::xj_scanf::brscanf(", "%c", "TT"],
         &["FILE", "fscanf"],
     );
 }
@@ -2904,7 +3034,7 @@ unsafe fn f(mut x: libc::c_int) {
 }"#,
         &[
             "BufRead",
-            "scan_d",
+            "::xj_scanf::brscanf(",
             "::proctor_libc::fputc",
             "crate::c_lib::rs_fopen",
         ],

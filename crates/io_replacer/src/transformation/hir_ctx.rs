@@ -37,7 +37,8 @@ impl HirLoc {
 #[derive(Debug, Default)]
 pub(super) struct HirCtx {
     pub(super) uses_stdout: bool,
-    pub(super) native_printf: FxHashSet<Span>,
+    pub(super) native_variadic: FxHashSet<Span>,
+    pub(super) scans: FxHashMap<Span, super::fscanf::Scan>,
     /// location to binding occurrence span
     /// * global (var): ident span
     /// * global (fn): ident span
@@ -302,7 +303,20 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                     if matches!(name, "printf" | "fprintf" | "vprintf" | "vfprintf")
                         && super::fprintf::needs_native_printf(self.tcx, name, args)
                     {
-                        self.ctx.native_printf.insert(expr.span);
+                        self.ctx.native_variadic.insert(expr.span);
+                    }
+                    if let Res::Def(DefKind::Fn, id) = path.res
+                        && let Some(symbol) = utils::ir::def_id_to_symbol(id, self.tcx)
+                        && let api = api_list::normalize_api_name(symbol.as_str())
+                        && matches!(api, "scanf" | "fscanf" | "sscanf" | "vscanf" | "vfscanf")
+                    {
+                        if self.tcx.is_foreign_item(id)
+                            && let Some(scan) = super::fscanf::Scan::new(self.tcx, api, args)
+                        {
+                            self.ctx.scans.insert(expr.span, scan);
+                        } else if api != "sscanf" {
+                            self.ctx.native_variadic.insert(expr.span);
+                        }
                     }
                     let i = match name {
                         "fscanf" | "fgetc" | "getc" | "fprintf" | "fflush" | "feof" | "ferror"

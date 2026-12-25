@@ -75,7 +75,6 @@ pub(super) struct TransformVisitor<'tcx, 'a, 'b> {
     pub(super) bounds: FxHashSet<TraitBound>,
     pub(super) bound_num: usize,
     pub(super) lib_items: RefCell<FxHashSet<LibItem>>,
-    pub(super) parsing_fns: RefCell<FxHashMap<String, String>>,
     pub(super) guards: FxHashSet<Symbol>,
     pub(super) unsupported_reasons: Vec<BitSet16<UnsupportedReason>>,
 }
@@ -827,9 +826,17 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
         if self.unsupported.contains_key(&local.pat.span) {
             return;
         }
-        if let LocalKind::Init(rhs) = &mut local.kind
-            && self.is_unsupported(rhs)
+        if let LocalKind::Init(rhs) = &local.kind
+            && let Some(loc) = self.loc_if_unsupported(rhs)
         {
+            // Optimized MIR can fold a simple stream alias into its source.
+            // The AST still uses the alias for subsequent reads and indicators.
+            if let Some(binding) = self.hir.binding_span_to_loc.get(&local.pat.span)
+                && let Some(uses) = self.hir.loc_to_bound_spans.get(binding)
+            {
+                self.unsupported
+                    .extend(uses.iter().map(|&span| (span, loc)));
+            }
             return;
         }
 
@@ -899,7 +906,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                     let orig_name = utils::ir::def_id_to_symbol(*def_id, self.tcx).unwrap();
                     let orig_name = orig_name.as_str();
                     let name = api_list::normalize_api_name(orig_name);
-                    if self.hir.native_printf.contains(&expr_span) {
+                    if self.hir.native_variadic.contains(&expr_span) {
                         return;
                     }
                     match name {
@@ -945,37 +952,32 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let new_expr = self.transform_pclose(&args[0], *ty, is_non_local);
                             self.replace_expr(expr, new_expr);
                         }
-                        "scanf" => {
-                            if self.is_stdin_unsupported {
-                                let reasons = self.stdin_unsuppoted_reasons();
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            let stream = StdExpr::stdin();
-                            let ic = self.indicator_check(&args[0]);
-                            let new_expr = self.transform_fscanf(&stream, &args[0], &args[1..], ic);
+                        "scanf" | "fscanf" | "sscanf" => {
+                            let Some(scan) = self.hir.scans.get(&expr_span) else { return };
+                            let input = match name {
+                                "scanf" => {
+                                    if self.is_stdin_unsupported {
+                                        self.unsupported_reasons
+                                            .push(self.stdin_unsuppoted_reasons());
+                                        return;
+                                    }
+                                    StdExpr::stdin().borrow_for(StreamTrait::BufRead)
+                                }
+                                "fscanf" => {
+                                    if let Some(loc) = self.loc_if_unsupported(&args[0]) {
+                                        self.unsupported_reasons
+                                            .push(self.get_unsupported_reasons(loc));
+                                        return;
+                                    }
+                                    upgrade_deref_mut(&mut args[0]);
+                                    let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
+                                    TypedExpr::new(&args[0], ty).borrow_for(StreamTrait::BufRead)
+                                }
+                                _ => self.cstr_expr(&args[0]),
+                            };
+                            let first = if name == "scanf" { 1 } else { 2 };
+                            let new_expr = self.transform_scan(scan, name, input, &args[first..]);
                             self.replace_expr(expr, new_expr);
-                        }
-                        "fscanf" => {
-                            if let Some(loc) = self.loc_if_unsupported(&args[0]) {
-                                let reasons = self.get_unsupported_reasons(loc);
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            upgrade_deref_mut(&mut args[0]);
-                            let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
-                            let stream = TypedExpr::new(&args[0], ty);
-                            let ic = self.indicator_check(&args[0]);
-                            let new_expr = self.transform_fscanf(&stream, &args[1], &args[2..], ic);
-                            self.replace_expr(expr, new_expr);
-                        }
-                        "vfscanf" => {
-                            if let Some(loc) = self.loc_if_unsupported(&args[0]) {
-                                let reasons = self.get_unsupported_reasons(loc);
-                                self.unsupported_reasons.push(reasons);
-                                return;
-                            }
-                            todo!()
                         }
                         "fgetc" | "getc" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {

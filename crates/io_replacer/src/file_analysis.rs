@@ -72,7 +72,7 @@ pub(super) fn analyze<'a>(
     arena: &'a Arena<ExprLoc>,
     tcx: TyCtxt<'_>,
     krate: &rustc_ast::Crate,
-    native_printf: &FxHashSet<Span>,
+    native_variadic: &FxHashSet<Span>,
 ) -> AnalysisResult<'a> {
     let start = std::time::Instant::now();
     let mut ast_visitor = AstVisitor::default();
@@ -147,7 +147,8 @@ pub(super) fn analyze<'a>(
     let arena = Arena::new();
     let mut analyzer = Analyzer {
         tcx,
-        native_printf,
+        native_variadic,
+        scan_streams: FxHashSet::default(),
         loc_ind_map: &loc_ind_map,
         fn_ptrs: FxHashSet::default(),
         permission_graph,
@@ -190,6 +191,24 @@ pub(super) fn analyze<'a>(
             }
             tracing::info!("{:?}", bbd.terminator().kind);
             analyzer.transfer_term(bbd.terminator(), ctx);
+        }
+    }
+
+    // brscanf reports a count, but a successful conversion can also encounter
+    // EOF. Keep the native stream when its error or EOF indicator is observed.
+    if !analyzer.scan_streams.is_empty() {
+        let scanned: FxHashSet<_> = analyzer
+            .scan_streams
+            .iter()
+            .map(|&loc| analyzer.unsupported.root(loc))
+            .collect();
+        for (loc, _) in &error_analysis.loc_results {
+            let id = loc_ind_map[loc];
+            if scanned.contains(&analyzer.unsupported.root(id)) {
+                analyzer
+                    .unsupported
+                    .add(id, UnsupportedReason::ErrorHandling);
+            }
         }
     }
 
@@ -373,7 +392,8 @@ pub(super) fn analyze<'a>(
 }
 
 struct Analyzer<'a, 'tcx> {
-    native_printf: &'a FxHashSet<Span>,
+    native_variadic: &'a FxHashSet<Span>,
+    scan_streams: FxHashSet<LocId>,
     tcx: TyCtxt<'tcx>,
     loc_ind_map: &'a FxHashMap<MirLoc, LocId>,
     fn_ptrs: FxHashSet<LocalDefId>,
@@ -636,14 +656,21 @@ impl<'tcx> Analyzer<'_, 'tcx> {
                 assert!(matches!(value, ConstValue::ZeroSized));
                 let TyKind::FnDef(def_id, _) = ty.kind() else { unreachable!() };
                 if let Some(kind) = def_id_api_kind(def_id, self.tcx) {
-                    if self.native_printf.contains(&term.source_info.span) {
-                        let stream = if matches!(kind, ApiKind::StdioOperation) {
-                            self.loc_ind_map[&MirLoc::Stdout]
-                        } else {
-                            self.transfer_operand(&args[0].node, ctx)
+                    let name = utils::ir::def_id_to_symbol(def_id, self.tcx).unwrap();
+                    let name = utils::file::api_list::normalize_api_name(name.as_str());
+                    let scan = matches!(name, "scanf" | "fscanf" | "vscanf" | "vfscanf");
+                    let native = self.native_variadic.contains(&term.source_info.span);
+                    if scan || native {
+                        let stream = match kind {
+                            ApiKind::StdioOperation if scan => self.loc_ind_map[&MirLoc::Stdin],
+                            ApiKind::StdioOperation => self.loc_ind_map[&MirLoc::Stdout],
+                            _ => self.transfer_operand(&args[0].node, ctx),
                         };
-                        self.unsupported.add(stream, UnsupportedReason::Variadic);
-                        return;
+                        if native {
+                            self.unsupported.add(stream, UnsupportedReason::Variadic);
+                            return;
+                        }
+                        self.scan_streams.insert(stream);
                     }
                     match kind {
                         ApiKind::Open(origin) => {
@@ -1120,6 +1147,10 @@ impl<'a> UnsupportedTracker<'a> {
         for loc in v {
             self.union(stderr, loc);
         }
+    }
+
+    fn root(&self, loc: LocId) -> LocId {
+        self.locs.get(&loc).map_or(loc, |set| set.find_set().id())
     }
 
     fn compute_all(&self) -> UnsupportedLocs {

@@ -686,6 +686,7 @@ dependencies = [
  "tracing",
  "typed-arena",
  "utils",
+ "xj_scanf_core",
 ]
 
 [[package]]
@@ -2097,6 +2098,21 @@ name = "writeable"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+
+[[package]]
+name = "xj_bytes"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eab63c6b6a9a3677d4ab91bd0ffd30b16911f7b7beeb36c960ab68a5d5ee5b1b"
+
+[[package]]
+name = "xj_scanf_core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b732a88b65530a9c20f44a4347f810303dfc5c8a70cfd7917768ca476e432d86"
+dependencies = [
+ "xj_bytes",
+]
 
 [[package]]
 name = "yoke"
