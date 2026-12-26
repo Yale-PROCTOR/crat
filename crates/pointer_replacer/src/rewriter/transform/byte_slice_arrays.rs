@@ -9,6 +9,10 @@ pub(super) struct ByteSliceArrays {
     pub(super) parameters: FxHashSet<HirId>,
     pub(super) calls: FxHashMap<HirId, HirId>,
     pub(super) reads: FxHashSet<HirId>,
+    pub(super) saved_strings: FxHashSet<LocalDefId>,
+    pub(super) suffixes: FxHashSet<HirId>,
+    pub(super) replacements: FxHashMap<HirId, Expr>,
+    pub(super) executions: FxHashMap<HirId, Stmt>,
 }
 
 fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
@@ -39,10 +43,7 @@ fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
     Some(expr)
 }
 
-// Accept direct loads passed to a const byte pointer or a printf string
-// argument. Replacing a slot, checking a null pointer or letting a pointer
-// escape needs a different representation.
-fn string_read(tcx: TyCtxt<'_>, path: HirId) -> Option<HirId> {
+fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
     let mut read = parent_expr(tcx, path)?;
     if let hir::ExprKind::MethodCall(method, base, [_], _) = read.kind
         && matches!(method.ident.as_str(), "offset" | "add")
@@ -51,30 +52,172 @@ fn string_read(tcx: TyCtxt<'_>, path: HirId) -> Option<HirId> {
         read = parent_expr(tcx, read.hir_id)?;
     }
     let hir::ExprKind::Unary(hir::UnOp::Deref, _) = read.kind else { return None };
-    let call = parent_expr(tcx, read.hir_id)?;
+    Some(read)
+}
+
+fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
+    let call = parent_expr(tcx, read)?;
     let hir::ExprKind::Call(_, args) = call.kind else { return None };
     if hir_called_local_fn(tcx, call).is_some() {
         return None;
     }
-    let ty = tcx.typeck(path.owner).expr_ty_adjusted(read);
+    let ty = tcx
+        .typeck(read.owner)
+        .expr_ty_adjusted(tcx.hir_expect_expr(read));
     let readonly =
         matches!(ty.kind(), ty::RawPtr(inner, Mutability::Not) if *inner == tcx.types.i8);
     if readonly {
-        return Some(read.hir_id);
+        return Some(());
     }
     // A variadic argument has no const qualifier. Only accept literal
     // formats whose conversions all read narrow strings.
-    if hir_call_matches_foreign_name(tcx, call, "printf")
-        && let hir::ExprKind::Lit(lit) = hir_unwrap_casts(args.first()?).kind
+    let fmt = if hir_call_matches_foreign_name(tcx, call, "printf") {
+        args.first()?
+    } else if hir_call_matches_foreign_name(tcx, call, "err") {
+        args.get(1)?
+    } else {
+        return None;
+    };
+    if let hir::ExprKind::Lit(lit) = hir_unwrap_casts(fmt).kind
         && let LitKind::ByteStr(bytes, _) = &lit.node
         && bytes
             .split(|b| *b == b'%')
             .skip(1)
             .all(|spec| spec.starts_with(b"s"))
     {
-        return Some(read.hir_id);
+        return Some(());
     }
     None
+}
+
+fn element_index(read: &hir::Expr<'_>) -> Option<u128> {
+    let hir::ExprKind::Unary(_, ptr) = read.kind else { return None };
+    if let hir::ExprKind::Path(_) = ptr.kind {
+        return Some(0);
+    }
+    let hir::ExprKind::MethodCall(_, _, [index], _) = ptr.kind else { return None };
+    let hir::ExprKind::Lit(lit) = index.kind else { return None };
+    let LitKind::Int(n, _) = lit.node else { return None };
+    Some(n.0)
+}
+
+impl ByteSliceArrays {
+    // A saved string needs its own storage since it outlives the argument borrow.
+    fn save_string(&mut self, tcx: TyCtxt<'_>, dst: &hir::Expr<'_>) -> Option<()> {
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = dst.kind else { return None };
+        let Res::Def(DefKind::Static { .. }, did) = path.res else { return None };
+        let did = did.as_local()?;
+        if !hir_is_null_like_ptr_arg(tcx, tcx.hir_body_owned_by(did).value) {
+            return None;
+        }
+        for use_id in path_uses(tcx, path.res) {
+            if use_id != dst.hir_id {
+                string_read(tcx, use_id)?;
+                self.reads.insert(use_id);
+                self.replacements.insert(
+                    use_id,
+                    utils::expr!("{}.as_ptr()", tcx.item_name(did.to_def_id())),
+                );
+            }
+        }
+        self.saved_strings.insert(did);
+        Some(())
+    }
+
+    // After taking a suffix, only allow string reads and an execvp call
+    // using its first element as the program and the same suffix as argv.
+    fn command_suffix(&mut self, tcx: TyCtxt<'_>, dst: &hir::Expr<'_>) -> Option<()> {
+        let binding = hir_unwrapped_local_id(dst)?;
+        let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(binding) else { return None };
+        if !hir_is_null_like_ptr_arg(tcx, stmt.init?) {
+            return None;
+        }
+        let name = tcx.hir_name(binding);
+        for use_id in path_uses(tcx, Res::Local(binding)) {
+            if use_id == dst.hir_id {
+                continue;
+            }
+            if let Some(read) = element(tcx, use_id) {
+                string_read(tcx, read.hir_id)?;
+                self.reads.insert(read.hir_id);
+                continue;
+            }
+            let mut call = parent_expr(tcx, use_id)?;
+            if let hir::ExprKind::Cast(..) = call.kind {
+                call = parent_expr(tcx, call.hir_id)?;
+            }
+            let hir::ExprKind::Call(_, [file, args]) = call.kind else { return None };
+            let hir::ExprKind::Unary(hir::UnOp::Deref, ptr) = file.kind else { return None };
+            let base = match ptr.kind {
+                hir::ExprKind::MethodCall(method, base, _, _)
+                    if matches!(method.ident.as_str(), "offset" | "add") =>
+                {
+                    base
+                }
+                _ => ptr,
+            };
+            if !hir_call_matches_foreign_name(tcx, call, "execvp")
+                || hir_unwrap_casts(args).hir_id != use_id
+                || hir_unwrapped_local_id(base) != Some(binding)
+                || element_index(file)? != 0
+                || !matches!(
+                    tcx.parent_hir_node(call.hir_id),
+                    hir::Node::Stmt(hir::Stmt {
+                        kind: hir::StmtKind::Semi(_),
+                        ..
+                    })
+                )
+            {
+                return None;
+            }
+            // The final empty slice is the sentinel. An empty argument
+            // contains one NUL byte and must be passed to the command.
+            self.executions.insert(call.hir_id, utils::stmt!(
+                "let ___exec_error = {{
+                    let mut ___args = {name}[..{name}.len() - 1].iter().map(|s|
+                        <::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(bytemuck::cast_slice(&s[..s.len() - 1])));
+                    ::std::os::unix::process::CommandExt::exec(
+                        ::std::process::Command::new(___args.next().unwrap()).args(___args))
+                }};"
+            ));
+        }
+        self.suffixes.insert(binding);
+        Some(())
+    }
+
+    fn record_use(&mut self, tcx: TyCtxt<'_>, param: HirId, path: HirId) -> Option<()> {
+        let read = element(tcx, path)?;
+        if string_read(tcx, read.hir_id).is_some() {
+            self.reads.insert(read.hir_id);
+            return Some(());
+        }
+        let mut parent = parent_expr(tcx, read.hir_id)?;
+        let suffix = matches!(parent.kind, hir::ExprKind::AddrOf(..));
+        if suffix {
+            parent = parent_expr(tcx, parent.hir_id)?;
+            if matches!(parent.kind, hir::ExprKind::Cast(..)) {
+                parent = parent_expr(tcx, parent.hir_id)?;
+            }
+        }
+        let hir::ExprKind::Assign(lhs, rhs, _) = parent.kind else { return None };
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, dest)) = lhs.kind else { return None };
+        let [segment] = dest.segments else { return None };
+        let name = segment.ident;
+        let array = tcx.hir_name(param);
+        let index = element_index(read)?;
+        let assignment = if suffix {
+            self.command_suffix(tcx, lhs)?;
+            utils::expr!("{name} = &{array}[{index}..]")
+        } else {
+            if rhs.hir_id != read.hir_id {
+                return None;
+            }
+            self.save_string(tcx, lhs)?;
+            utils::expr!("{name} = {array}[{index}].to_vec()")
+        };
+        self.replacements.insert(parent.hir_id, assignment);
+        Some(())
+    }
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
@@ -105,6 +248,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
         let mut argument = None;
         let mut has_buffers = false;
+        let mut terminated = false;
         for path in path_uses(tcx, Res::Local(storage)) {
             let expr = parent_expr(tcx, path)?;
             let hir::ExprKind::MethodCall(method, receiver, args, _) = expr.kind else {
@@ -115,8 +259,10 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             match (method.ident.as_str(), args) {
                 ("len", []) => {}
-                ("push", [value]) if hir_is_null_like_ptr_arg(tcx, value) => {}
-                ("push", [value]) => {
+                ("push", [value]) if hir_is_null_like_ptr_arg(tcx, value) && !terminated => {
+                    terminated = true;
+                }
+                ("push", [value]) if !terminated => {
                     let hir::ExprKind::MethodCall(method, string, [], _) = value.kind else {
                         return None;
                     };
@@ -148,25 +294,36 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let ty::RawPtr(inner, _) = tcx.typeck(callee).node_type(param).kind() else { return None };
         if !has_buffers
             || sig.signature_locked
-            || sig.input_decs[1] != Some(PtrKind::Slice(false))
+            || !matches!(sig.input_decs[1], Some(PtrKind::Slice(_)))
             || !matches!(inner.kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
         {
             return None;
         }
-        let reads = path_uses(tcx, Res::Local(param))
-            .into_iter()
-            .map(|path| string_read(tcx, path))
-            .collect::<Option<Vec<_>>>()?;
+        let paths = path_uses(tcx, Res::Local(param));
         // A second caller may have only a raw pointer array available.
-        if reads.is_empty() || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
+        if paths.is_empty() || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
         {
             return None;
+        }
+        let mut pending = ByteSliceArrays::default();
+        for path in paths {
+            pending.record_use(tcx, param, path)?;
+        }
+        if !pending.executions.is_empty() {
+            if !terminated {
+                return None;
+            }
+            self.bytemuck.set(true);
         }
         let plan = &mut self.byte_slice_arrays;
         plan.storage.insert(storage);
         plan.parameters.insert(param);
         plan.calls.insert(arg, storage);
-        plan.reads.extend(reads);
+        plan.reads.extend(pending.reads);
+        plan.suffixes.extend(pending.suffixes);
+        plan.saved_strings.extend(pending.saved_strings);
+        plan.replacements.extend(pending.replacements);
+        plan.executions.extend(pending.executions);
         Some(())
     }
 }

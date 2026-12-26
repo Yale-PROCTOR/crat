@@ -518,6 +518,16 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 }
             }
             ItemKind::Static(box static_item) => {
+                if self
+                    .ast_to_hir
+                    .global_map
+                    .get(&node_id)
+                    .is_some_and(|did| self.byte_slice_arrays.saved_strings.contains(did))
+                {
+                    *static_item.ty = utils::ty!("Vec<i8>");
+                    static_item.expr = Some(P(utils::expr!("Vec::new()")));
+                    return;
+                }
                 // only bare fn-ptr statics (fn(...)) are covered; Option<fn(...)> statics
                 // are not in annotation_decisions and their BareFn match fails here
                 let static_def_id = self.ast_to_hir.global_map[&node_id];
@@ -566,6 +576,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn flat_map_stmt(&mut self, s: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let StmtKind::Semi(call) = &s.kind
+            && let Some(id) = self.ast_to_hir.local_map.get(&call.id)
+            && let Some(exec) = self.byte_slice_arrays.executions.remove(id)
+        {
+            return smallvec![exec];
+        }
         let stmts = mut_visit::walk_flat_map_stmt(self, s);
         let mut new_stmts = smallvec::SmallVec::new();
         for s in stmts {
@@ -600,13 +616,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     fn visit_local(&mut self, local: &mut Local) {
         mut_visit::walk_local(self, local);
 
-        if !self.byte_slice_arrays.storage.is_empty()
-            && let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
+        if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
-            && self.byte_slice_arrays.storage.contains(&id)
         {
-            local.ty = Some(P(utils::ty!("Vec<Vec<i8>>")));
-            return;
+            if self.byte_slice_arrays.storage.contains(&id) {
+                local.ty = Some(P(utils::ty!("Vec<Vec<i8>>")));
+                return;
+            }
+            if self.byte_slice_arrays.suffixes.contains(&id) {
+                local.ty = Some(P(utils::ty!("&[&[i8]]")));
+                local.kind = LocalKind::Init(P(utils::expr!("&[]")));
+                return;
+            }
+            // Native string borrows in partially rewritten inputs already
+            // have a length and cannot be represented by a thin null pointer.
+            if self.tcx.typeck(id.owner).node_type(id).peel_refs().is_str() {
+                return;
+            }
         }
 
         if let PatKind::Ident(BindingMode(ByRef::Yes(m), _), ..) = local.pat.kind
@@ -744,6 +770,13 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if !self.byte_slice_arrays.replacements.is_empty()
+            && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(new) = self.byte_slice_arrays.replacements.remove(hir_id)
+        {
+            *expr = new;
+            return;
+        }
         if !self.recursive_links.snapshots.is_empty()
             && matches!(expr.kind, ExprKind::Field(..))
             && let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
@@ -1024,6 +1057,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         continue;
                     }
                     let ty = typeck.expr_ty_adjusted(harg);
+                    if ty.peel_refs().is_str() {
+                        continue;
+                    }
                     let param_kind = sig_dec
                         .and_then(|sig| sig.input_decs.get(i).copied())
                         .flatten()

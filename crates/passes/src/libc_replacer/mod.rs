@@ -5,7 +5,7 @@ use rustc_ast::{
     *,
 };
 use rustc_ast_pretty::pprust;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
     self as hir, HirId,
     def::{DefKind, Res},
@@ -27,6 +27,7 @@ mod str_utils;
 mod strto;
 #[cfg(test)]
 mod tests;
+mod unix;
 
 #[derive(Debug)]
 pub struct TransformationResult {
@@ -35,6 +36,7 @@ pub struct TransformationResult {
     pub bytemuck_derive: bool,
     pub proctor_libc: bool,
     pub xj_scanf: bool,
+    pub nix: bool,
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -49,9 +51,28 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         source_nums.entry(source).or_insert(num);
     }
 
+    struct Uses(FxHashMap<HirId, Vec<HirId>>);
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses {
+        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+            if let Some(binding) = local_id(e) {
+                self.0.entry(binding).or_default().push(e.hir_id);
+            }
+            hir::intravisit::walk_expr(self, e);
+        }
+    }
+    let mut uses = Uses(FxHashMap::default());
+    for owner in tcx.hir_body_owners() {
+        hir::intravisit::Visitor::visit_body(&mut uses, tcx.hir_body_owned_by(owner));
+    }
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
+        uses: uses.0,
+        replacements: FxHashMap::default(),
+        end_bytes: FxHashSet::default(),
+        command_envs: FxHashMap::default(),
+        env_captures: FxHashMap::default(),
+        nix: false,
         errno_calls,
         source_nums,
         bytemuck: false,
@@ -76,12 +97,19 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         bytemuck_derive,
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
+        nix: visitor.nix,
     }
 }
 
 struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
+    uses: FxHashMap<HirId, Vec<HirId>>,
+    replacements: FxHashMap<HirId, Expr>,
+    end_bytes: FxHashSet<HirId>,
+    command_envs: FxHashMap<HirId, String>,
+    env_captures: FxHashMap<HirId, Stmt>,
+    nix: bool,
     errno_calls: errno::ErrnoCalls,
     source_nums: FxHashMap<HirId, usize>,
     bytemuck: bool,
@@ -93,7 +121,38 @@ struct TransformVisitor<'tcx> {
 }
 
 impl MutVisitor for TransformVisitor<'_> {
+    fn visit_local(&mut self, local: &mut Local) {
+        if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
+            && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
+            && let Some(uses) = self.uses.remove(&binding)
+        {
+            let ty = self.tcx.typeck(binding.owner).node_type(binding);
+            if let TyKind::RawPtr(inner, _) = ty.kind()
+                && *inner == self.tcx.types.i8
+                && self.collect_end_byte(stmt, &uses)
+            {
+                local.ty = Some(P(utils::ty!("i8")));
+                local.kind = LocalKind::Init(P(expr!("0")));
+                return;
+            }
+            if let TyKind::Adt(adt, _) = ty.kind()
+                && utils::ir::is_option(adt.did(), self.tcx)
+                && let Some(name) = self.account_type(stmt, &uses)
+            {
+                local.ty = Some(P(utils::ty!("Option<::nix::unistd::{name}>")));
+                self.nix = true;
+            }
+        }
+        mut_visit::walk_local(self, local);
+    }
+
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let StmtKind::Semi(call) = &stmt.kind
+            && let Some(id) = self.ast_to_hir.local_map.get(&call.id)
+            && let Some(capture) = self.env_captures.remove(id)
+        {
+            return smallvec::smallvec![capture];
+        }
         let mut stmts = mut_visit::walk_flat_map_stmt(self, stmt);
         for stmt in &mut stmts {
             replace_assert_stmt(stmt);
@@ -147,7 +206,32 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(replacement) = self.replacements.remove(id)
+        {
+            *expr = replacement;
+            return;
+        }
         mut_visit::walk_expr(self, expr);
+
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(key) = self.command_envs.remove(id)
+            && let ExprKind::Call(_, args) = &mut expr.kind
+        {
+            let cmd = pprust::expr_to_string(&args[0]);
+            args[0] = P(expr!("({cmd}).env({key:?}, ___exec_env_value)"));
+            return;
+        }
+
+        if let ExprKind::Call(_, args) = &expr.kind
+            && let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+            && is_cstr_from_ptr(self.tcx, call)
+            && let [arg] = args.as_slice()
+            && let Some(bytes) = self.c_byte_slice(arg)
+        {
+            *expr = expr!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()");
+            return;
+        }
 
         if let ExprKind::Unary(UnOp::Deref, _) = &expr.kind
             && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
@@ -398,6 +482,36 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 }
 
+fn local_id(expr: &hir::Expr<'_>) -> Option<HirId> {
+    if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
+        && let Res::Local(id) = path.res
+    {
+        return Some(id);
+    }
+    None
+}
+
+fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
+    let hir::Node::Expr(expr) = tcx.parent_hir_node(id) else { return None };
+    Some(expr)
+}
+
+fn foreign_name(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
+    let hir::ExprKind::Call(func, _) = call.kind else { return None };
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
+    let Res::Def(DefKind::Fn, def) = path.res else { return None };
+    tcx.is_foreign_item(def).then(|| tcx.item_name(def))
+}
+
+fn is_cstr_from_ptr(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
+    let hir::ExprKind::Call(func, [_]) = call.kind else { return false };
+    let ty = tcx.typeck(call.hir_id.owner);
+    matches!(ty.expr_ty(func).kind(), TyKind::FnDef(def, _)
+        if !def.is_local() && tcx.item_name(*def).as_str() == "from_ptr"
+        && matches!(ty.expr_ty(call).peel_refs().kind(), TyKind::Adt(adt, _)
+            if tcx.is_lang_item(adt.did(), hir::LangItem::CStr)))
+}
+
 fn fn_body_has_raw_deref(body: &Block, ast_to_hir: &utils::ir::AstToHir, tcx: TyCtxt<'_>) -> bool {
     struct Finder<'a, 'tcx> {
         ast_to_hir: &'a utils::ir::AstToHir,
@@ -488,6 +602,10 @@ impl TransformVisitor<'_> {
         }
         let name = self.tcx.item_name(def);
         let name = name.as_str();
+        if let Some(replacement) = self.credential_call(name, args) {
+            self.nix = true;
+            return Some(replacement);
+        }
         let rewritten = match name {
             "strtod" | "strtol" | "strtoul" => {
                 let num = self
@@ -508,6 +626,7 @@ impl TransformVisitor<'_> {
             "memchr" => self.transform_memchr(&args[0], &args[1], &args[2])?,
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
+            "err" => self.transform_err(id, args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;
                 self.xj_scanf = true;

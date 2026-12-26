@@ -47,6 +47,21 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         } else if let Some(cursor) = self.slice_cursor_of_as_ptr(s, mutable, reject_methods) {
             cursor
         } else if !mutable
+            && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind
+            && call.seg.ident.as_str() == "as_ptr"
+            && let Some(receiver) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
+            && let ty::Adt(adt, _) = self
+                .tcx
+                .typeck(receiver.hir_id.owner)
+                .expr_ty(receiver)
+                .peel_refs()
+                .kind()
+            && !adt.did().is_local()
+            && self.tcx.item_name(adt.did()).as_str() == "CString"
+        {
+            let code = pprust::expr_to_string(&call.receiver);
+            (format!("({code}).as_bytes_with_nul()"), self.tcx.types.u8)
+        } else if !mutable
             && let lit = utils::ast::unwrap_cast_and_paren(s)
             && matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
         {

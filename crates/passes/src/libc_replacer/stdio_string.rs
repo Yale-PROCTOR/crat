@@ -10,12 +10,7 @@ use utils::{
 };
 
 impl super::TransformVisitor<'_> {
-    pub(super) fn transform_string_print(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
-        let (dst, size, fmt, args) = match (name, args) {
-            ("sprintf", [dst, fmt, args @ ..]) => (dst, None, fmt, args),
-            ("snprintf", [dst, size, fmt, args @ ..]) => (dst, Some(size), fmt, args),
-            _ => return None,
-        };
+    fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
         let mut fmt = unwrap_cast_and_paren(fmt);
         if let ExprKind::MethodCall(call) = &fmt.kind
             && call.seg.ident.as_str() == "as_ptr"
@@ -31,7 +26,6 @@ impl super::TransformVisitor<'_> {
         if format.contains(&b'$') {
             return None;
         }
-        let dst = self.byte_slice(dst, false, true, &["unwrap_or"])?;
         let mut args = args.iter();
         let mut values = Vec::new();
         for spec in parse_specs(format) {
@@ -73,8 +67,39 @@ impl super::TransformVisitor<'_> {
         if args.next().is_some() {
             return None;
         }
-        let fmt = self.c_char_slice(fmt)?;
-        let values = values.join(", ");
+        Some((self.c_char_slice(fmt)?, values.join(", ")))
+    }
+
+    pub(super) fn transform_err(&mut self, id: NodeId, args: &[P<Expr>]) -> Option<Expr> {
+        let [status, fmt, args @ ..] = args else { return None };
+        let status = pprust::expr_to_string(status);
+        let (fmt, values) = self.print_arguments(fmt, args)?;
+        let error =
+            super::unix::preceding_exec_error(self.tcx, *self.ast_to_hir.local_map.get(&id)?)
+                .unwrap_or_else(|| "::std::io::Error::last_os_error()".to_owned());
+        // errno must be read before the first write. Rust's Display appends
+        // an OS error number that err(3) omits.
+        Some(expr!(
+            r#"{{
+            let ___error = {error}.to_string();
+            let ___status = {status};
+            let ___program = ::std::env::args().next().unwrap_or_default();
+            eprint!("{{}}: ", ___program.rsplit('/').next().unwrap());
+            let _ = ::proctor_libc::fprintf(&mut ::std::io::stderr(), {fmt}, &[{values}]);
+            eprintln!(": {{}}", ___error.split(" (os error ").next().unwrap());
+            ::std::process::exit(___status)
+        }}"#
+        ))
+    }
+
+    pub(super) fn transform_string_print(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let (dst, size, fmt, args) = match (name, args) {
+            ("sprintf", [dst, fmt, args @ ..]) => (dst, None, fmt, args),
+            ("snprintf", [dst, size, fmt, args @ ..]) => (dst, Some(size), fmt, args),
+            _ => return None,
+        };
+        let dst = self.byte_slice(dst, false, true, &["unwrap_or"])?;
+        let (fmt, values) = self.print_arguments(fmt, args)?;
         let copy = if let Some(size) = size {
             let size = pprust::expr_to_string(size);
             format!(

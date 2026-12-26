@@ -1,0 +1,293 @@
+use super::*;
+
+fn c_literal(mut e: &hir::Expr<'_>) -> Option<String> {
+    loop {
+        match e.kind {
+            hir::ExprKind::Cast(inner, _) => e = inner,
+            hir::ExprKind::Block(block, _) if block.stmts.is_empty() => e = block.expr?,
+            hir::ExprKind::Lit(lit) => {
+                let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+                return Some(
+                    std::ffi::CStr::from_bytes_until_nul(bytes)
+                        .ok()?
+                        .to_str()
+                        .ok()?
+                        .to_owned(),
+                );
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn command_exec(tcx: TyCtxt<'_>, stmt: &hir::Stmt<'_>) -> Option<HirId> {
+    let mut e = match stmt.kind {
+        hir::StmtKind::Semi(e) => e,
+        hir::StmtKind::Let(decl) => decl.init?,
+        _ => return None,
+    };
+    if let hir::ExprKind::Block(block, _) = e.kind {
+        e = block.expr?;
+    }
+    let hir::ExprKind::Call(f, [_]) = e.kind else { return None };
+    let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind() else { return None };
+    (tcx.crate_name(def.krate).as_str() == "std"
+        && tcx.def_path_str(*def).ends_with("::CommandExt::exec"))
+    .then_some(e.hir_id)
+}
+
+// CommandExt returns the OS error directly. Do not depend on errno surviving
+// command cleanup when the very next statement reports the failure.
+pub(super) fn preceding_exec_error(tcx: TyCtxt<'_>, call: HirId) -> Option<String> {
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call) else { return None };
+    let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
+    let pos = block.stmts.iter().position(|s| s.hir_id == stmt.hir_id)?;
+    let previous = block.stmts.get(pos.checked_sub(1)?)?;
+    let hir::StmtKind::Let(decl) = previous.kind else { return None };
+    let hir::PatKind::Binding(_, _, ident, _) = decl.pat.kind else { return None };
+    command_exec(tcx, previous)?;
+    Some(ident.to_string())
+}
+
+// The environment value must be captured before the account can be cleared.
+// Only forward a direct overwrite to a later exec in the same block.
+fn directory_env(
+    tcx: TyCtxt<'_>,
+    field: HirId,
+    account: HirId,
+) -> Option<(HirId, HirId, String, Stmt)> {
+    let call = tcx.hir_parent_iter(field).find_map(|(_, node)| {
+        if let hir::Node::Expr(e) = node
+            && foreign_name(tcx, e)?.as_str() == "setenv"
+        {
+            Some(e)
+        } else {
+            None
+        }
+    })?;
+    let hir::ExprKind::Call(_, [key, value, overwrite]) = call.kind else { return None };
+    let hir::ExprKind::Lit(lit) = overwrite.kind else { return None };
+    if !matches!(lit.node, LitKind::Int(n, _) if n.0 == 1) {
+        return None;
+    }
+    let key = c_literal(key)?;
+    let hir::ExprKind::If(cond, yes, Some(no)) = value.kind else { return None };
+    let hir::ExprKind::Unary(hir::UnOp::Not, cond) = utils::hir::unwrap_drop_temps(cond).kind
+    else {
+        return None;
+    };
+    let hir::ExprKind::MethodCall(method, owner, [], _) = cond.kind else { return None };
+    let hir::ExprKind::Block(yes, _) = yes.kind else { return None };
+    let hir::ExprKind::Cast(dir, _) = yes.expr?.kind else { return None };
+    if method.ident.as_str() != "is_none"
+        || local_id(owner)? != account
+        || !yes.stmts.is_empty()
+        || dir.hir_id != field
+    {
+        return None;
+    }
+    let fallback = c_literal(no)?;
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call.hir_id) else { return None };
+    let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
+    let pos = block.stmts.iter().position(|s| s.hir_id == stmt.hir_id)?;
+    for later in &block.stmts[pos + 1..] {
+        if let hir::StmtKind::Semi(e) | hir::StmtKind::Expr(e) = later.kind
+            && foreign_name(tcx, e).is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "setenv" | "getenv" | "unsetenv" | "clearenv" | "putenv"
+                )
+            })
+        {
+            return None;
+        }
+        if let Some(exec) = command_exec(tcx, later) {
+            let name = tcx.hir_name(account);
+            let capture = utils::stmt!(
+                "let ___exec_env_value = {name}.as_ref().map_or_else(
+                    || ::std::path::PathBuf::from({fallback:?}), |entry| entry.dir.clone());"
+            );
+            return Some((call.hir_id, exec, key, capture));
+        }
+    }
+    None
+}
+
+fn lookup(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<(&'static str, Expr)> {
+    let hir::ExprKind::MethodCall(method, call, [], _) = value.kind else { return None };
+    if !matches!(method.ident.as_str(), "as_mut" | "as_ref") {
+        return None;
+    }
+    let hir::ExprKind::Call(_, [arg]) = call.kind else { return None };
+    let (ty, lookup) = match foreign_name(tcx, call)?.as_str() {
+        "getpwuid" => {
+            let uid = tcx.hir_name(local_id(arg)?);
+            (
+                "User",
+                format!("from_uid(::nix::unistd::Uid::from_raw({uid}))"),
+            )
+        }
+        name @ ("getpwnam" | "getgrnam") => {
+            let hir::ExprKind::MethodCall(ptr, base, [], _) = arg.kind else { return None };
+            let TyKind::Adt(adt, _) = tcx
+                .typeck(base.hir_id.owner)
+                .expr_ty(base)
+                .peel_refs()
+                .kind()
+            else {
+                return None;
+            };
+            if ptr.ident.as_str() != "as_ptr"
+                || adt.did().is_local()
+                || tcx.item_name(adt.did()).as_str() != "CString"
+            {
+                return None;
+            }
+            let source = tcx.hir_name(local_id(base)?);
+            let account = if name == "getpwnam" { "User" } else { "Group" };
+            (account, format!("from_name({source}.to_str().unwrap())"))
+        }
+        _ => return None,
+    };
+    Some((ty, expr!("::nix::unistd::{ty}::{lookup}.unwrap_or(None)")))
+}
+
+impl TransformVisitor<'_> {
+    // Replace an optional borrow of libc's shared account record with an
+    // owned lookup result only if every field use can follow that change.
+    pub(super) fn account_type(
+        &mut self,
+        stmt: &hir::LetStmt<'_>,
+        uses: &[HirId],
+    ) -> Option<&'static str> {
+        let tcx = self.tcx;
+        let account = stmt.pat.hir_id;
+        let name = tcx.hir_name(account);
+        let mut replacements = Vec::new();
+        let mut env = None;
+        let mut ty = None;
+        let mut store = |rhs: &hir::Expr<'_>| {
+            if matches!(rhs.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, p))
+                if p.segments.last()?.ident.as_str() == "None")
+            {
+                return Some(());
+            }
+            let (kind, expr) = lookup(tcx, rhs)?;
+            if ty.replace(kind).is_some_and(|prior| prior != kind) {
+                return None;
+            }
+            replacements.push((rhs.hir_id, expr));
+            Some(())
+        };
+        let mut fields = Vec::new();
+        store(stmt.init?)?;
+        for &id in uses {
+            let parent = parent_expr(tcx, id)?;
+            match parent.kind {
+                hir::ExprKind::Assign(dst, src, _) if dst.hir_id == id => store(src)?,
+                hir::ExprKind::MethodCall(m, _, [], _)
+                    if matches!(m.ident.as_str(), "is_none" | "is_some") => {}
+                hir::ExprKind::MethodCall(m, _, [], _) if m.ident.as_str() == "as_deref" => {
+                    let unwrap = parent_expr(tcx, parent.hir_id)?;
+                    let deref = parent_expr(tcx, unwrap.hir_id)?;
+                    if !matches!(unwrap.kind, hir::ExprKind::MethodCall(method, _, [], _) if method.ident.as_str() == "unwrap")
+                        || !matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
+                    {
+                        return None;
+                    }
+                    fields.push(parent_expr(tcx, deref.hir_id)?);
+                }
+                _ => return None,
+            }
+        }
+        let ty = ty?;
+        for field in fields {
+            let hir::ExprKind::Field(_, key) = field.kind else { return None };
+            let base = format!("{name}.as_ref().unwrap()");
+            let id = field.hir_id;
+            match (ty, key.as_str()) {
+                ("User", "pw_uid") => replacements.push((id, expr!("{base}.uid.as_raw()"))),
+                ("User", "pw_gid") | ("Group", "gr_gid") => {
+                    replacements.push((id, expr!("{base}.gid.as_raw()")))
+                }
+                ("User", "pw_name") => {
+                    let call = parent_expr(tcx, id)?;
+                    if !is_cstr_from_ptr(tcx, call)
+                        || !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..))
+                    {
+                        return None;
+                    }
+                    replacements.push((
+                        call.hir_id,
+                        expr!(
+                            "::std::ffi::CString::new({base}.name.as_bytes()).unwrap().as_c_str()"
+                        ),
+                    ));
+                }
+                ("User", "pw_dir") if env.is_none() => env = Some(directory_env(tcx, id, account)?),
+                _ => return None,
+            }
+        }
+        if let Some((set, exec, key, capture)) = env {
+            if self.command_envs.contains_key(&exec) {
+                return None;
+            }
+            self.env_captures.insert(set, capture);
+            self.command_envs.insert(exec, key);
+        }
+        self.replacements.extend(replacements);
+        Some(ty)
+    }
+
+    pub(super) fn credential_call(&self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let result = match (name, args) {
+            ("getuid" | "getgid" | "geteuid" | "getegid", []) => {
+                return Some(expr!("::nix::unistd::{name}().as_raw()"));
+            }
+            ("setuid" | "setgid", [arg]) => {
+                let ty = if name == "setuid" { "Uid" } else { "Gid" };
+                let value = pprust::expr_to_string(arg);
+                format!("::nix::unistd::{name}(::nix::unistd::{ty}::from_raw({value}))")
+            }
+            ("setgroups", [count, groups]) => {
+                let count = self.ast_to_hir.get_expr(count.id, self.tcx)?;
+                let groups = self.ast_to_hir.get_expr(groups.id, self.tcx)?;
+                let gids = match (count.kind, groups.kind) {
+                    (hir::ExprKind::Lit(lit), hir::ExprKind::AddrOf(_, _, gid)) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 1) =>
+                    {
+                        let gid = self.tcx.hir_name(local_id(gid)?);
+                        format!("&[::nix::unistd::Gid::from_raw({gid})]")
+                    }
+                    (
+                        hir::ExprKind::MethodCall(len, list, [], _),
+                        hir::ExprKind::MethodCall(cast, ptr, [], _),
+                    ) => {
+                        let hir::ExprKind::MethodCall(as_ptr, base, [], _) = ptr.kind else {
+                            return None;
+                        };
+                        let binding = local_id(list)?;
+                        let ty = self.tcx.typeck(binding.owner).node_type(binding);
+                        let TyKind::Adt(vec, params) = ty.kind() else { return None };
+                        if !self.tcx.is_diagnostic_item(rustc_span::sym::Vec, vec.did()) {
+                            return None;
+                        }
+                        let TyKind::Adt(gid, _) = params.type_at(0).kind() else { return None };
+                        if len.ident.as_str() != "len"
+                            || cast.ident.as_str() != "cast"
+                            || as_ptr.ident.as_str() != "as_ptr"
+                            || local_id(base)? != binding
+                            || self.tcx.def_path_str(gid.did()) != "nix::unistd::Gid"
+                        {
+                            return None;
+                        }
+                        format!("&{}", self.tcx.hir_name(binding))
+                    }
+                    _ => return None,
+                };
+                format!("::nix::unistd::setgroups({gids})")
+            }
+            _ => return None,
+        };
+        Some(expr!("({result}.map_or(-1i32, |_| 0i32))"))
+    }
+}

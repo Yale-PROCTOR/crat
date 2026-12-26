@@ -5,9 +5,20 @@ pub fn ensure_crates_io_dependency(
     name: &str,
     minimum_version: &str,
 ) -> Result<(), String> {
+    ensure_crates_io_dependency_with_features(manifest, name, minimum_version, &[])
+}
+
+pub fn ensure_crates_io_dependency_with_features(
+    manifest: &Path,
+    name: &str,
+    minimum_version: &str,
+    features: &[&str],
+) -> Result<(), String> {
     let contents = fs::read_to_string(manifest)
         .map_err(|error| format!("failed to read Cargo.toml: {error}"))?;
-    if let Some(updated) = normalize_crates_io_dependency(&contents, name, minimum_version)? {
+    if let Some(updated) =
+        normalize_crates_io_dependency(&contents, name, minimum_version, features)?
+    {
         fs::write(manifest, updated)
             .map_err(|error| format!("failed to write Cargo.toml: {error}"))?;
     }
@@ -18,6 +29,7 @@ fn normalize_crates_io_dependency(
     contents: &str,
     name: &str,
     minimum_version: &str,
+    features: &[&str],
 ) -> Result<Option<String>, String> {
     let minimum = cargo_version_key(minimum_version)
         .ok_or_else(|| format!("invalid minimum Cargo version requirement: {minimum_version}"))?;
@@ -109,6 +121,26 @@ fn normalize_crates_io_dependency(
         }
         Some(_) => {
             return Err(format!("Cargo {name} dependency must be a string or table"));
+        }
+    }
+    if !features.is_empty() {
+        let dep = dependencies.get_mut(name).unwrap();
+        if dep.is_str() {
+            let version = dep.clone();
+            *dep = toml::Value::Table(toml::Table::from_iter([("version".to_owned(), version)]));
+        }
+        let enabled = dep
+            .as_table_mut()
+            .unwrap()
+            .entry("features")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| format!("Cargo {name} features must be an array"))?;
+        for &feature in features {
+            if !enabled.iter().any(|item| item.as_str() == Some(feature)) {
+                enabled.push(toml::Value::String(feature.to_owned()));
+                changed = true;
+            }
         }
     }
     if changed {
@@ -239,7 +271,30 @@ fn split_cargo_comparator(comparator: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_crates_io_dependency;
+    fn normalize_crates_io_dependency(
+        contents: &str,
+        name: &str,
+        minimum_version: &str,
+    ) -> Result<Option<String>, String> {
+        super::normalize_crates_io_dependency(contents, name, minimum_version, &[])
+    }
+
+    #[test]
+    fn enables_requested_features_without_losing_existing_ones() {
+        let enable = |manifest: &str| {
+            super::normalize_crates_io_dependency(manifest, "nix", "0.31.3", &["user"]).unwrap()
+        };
+        for manifest in [
+            "[dependencies]",
+            "[dependencies]\nnix = '0.31.3'",
+            "[dependencies.nix]\nversion = '0.31.3'\nfeatures = ['process']",
+        ] {
+            let updated = enable(manifest).unwrap();
+            assert!(updated.contains("user"));
+            assert_eq!(manifest.contains("process"), updated.contains("process"));
+            assert_eq!(enable(&updated), None);
+        }
+    }
 
     const NAME: &str = "proctor-libc";
     const MINIMUM: &str = "0.3.0";

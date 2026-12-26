@@ -592,6 +592,15 @@ fn main() {
             Pass::Libc => {
                 let res = run_compiler_on_path(&file, libc_replacer::replace_libc).unwrap();
                 publish_stdio_dependencies(&dir, res.proctor_libc, res.xj_scanf);
+                if res.nix {
+                    utils::dependency::ensure_crates_io_dependency_with_features(
+                        &dir.join("Cargo.toml"),
+                        "nix",
+                        "0.31.3",
+                        &["user"],
+                    )
+                    .unwrap();
+                }
                 std::fs::write(&file, res.code).unwrap();
                 if res.bytemuck_derive {
                     utils::bytemuck::ensure_bytemuck_with_derive(&dir);

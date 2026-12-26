@@ -802,6 +802,164 @@ unsafe fn f(s: *const i8) -> i32 { atoi(s) }
 }
 
 #[test]
+fn strto_preserves_only_the_first_suffix_byte_when_the_pointer_does_not_escape() {
+    let input = r#"
+extern "C" {
+    fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64;
+}
+pub unsafe fn parse(s: &[i8]) -> bool {
+    let mut tail = std::ptr::null_mut();
+    let n = strtol(s.as_ptr(), &raw mut tail, 10);
+    if *tail == 0 { return n != 0; }
+    let other = std::ffi::CString::new("12x").unwrap();
+    let m = strtol(other.as_ptr(), &mut tail, 16);
+    (*tail) as i32 == 120 && m > n
+}
+"#;
+    run_test(
+        input,
+        &[
+            "tail: i8",
+            "___rest.first().copied()",
+            "as_bytes_with_nul()",
+        ],
+        &["from_ptr", "*tail", "*___end"],
+    );
+    run_test(
+        &input.replace("if *tail == 0", "if tail == s.as_ptr().cast_mut()"),
+        &["*___end", "*tail"],
+        &["tail: i8"],
+    );
+}
+
+#[test]
+fn unix_credential_calls_require_known_group_storage() {
+    let result = run_test(
+        r#"
+extern "C" {
+    fn getgid() -> u32;
+    fn getuid() -> u32;
+    fn setuid(id: u32) -> i32;
+    fn setgid(id: u32) -> i32;
+    fn setgroups(n: usize, groups: *const u32) -> i32;
+}
+pub unsafe fn credentials(ids: Vec<nix::unistd::Gid>, other: Vec<nix::unistd::Gid>) -> i32 {
+    let group = getgid();
+    if setgroups(1, &raw const group) < 0 { return -1; }
+    setgroups(ids.len(), ids.as_ptr().cast());
+    setgroups(other.len(), ids.as_ptr().cast());
+    setgid(group);
+    setuid(getuid())
+}
+"#,
+        &[
+            "::nix::unistd::setgroups(&[",
+            "::nix::unistd::setgroups(&ids)",
+            "setgroups(other.len(), ids.as_ptr().cast())",
+            "::nix::unistd::getuid().as_raw()",
+            "::nix::unistd::setgid(",
+            "::nix::unistd::setuid(",
+        ],
+        &["setgroups(1,"],
+    );
+    assert!(result.nix);
+    let local = run_test(
+        "fn getuid() -> u32 { 42 } pub fn f() -> u32 { getuid() }",
+        &["getuid()"],
+        &["::nix::"],
+    );
+    assert!(!local.nix);
+}
+
+#[test]
+fn owned_accounts_and_command_environment_require_compatible_uses() {
+    let input = r#"
+#[repr(C)]
+pub struct UserEntry { uid: u32, pw_gid: u32, pw_name: *mut i8, pw_dir: *mut i8 }
+extern "C" {
+    fn getpwuid(id: u32) -> *mut UserEntry;
+    fn getpwnam(s: *const i8) -> *mut UserEntry;
+    fn setenv(key: *const i8, val: *const i8, replace: i32) -> i32;
+}
+fn read(name: &std::ffi::CStr) {}
+pub unsafe fn prepare(id: u32, name: std::ffi::CString) {
+    let mut user: Option<&mut UserEntry> = getpwnam(name.as_ptr()).as_mut();
+    if user.is_none() { user = getpwuid(id).as_mut(); }
+    if user.is_some() {
+        let n = (*user.as_deref().unwrap()).pw_gid;
+        read(std::ffi::CStr::from_ptr((*user.as_deref().unwrap()).pw_name));
+    }
+    setenv(b"USER_DIR\0" as *const u8 as *const i8, if !user.is_none() {
+        (*user.as_deref().unwrap()).pw_dir as *const i8
+    } else { b"/fallback\0" as *const u8 as *const i8 }, 1);
+    user = None;
+    std::os::unix::process::CommandExt::exec(&mut std::process::Command::new("app"));
+}
+"#;
+    let result = run_test(
+        input,
+        &[
+            "::nix::unistd::User::from_name",
+            "::nix::unistd::User::from_uid",
+            ".gid.as_raw()",
+            ".as_c_str()",
+            "entry.dir.clone()",
+            "PathBuf::from(\"/fallback\")",
+            ".env(\"USER_DIR\"",
+        ],
+        &[".as_mut()", "setenv(b", "from_ptr("],
+    );
+    assert!(result.nix);
+    for other in [
+        input.replace("}, 1);", "}, 0);"),
+        input.replace(").pw_gid", ").uid"),
+        input.replace("std::os::unix::process::CommandExt::exec", "std::mem::drop"),
+    ] {
+        let result = run_test(&other, &["getpwnam(name.as_ptr())", "setenv(b"], &[".env("]);
+        assert!(!result.nix);
+    }
+}
+
+#[test]
+fn err_after_exec_reports_the_returned_error() {
+    run_test(
+        r#"
+extern "C" { fn err(status: i32, fmt: *const i8, ...) -> !; }
+pub unsafe fn launch(command: &mut std::process::Command) {
+    let failure = std::os::unix::process::CommandExt::exec(command);
+    err(1, b"exec\0" as *const u8 as *const i8);
+}
+"#,
+        &["failure.to_string()"],
+        &["last_os_error()"],
+    );
+}
+
+#[test]
+fn err_reuses_literal_printf_conversions_and_preserves_unknown_inputs() {
+    run_test(
+        r#"
+extern "C" { fn err(code: i32, format: *const i8, ...) -> !; }
+pub unsafe fn fail(code: i32, arg: &[i8], format: *const i8) -> ! {
+    if code == 1 { err(1, format, arg.as_ptr()); }
+    let _word = std::ffi::CStr::from_ptr(arg.as_ptr());
+    err(code, b"%s (%i)\0" as *const u8 as *const i8, arg.as_ptr(), code);
+}
+"#,
+        &[
+            "err(1, format,",
+            "from_bytes_until_nul",
+            "last_os_error()",
+            "::proctor_libc::fprintf(",
+            "Argument::String",
+            "Argument::Long",
+            "::std::process::exit(",
+        ],
+        &["err(code, b", "from_ptr("],
+    );
+}
+
+#[test]
 fn test_libc_numeric_conversions_keep_end_pointers_and_error_values() {
     run_test(
         r#"

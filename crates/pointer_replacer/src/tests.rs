@@ -1390,6 +1390,48 @@ fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
 }
 
 #[test]
+fn argument_array_can_save_a_string_and_exec_a_suffix() {
+    let code = argument_array_program(
+        r#"
+        program = *words;
+        let spec = std::ffi::CStr::from_ptr(*words.offset(1)).to_str().unwrap();
+        let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+        let _s = std::ffi::CString::new(key).unwrap();
+        let mut tail: *mut *mut i8 = 0 as *mut *mut i8;
+        tail = &mut *words.offset(2) as *mut *mut i8;
+        execvp(*tail.offset(0), tail as *const *mut i8);
+        err(1, b"%s\0" as *const u8 as *const i8, *tail.offset(0));
+    "#,
+    ) + r#"
+        extern "C" {
+            fn execvp(path: *const i8, args: *const *mut i8) -> i32;
+            fn err(status: i32, fmt: *const i8, ...) -> !;
+        }
+        static mut program: *mut i8 = 0 as *mut i8;
+        pub unsafe fn usage() {
+            printf(b"%s\0" as *const u8 as *const i8, program);
+        }
+    "#;
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "program: Vec<i8>",
+            "tail = &words[2..]",
+            "CommandExt::exec",
+        ],
+        &[".into_raw()", "Option<&str>", "execvp(*"],
+    );
+    for other in [
+        code.replace("execvp(*tail.offset(0)", "execvp(*tail.offset(1)"),
+        code.replace("args.push(std::ptr::null_mut());", ""),
+        code.replace("program = *words;", "program = *words; *program = 1;"),
+    ] {
+        run_test(&other, &[".into_raw()"], &["CommandExt::exec"]);
+    }
+}
+
+#[test]
 fn argument_array_requires_only_string_reads_and_one_caller() {
     for body in [
         "if (*words.offset(1)).is_null() { return 0; } atoi(*words.offset(1))",
