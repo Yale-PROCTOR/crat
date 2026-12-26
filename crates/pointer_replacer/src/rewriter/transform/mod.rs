@@ -630,6 +630,17 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         if self.literal_string_table(local).is_some() {
             return;
         }
+        // Extract the key before the foreign-call rewrite casts it back to a pointer.
+        let env_key = if let LocalKind::Init(init) = &local.kind
+            && let ExprKind::Call(_, args) = &init.kind
+            && let [arg] = &args[..]
+            && let Some(call) = self.ast_to_hir.get_expr(init.id, self.tcx)
+            && hir_call_matches_foreign_name(self.tcx, call, "getenv")
+        {
+            self.plain_slice_from_as_ptr_receiver(arg, false, self.tcx.types.u8)
+        } else {
+            None
+        };
         mut_visit::walk_local(self, local);
 
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
@@ -777,6 +788,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 if self.byte_slice_arrays.reads.contains(&hir_rhs.hir_id) {
                     return;
                 }
+                if let PtrKind::Slice(m) = lhs_kind
+                    && lhs_inner_ty == self.tcx.types.i8
+                    && let Some(key) = env_key
+                {
+                    // A missing variable is an empty slice. An empty value still has its NUL.
+                    let borrow = if m { "&mut" } else { "&" };
+                    let key = pprust::expr_to_string(&key);
+                    *rhs = utils::expr!(
+                        "{borrow} ::std::env::var_os(
+                            <::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+                                ::std::ffi::CStr::from_bytes_until_nul({key}).unwrap().to_bytes()))
+                            .map(|s| ::std::os::unix::ffi::OsStringExt::into_vec(s).into_iter()
+                                .map(|b| b as i8).chain([0]).collect::<Vec<i8>>())
+                            .unwrap_or_default()"
+                    );
+                    return;
+                }
                 if !self.try_bridge_raw_root(rhs, hir_rhs, lhs_kind, lhs_inner_ty, Some(hir_id)) {
                     self.transform_rhs(rhs, hir_rhs, lhs_kind);
                 }
@@ -885,8 +913,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     return;
                 }
                 let lhs_ty = typeck.expr_ty(hir_lhs);
-                let (_, m) = some_or!(unwrap_ptr_from_mir_ty(lhs_ty), return);
-                let (lhs_inner_ty, _) = unwrap_ptr_from_mir_ty(lhs_ty).unwrap();
+                if ty_is_slice_ref(lhs_ty) {
+                    return;
+                }
+                let (lhs_inner_ty, m) = some_or!(unwrap_ptr_from_mir_ty(lhs_ty), return);
                 let lhs_hir_id = if let ExprKind::Path(_, _) = lhs.kind
                     && let Some(hir_id) = self.hir_id_of_path(lhs.id)
                 {

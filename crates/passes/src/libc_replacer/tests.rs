@@ -1529,6 +1529,72 @@ pub unsafe fn fill(port: u16, addr: u32) -> (u16, u32) {
 }
 
 #[test]
+fn account_directory_bytes_and_password_database_cursor() {
+    let code = r#"
+struct User { pw_dir: *mut i8 }
+extern "C" {
+    fn getpwuid(id: u32) -> *mut User;
+    fn getpwnam(name: *const i8) -> *mut User;
+    fn endpwent();
+}
+fn copy(dir: &std::ffi::CStr) {}
+unsafe fn lookup(id: u32, name: Vec<i8>) {
+    let mut user = getpwnam(name.as_ptr()).as_ref();
+    if user.is_none() { user = getpwuid(id).as_ref(); }
+    if user.is_some() {
+        copy(std::ffi::CStr::from_ptr((*user.as_deref().unwrap()).pw_dir));
+    }
+    endpwent();
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "User::from_uid",
+            "User::from_name",
+            "cast_slice(&name)",
+            ".dir.as_os_str()",
+            ".as_c_str()",
+        ],
+        &["from_ptr(", "\n    endpwent();"],
+    );
+    assert!(result.nix && result.bytemuck);
+    let iterating = code
+        .replace("    fn endpwent();", "    fn setpwent(); fn endpwent();")
+        .replace("    endpwent();", "    setpwent(); endpwent();");
+    run_test(&iterating, &["setpwent();\n    endpwent();"], &[]);
+}
+
+#[test]
+fn effective_permissions_and_current_directory_use_bounded_unix_paths() {
+    let res = run_test(
+        r#"
+extern "C" {
+    fn eaccess(path: *const i8, mode: i32) -> i32;
+    fn getcwd(buf: *mut i8, n: usize) -> *mut i8;
+}
+unsafe fn check(buf: &mut [i8], n: usize, mode: i32) -> bool {
+    !getcwd(buf.as_mut_ptr(), n).is_null() && eaccess(buf.as_ptr(), mode) == 0
+}
+unsafe fn unknown(ptr: *mut i8) -> bool {
+    !getcwd(ptr, 10).is_null() && eaccess(ptr, 4) == 0
+}
+"#,
+        &[
+            "current_dir()",
+            "___capacity.min(___buf.len())",
+            "___buf[___name.len()] = 0",
+            "fs::accessat",
+            "AtFlags::EACCESS",
+            "getcwd(ptr, 10)",
+            "eaccess(ptr, 4)",
+        ],
+        &["getcwd(buf.", "eaccess(buf.", "from_raw_parts"],
+    );
+    assert_eq!(res.rustix_features, ["fs"]);
+}
+
+#[test]
 fn stat_uses_metadata_only_for_mode_observers() {
     run_test(
         r#"

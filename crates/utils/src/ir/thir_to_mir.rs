@@ -283,26 +283,23 @@ pub fn map_thir_to_mir(def_id: LocalDefId, verbose: bool, tcx: TyCtxt<'_>) -> Th
                 };
                 ctx.thir_to_mir.if_to_bbs.insert(expr_id, if_blocks);
 
-                if let Some(continue_id) = unique_continue_of_block(then, &thir) {
-                    let bb = &body.basic_blocks[true_target];
-                    let term = bb.terminator();
-                    assert!(matches!(term.kind, TerminatorKind::Goto { .. }));
-                    let location = Location {
-                        block: true_target,
-                        statement_index: bb.statements.len(),
+                for (branch, block) in [(Some(then), true_target), (else_opt, false_target)] {
+                    let Some(continue_id) = branch.and_then(|b| unique_continue_of_block(b, &thir))
+                    else {
+                        continue;
                     };
-                    ctx.thir_to_mir
-                        .expr_to_locs
-                        .insert(continue_id, smallvec![location]);
-                }
-                if let Some(els) = else_opt
-                    && let Some(continue_id) = unique_continue_of_block(els, &thir)
-                {
-                    let bb = &body.basic_blocks[false_target];
+                    let bb = &body.basic_blocks[block];
                     let term = bb.terminator();
-                    assert!(matches!(term.kind, TerminatorKind::Goto { .. }));
+                    // A continue can start by dropping a local owned by the loop body.
+                    assert!(
+                        matches!(
+                            term.kind,
+                            TerminatorKind::Goto { .. } | TerminatorKind::Drop { .. }
+                        ),
+                        "{term:?}"
+                    );
                     let location = Location {
-                        block: false_target,
+                        block,
                         statement_index: bb.statements.len(),
                     };
                     ctx.thir_to_mir

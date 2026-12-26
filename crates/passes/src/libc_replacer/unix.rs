@@ -103,6 +103,44 @@ impl TransformVisitor<'_> {
         ))
     }
 
+    pub(super) fn effective_access(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+        let [path, mode] = args else { return None };
+        let bytes = self.c_byte_slice(path)?;
+        let mode = pprust::expr_to_string(mode);
+        self.rustix_features.insert("fs");
+        Some(expr!(
+            "{{
+                let ___path = ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap();
+                let ___access = ::rustix::fs::Access::from_bits_retain(({mode}) as _);
+                match ::rustix::fs::accessat(::rustix::fs::CWD, ___path, ___access, ::rustix::fs::AtFlags::EACCESS) {{
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }}
+            }}"
+        ))
+    }
+
+    pub(super) fn current_directory(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+        let [dst, len] = args else { return None };
+        let bytes = self.c_byte_slice_mut(dst)?;
+        let len = pprust::expr_to_string(len);
+        Some(expr!(
+            "{{
+                let ___capacity = ({len}) as usize;
+                let ___buf = {bytes};
+                match ::std::env::current_dir() {{
+                    Ok(path) if path.as_os_str().len() < ___capacity.min(___buf.len()) => {{
+                        let ___name = ::std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+                        ___buf[..___name.len()].copy_from_slice(___name);
+                        ___buf[___name.len()] = 0;
+                        ___buf.as_mut_ptr().cast::<i8>()
+                    }}
+                    _ => ::std::ptr::null_mut(),
+                }}
+            }}"
+        ))
+    }
+
     // A local stat record can be populated from metadata if the program
     // observes only its mode and never passes the record elsewhere.
     pub(super) fn stat_mode(&mut self, args: &[P<Expr>]) -> Option<Expr> {
@@ -249,7 +287,11 @@ fn directory_env(
     None
 }
 
-fn lookup(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<(&'static str, Expr)> {
+fn lookup(
+    tcx: TyCtxt<'_>,
+    value: &hir::Expr<'_>,
+    bytemuck: &mut bool,
+) -> Option<(&'static str, Expr)> {
     let hir::ExprKind::MethodCall(method, call, [], _) = value.kind else { return None };
     if !matches!(method.ident.as_str(), "as_mut" | "as_ref") {
         return None;
@@ -265,7 +307,7 @@ fn lookup(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<(&'static str, Expr)
         }
         name @ ("getpwnam" | "getgrnam") => {
             let hir::ExprKind::MethodCall(ptr, base, [], _) = arg.kind else { return None };
-            let TyKind::Adt(adt, _) = tcx
+            let TyKind::Adt(adt, args) = tcx
                 .typeck(base.hir_id.owner)
                 .expr_ty(base)
                 .peel_refs()
@@ -273,14 +315,27 @@ fn lookup(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<(&'static str, Expr)
             else {
                 return None;
             };
-            if ptr.ident.as_str() != "as_ptr"
-                || adt.did().is_local()
-                || tcx.item_name(adt.did()).as_str() != "CString"
-            {
+            if ptr.ident.as_str() != "as_ptr" || adt.did().is_local() {
                 return None;
             }
             let source = tcx.hir_name(local_id(base)?);
             let account = if name == "getpwnam" { "User" } else { "Group" };
+            if tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did())
+                && args.type_at(0) == tcx.types.i8
+            {
+                *bytemuck = true;
+                return Some((
+                    account,
+                    expr!(
+                    "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice(&{source})).ok()
+                    .and_then(|s| s.to_str().ok())
+                    .and_then(|s| ::nix::unistd::{account}::from_name(s).unwrap_or(None))"
+                ),
+                ));
+            }
+            if tcx.item_name(adt.did()).as_str() != "CString" {
+                return None;
+            }
             (account, format!("from_name({source}.to_str().unwrap())"))
         }
         _ => return None,
@@ -302,13 +357,14 @@ impl TransformVisitor<'_> {
         let mut replacements = Vec::new();
         let mut env = None;
         let mut ty = None;
+        let mut bytemuck = false;
         let mut store = |rhs: &hir::Expr<'_>| {
             if matches!(rhs.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, p))
                 if p.segments.last()?.ident.as_str() == "None")
             {
                 return Some(());
             }
-            let (kind, expr) = lookup(tcx, rhs)?;
+            let (kind, expr) = lookup(tcx, rhs, &mut bytemuck)?;
             if ty.replace(kind).is_some_and(|prior| prior != kind) {
                 return None;
             }
@@ -346,18 +402,19 @@ impl TransformVisitor<'_> {
                 ("User", "pw_gid") | ("Group", "gr_gid") => {
                     replacements.push((id, expr!("{base}.gid.as_raw()")))
                 }
-                ("User", "pw_name") => {
+                ("User", "pw_name" | "pw_dir") if is_cstr_from_ptr(tcx, parent_expr(tcx, id)?) => {
                     let call = parent_expr(tcx, id)?;
-                    if !is_cstr_from_ptr(tcx, call)
-                        || !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..))
-                    {
+                    if !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..)) {
                         return None;
                     }
+                    let bytes = if key.as_str() == "pw_dir" {
+                        format!("::std::os::unix::ffi::OsStrExt::as_bytes({base}.dir.as_os_str())")
+                    } else {
+                        format!("{base}.name.as_bytes()")
+                    };
                     replacements.push((
                         call.hir_id,
-                        expr!(
-                            "::std::ffi::CString::new({base}.name.as_bytes()).unwrap().as_c_str()"
-                        ),
+                        expr!("::std::ffi::CString::new({bytes}).unwrap().as_c_str()"),
                     ));
                 }
                 ("User", "pw_dir") if env.is_none() => env = Some(directory_env(tcx, id, account)?),
@@ -371,6 +428,7 @@ impl TransformVisitor<'_> {
             self.env_captures.insert(set, capture);
             self.command_envs.insert(exec, key);
         }
+        self.bytemuck |= bytemuck;
         self.replacements.extend(replacements);
         Some(ty)
     }

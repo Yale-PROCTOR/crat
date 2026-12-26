@@ -340,6 +340,10 @@ mod bsearch;
 mod thread;
 
 pub fn preprocess(tcx: TyCtxt<'_>) -> String {
+    preprocess_with_executable_scope(tcx, false)
+}
+
+pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> String {
     let mut expanded_ast = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut expanded_ast, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut expanded_ast);
@@ -412,6 +416,7 @@ pub fn preprocess(tcx: TyCtxt<'_>) -> String {
             .contains(def_id)
     });
     let mut visitor = AstVisitor {
+        executable,
         searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
         literal_fields: visitor.ctx.literal_fields.finish(),
@@ -510,6 +515,7 @@ fn replace_inline_extern_fns(items: &mut ThinVec<P<Item>>) {
 }
 
 struct AstVisitor<'tcx> {
+    executable: bool,
     searches: FxHashMap<HirId, LocalDefId>,
     literal_fields: LiteralFields,
     thread_workers: FxHashMap<HirId, LocalDefId>,
@@ -750,7 +756,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 }
             }
             ExprKind::If(c, t, f) => {
-                if let Some(Value::Bool(b)) = eval_expr(c) {
+                if let Some(Value::Bool(b)) = eval_expr(c).or_else(|| self.null_callback_test(c)) {
                     if b {
                         let e = Expr {
                             id: DUMMY_NODE_ID,
@@ -988,6 +994,52 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
 }
 
 impl<'tcx> AstVisitor<'tcx> {
+    fn null_callback_test(&self, condition: &Expr) -> Option<Value> {
+        let tcx = self.tcx;
+        let test = self.ast_to_hir.get_expr(condition.id, tcx)?;
+        let hir::ExprKind::MethodCall(method, receiver, [], _) = test.kind else { return None };
+        let result = match method.ident.name.as_str() {
+            "is_some" => false,
+            "is_none" => true,
+            _ => return None,
+        };
+        let hir::ExprKind::Path(QPath::Resolved(_, path)) = receiver.kind else { return None };
+        let Res::Def(DefKind::Static { .. }, id) = path.res else { return None };
+        let ty::Adt(def, args) = tcx.type_of(id).skip_binder().kind() else { return None };
+        if !id.is_local()
+            || tcx.is_foreign_item(id)
+            || !tcx.is_lang_item(def.did(), hir::LangItem::Option)
+            || !args.type_at(0).is_fn_ptr()
+            || tcx.codegen_fn_attrs(id).contains_extern_indicator()
+            || (!self.executable && tcx.visibility(id).is_public())
+        {
+            return None;
+        }
+        // C2Rust also initializes nullable function pointers by transmuting NULL.
+        let init = tcx.eval_static_initializer(id).ok()?.inner();
+        if !init.provenance().ptrs().is_empty()
+            || init
+                .inspect_with_uninit_and_ptr_outside_interpreter(0..init.len())
+                .iter()
+                .any(|&b| b != 0)
+        {
+            return None;
+        }
+        for use_id in utils::ir::path_uses(tcx, path.res) {
+            let hir::Node::Expr(parent) = tcx.parent_hir_node(use_id) else { return None };
+            let hir::ExprKind::MethodCall(method, base, _, _) = parent.kind else { return None };
+            if base.hir_id != use_id
+                || !matches!(
+                    method.ident.name.as_str(),
+                    "is_some" | "is_none" | "expect" | "unwrap"
+                )
+            {
+                return None;
+            }
+        }
+        Some(Value::Bool(result))
+    }
+
     /// Detect `&[mut] (*(0 as *mut T)).field as *mut/const _ as usize`
     /// and replace with `core::mem::offset_of!(T, field)`.
     fn try_replace_offsetof(&self, expr: &Expr) -> Option<Expr> {
@@ -2118,6 +2170,67 @@ pub unsafe extern "C" fn f() {
             &["{}"],
             &["printf(b"],
         );
+    }
+
+    #[test]
+    fn null_callbacks_require_private_unmodified_storage() {
+        run_test(
+            r#"
+            type Hook = unsafe extern "C" fn();
+            const NULL: *mut u8 = 0 as *mut u8;
+            static mut EMPTY: Option<Hook> = unsafe { core::mem::transmute(NULL) };
+            static mut WRITTEN: Option<Hook> = None;
+            static mut ESCAPED: Option<Hook> = None;
+            static mut LIVE: Option<Hook> = Some(callback);
+            #[no_mangle] static mut EXPORTED: Option<Hook> = None;
+            extern "C" { static mut EXTERNAL: Option<Hook>; }
+            pub static mut PUBLIC: Option<Hook> = None;
+            unsafe extern "C" fn callback() {}
+            unsafe fn set() -> *mut Option<Hook> {
+                WRITTEN = Some(callback);
+                &raw mut ESCAPED
+            }
+            unsafe fn run() {
+                if EMPTY.is_some() { EMPTY.expect("absent")(); }
+                if EMPTY.is_none() { callback(); } else { EMPTY.unwrap()(); }
+                if WRITTEN.is_some() { callback(); }
+                if ESCAPED.is_some() { callback(); }
+                if LIVE.is_some() { callback(); }
+                if EXPORTED.is_some() { callback(); }
+                if EXTERNAL.is_some() { callback(); }
+                if PUBLIC.is_some() { callback(); }
+            }
+            "#,
+            &[
+                "WRITTEN.is_some()",
+                "ESCAPED.is_some()",
+                "LIVE.is_some()",
+                "EXPORTED.is_some()",
+                "EXTERNAL.is_some()",
+                "PUBLIC.is_some()",
+            ],
+            &["EMPTY."],
+        );
+    }
+
+    #[test]
+    fn executable_folds_public_callbacks_only_after_export_removal() {
+        let code = r#"
+            pub static mut INTERNAL: Option<fn()> = None;
+            #[export_name = "shared_hook"]
+            pub static mut EXPORTED: Option<fn()> = None;
+            pub unsafe fn run() {
+                if INTERNAL.is_some() { INTERNAL.unwrap()(); }
+                if EXPORTED.is_some() { EXPORTED.unwrap()(); }
+            }
+        "#;
+        let result = utils::compilation::run_compiler_on_str(code, |tcx| {
+            super::preprocess_with_executable_scope(tcx, true)
+        })
+        .unwrap();
+        utils::compilation::run_compiler_on_str(&result, utils::type_check).expect(&result);
+        assert!(!result.contains("INTERNAL."), "{result}");
+        assert!(result.contains("EXPORTED.is_some()"), "{result}");
     }
 
     #[test]

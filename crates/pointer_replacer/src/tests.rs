@@ -1108,6 +1108,63 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn reassigning_slice_suffixes_preserves_borrows() {
+    run_test(
+        r#"
+        pub fn skip(mut input: &[i8], n: usize) -> &[i8] {
+            input = &input[n..];
+            input
+        }
+        "#,
+        &["input = &input[n..]"],
+        &["&raw", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn getenv_byte_slice_owns_its_terminator() {
+    run_test(
+        r#"
+        extern "C" { fn getenv(key: *const i8) -> *mut i8; }
+        pub unsafe fn read(key: &[u8]) -> Option<usize> {
+            let value = getenv(key.as_ptr() as *const i8);
+            if value.is_null() { None }
+            else { Some(std::ffi::CStr::from_ptr(value).to_bytes().len()) }
+        }
+        "#,
+        &[
+            "env::var_os",
+            ".chain([0])",
+            ".unwrap_or_default()",
+            "value.is_empty()",
+        ],
+        &["from_raw_parts", "= getenv("],
+    );
+}
+
+#[test]
+fn string_patterns_and_continue_with_owned_locals() {
+    run_test(
+        r#"
+        pub unsafe fn find(s: *const i8, words: &[&str]) -> usize {
+            for word in words {
+                let key = word.to_string();
+                if key.is_empty() { continue; }
+                match key.as_str() {
+                    "first" => return std::ffi::CStr::from_ptr(s).to_bytes().len(),
+                    "last" => break,
+                    _ => {}
+                }
+            }
+            0
+        }
+        "#,
+        &["s: &[i8]", "continue", "match key.as_str()"],
+        &[],
+    );
+}
+
+#[test]
 fn cstr_from_ptr_reads_the_whole_string() {
     run_test(
         "pub unsafe fn len(s: *const i8) -> usize { std::ffi::CStr::from_ptr(s).to_bytes().len() }",

@@ -733,6 +733,20 @@ impl TransformVisitor<'_> {
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
             "perror" => return self.transform_perror(args.first()?),
             "stat" => return self.stat_mode(args),
+            "eaccess" => return self.effective_access(args),
+            "getcwd" => return self.current_directory(args),
+            // Point lookups do not need a persistent password database cursor.
+            "endpwent"
+                if args.is_empty()
+                    && !self.tcx.hir_crate_items(()).foreign_items().any(|id| {
+                        matches!(
+                            self.tcx.item_name(id.owner_id.to_def_id()).as_str(),
+                            "setpwent" | "getpwent" | "getpwent_r"
+                        )
+                    }) =>
+            {
+                return Some(expr!("()"));
+            }
             "htons" | "ntohs" | "htonl" | "ntohl" => {
                 let [arg] = args else { return None };
                 let ty = if name.ends_with('s') { "u16" } else { "u32" };

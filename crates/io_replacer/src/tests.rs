@@ -815,6 +815,27 @@ unsafe fn f(mut entry: Entry) {
 }
 
 #[test]
+fn printf_borrows_nested_conditional_strings() {
+    run_test(
+        r#"
+unsafe fn f(a: bool, b: bool) {
+    printf(b"%s\0" as *const u8 as *const i8, if a {
+        if b { b"both\0" as *const u8 as *const i8 }
+        else { b"first\0" as *const u8 as *const i8 }
+    } else { b"no\0" as *const u8 as *const i8 });
+}"#,
+        &[
+            "Argument::String(if a",
+            "if b",
+            "cast_slice(b\"both",
+            "cast_slice(b\"first",
+            "cast_slice(b\"no",
+        ],
+        &["CStr::from_ptr"],
+    );
+}
+
+#[test]
 fn test_printf_local_array_string() {
     run_test(
         r#"

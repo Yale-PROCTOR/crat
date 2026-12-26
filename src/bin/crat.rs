@@ -536,7 +536,11 @@ fn main() {
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Preprocess => {
-                let s = run_compiler_on_path(&file, preprocessor::preprocess).unwrap();
+                let executable = config.bin.name.is_some() || !config.bin.targets.is_empty();
+                let s = run_compiler_on_path(&file, |tcx| {
+                    preprocessor::preprocess_with_executable_scope(tcx, executable)
+                })
+                .unwrap();
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Prepare => {

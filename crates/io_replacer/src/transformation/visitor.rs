@@ -462,6 +462,23 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
 
     pub(super) fn signed_byte_slice(&self, e: &Expr) -> Option<String> {
         let base = utils::ast::unwrap_cast_and_paren(e);
+        if let ExprKind::If(cond, then, Some(otherwise)) = &base.kind {
+            let branch = |block: &Block| {
+                let [stmt] = &block.stmts[..] else { return None };
+                let StmtKind::Expr(value) = &stmt.kind else { return None };
+                self.signed_byte_slice(value)
+            };
+            let yes = branch(then)?;
+            let no = match &otherwise.kind {
+                ExprKind::Block(block, None) if block.rules == BlockCheckMode::Default => {
+                    branch(block)?
+                }
+                ExprKind::If(..) => self.signed_byte_slice(otherwise)?,
+                _ => return None,
+            };
+            let cond = pprust::expr_to_string(cond);
+            return Some(format!("if {cond} {{ {yes} }} else {{ {no} }}"));
+        }
         let bytes = if matches!(&base.kind, ExprKind::Lit(lit) if lit.kind == rustc_ast::token::LitKind::ByteStr)
         {
             pprust::expr_to_string(base)
