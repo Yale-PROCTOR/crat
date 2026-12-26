@@ -635,6 +635,10 @@ fn slice_cursor_mod_str() -> &'static str {
             SliceCursorMut { base: &mut self.base[..], pos: self.pos }
         }
 
+        pub fn swap(&mut self, a: isize, b: isize) {
+            self.base.swap(abs_idx(self.pos, a), abs_idx(self.pos, b));
+        }
+
         pub fn as_shared(&self) -> SliceCursor<'_, T> {
             SliceCursor { base: self.base, pos: self.pos }
         }

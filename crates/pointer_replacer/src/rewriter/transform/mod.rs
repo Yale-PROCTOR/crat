@@ -41,6 +41,7 @@ use crate::{
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
 
+mod byte_slice_arrays;
 mod recursive_links;
 
 // Fallback for raw pointers when the allocation length is unknown.
@@ -59,6 +60,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     borrowed_raw_params: FxHashMap<HirId, BorrowedRawParamInfo>,
     raw_bridge_bindings: FxHashMap<HirId, RawBridgeInfo>,
     raw_scalar_bridge_fields: FxHashSet<StructFieldSlot>,
+    byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     recursive_links: recursive_links::RecursiveLinks,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
@@ -267,6 +269,13 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     .enumerate()
                 {
                     self.mark_param_mut_if_needed(param);
+                    if !self.byte_slice_arrays.parameters.is_empty()
+                        && let Some(id) = callee_input_param_binding(self.tcx, def_id, param_index)
+                        && self.byte_slice_arrays.parameters.contains(&id)
+                    {
+                        *param.ty = utils::ty!("&[&[i8]]");
+                        continue;
+                    }
                     let input_lifetime =
                         sig_dec.input_lifetimes.get(param_index).copied().flatten();
                     if matches!(local_decl.ty.kind(), ty::TyKind::Ref(..))
@@ -590,6 +599,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
 
     fn visit_local(&mut self, local: &mut Local) {
         mut_visit::walk_local(self, local);
+
+        if !self.byte_slice_arrays.storage.is_empty()
+            && let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
+            && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
+            && self.byte_slice_arrays.storage.contains(&id)
+        {
+            local.ty = Some(P(utils::ty!("Vec<Vec<i8>>")));
+            return;
+        }
 
         if let PatKind::Ident(BindingMode(ByRef::Yes(m), _), ..) = local.pat.kind
             && let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
@@ -951,6 +969,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Call(func, hargs) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                if let Some(swap) = self.slice_swap(hir_expr, args, hargs) {
+                    *expr = swap;
+                    return;
+                }
                 let sig_dec = if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind
                     && let Res::Def(_, def_id) = path.res
                     && let Some(def_id) = def_id.as_local()
@@ -991,6 +1013,16 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 }
 
                 for (i, (arg, harg)) in args.iter_mut().zip(hargs).enumerate() {
+                    if let Some(&storage) = self.byte_slice_arrays.calls.get(&harg.hir_id) {
+                        **arg = utils::expr!(
+                            "&{}.iter().map(Vec::as_slice).collect::<Vec<_>>()",
+                            self.tcx.hir_name(storage)
+                        );
+                        continue;
+                    }
+                    if self.byte_slice_arrays.reads.contains(&harg.hir_id) {
+                        continue;
+                    }
                     let ty = typeck.expr_ty_adjusted(harg);
                     let param_kind = sig_dec
                         .and_then(|sig| sig.input_decs.get(i).copied())
@@ -1067,6 +1099,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 {
                     hoist_opt_ref_borrow(expr);
                 }
+            }
+            ExprKind::MethodCall(call)
+                if call.seg.ident.as_str() == "push"
+                    && !self.byte_slice_arrays.storage.is_empty()
+                    && self
+                        .hir_id_of_path(call.receiver.id)
+                        .is_some_and(|id| self.byte_slice_arrays.storage.contains(&id)) =>
+            {
+                let arg = &mut call.args[0];
+                **arg = if let ExprKind::MethodCall(string) = &arg.kind {
+                    utils::expr!(
+                        "({}).into_bytes_with_nul().into_iter().map(|byte| byte as i8).collect()",
+                        pprust::expr_to_string(&string.receiver)
+                    )
+                } else {
+                    utils::expr!("Vec::new()")
+                };
             }
             ExprKind::MethodCall(box MethodCall { seg, receiver, .. })
                 if seg.ident.name.as_str() == "is_null" =>
@@ -1190,6 +1239,19 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             ExprKind::Unary(UnOp::Deref, e) => {
                 let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
+                if self.byte_slice_arrays.reads.contains(&hir_expr.hir_id) {
+                    let (base, index) = match &unwrap_paren(e).kind {
+                        ExprKind::MethodCall(call) => {
+                            (&*call.receiver, pprust::expr_to_string(&call.args[0]))
+                        }
+                        _ => (&**e, "0".to_owned()),
+                    };
+                    *expr = utils::expr!(
+                        "({})[({index}) as usize].as_ptr()",
+                        pprust::expr_to_string(base)
+                    );
+                    return;
+                }
                 let hir::ExprKind::Unary(UnOp::Deref, hir_e) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
@@ -2048,6 +2110,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             borrowed_raw_params,
             raw_bridge_bindings,
             raw_scalar_bridge_fields,
+            byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             alloc_wrappers,
             free_like_wrappers,
@@ -2066,6 +2129,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_recursive_links(rust_program);
+        visitor.infer_byte_slice_arrays(rust_program);
         visitor.record_field_decisions();
         visitor
     }
@@ -7304,6 +7368,83 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
     }
 
+    // Taking two mutable references would fail for equal indices. A single
+    // slice operation also handles that case without an aliasing assumption.
+    fn slice_swap(
+        &self,
+        call: &hir::Expr<'tcx>,
+        args: &[P<Expr>],
+        hargs: &[hir::Expr<'tcx>],
+    ) -> Option<Expr> {
+        let [x, y] = hargs else { return None };
+        let did = hir_called_local_fn(self.tcx, call)?;
+        let sig = self.tcx.fn_sig(did).skip_binder().skip_binder();
+        let [a, b] = sig.inputs() else { return None };
+        if a != b || !matches!(a.kind(), ty::RawPtr(_, Mutability::Mut)) || !sig.output().is_unit()
+        {
+            return None;
+        }
+        let body = self.tcx.hir_body_owned_by(did);
+        let hir::ExprKind::Block(block, _) = body.value.kind else { return None };
+        let [save, first, second] = block.stmts else { return None };
+        let hir::StmtKind::Let(tmp) = save.kind else { return None };
+        let hir::PatKind::Binding(_, tmp_id, _, None) = tmp.pat.kind else { return None };
+        let hir::StmtKind::Semi(first) = first.kind else { return None };
+        let hir::StmtKind::Semi(second) = second.kind else { return None };
+        let hir::ExprKind::Assign(dst, src, _) = first.kind else { return None };
+        let hir::ExprKind::Assign(last, value, _) = second.kind else { return None };
+        let left = callee_input_param_binding(self.tcx, did, 0)?;
+        let right = callee_input_param_binding(self.tcx, did, 1)?;
+        let local = |expr: &hir::Expr<'_>| {
+            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind else { return None };
+            let Res::Local(id) = path.res else { return None };
+            Some(id)
+        };
+        let direct_deref = |expr: &hir::Expr<'_>| {
+            let hir::ExprKind::Unary(hir::UnOp::Deref, ptr) = expr.kind else { return None };
+            local(ptr)
+        };
+        if block.expr.is_some()
+            || direct_deref(tmp.init?)? != left
+            || direct_deref(dst)? != left
+            || direct_deref(src)? != right
+            || direct_deref(last)? != right
+            || local(value)? != tmp_id
+        {
+            return None;
+        }
+
+        let lhs = self.ptr_expr(&args[0], x)?;
+        let rhs = self.ptr_expr(&args[1], y)?;
+        let PtrExprBaseKind::Path(Res::Local(id)) = lhs.base_kind else { return None };
+        if lhs.base_kind != rhs.base_kind
+            || lhs.base_ty != *a
+            || lhs.addr_of
+            || rhs.addr_of
+            || lhs.as_ptr
+            || rhs.as_ptr
+            || !matches!(
+                self.effective_ptr_kind(id)?,
+                PtrKind::Slice(true) | PtrKind::SliceCursor(true) | PtrKind::BoxedSlice
+            )
+        {
+            return None;
+        }
+        let offset = |pe: &PtrExpr<'_, '_>| {
+            if pe.projs.is_empty() {
+                Some(utils::expr!("0"))
+            } else {
+                combined_cursor_offset(pe)
+            }
+        };
+        Some(utils::expr!(
+            "({}).swap(({}) as _, ({}) as _)",
+            pprust::expr_to_string(lhs.base),
+            pprust::expr_to_string(&offset(&lhs)?),
+            pprust::expr_to_string(&offset(&rhs)?)
+        ))
+    }
+
     fn ptr_expr<'a>(
         &self,
         expr: &'a Expr,
@@ -10896,12 +11037,18 @@ fn downgrade_raw_cast_call_inputs(
                     continue;
                 };
                 let input_dec = sig_dec.input_decs.get(idx).copied().flatten();
-                if input_dec.is_some_and(is_borrow_like_decision)
-                    && self
-                        .ptr_kinds
-                        .get(&source_hir_id)
-                        .copied()
-                        .is_some_and(is_borrow_bridgeable_source_decision)
+                let source = self.ptr_kinds.get(&source_hir_id).copied();
+                // A cast preserving the element type can still borrow the
+                // boxed allocation as a slice or cursor of its actual length.
+                if (input_dec.is_some_and(is_borrow_like_decision)
+                    && source.is_some_and(is_borrow_bridgeable_source_decision))
+                    || matches!(
+                        (input_dec, source),
+                        (
+                            Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_)),
+                            Some(PtrKind::BoxedSlice | PtrKind::OptBoxedSlice)
+                        )
+                    )
                 {
                     continue;
                 }

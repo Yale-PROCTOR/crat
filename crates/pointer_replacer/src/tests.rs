@@ -1345,6 +1345,137 @@ pub unsafe fn foo() -> *mut i32 {
     );
 }
 
+fn argument_array_program(body: &str) -> String {
+    r#"
+extern "C" {
+    fn atoi(s: *const i8) -> i32;
+    fn printf(fmt: *const i8, ...) -> i32;
+}
+unsafe fn entry(count: i32, words: *mut *mut i8) -> i32 {
+    ENTRY_BODY
+}
+pub fn main() {
+    let mut args: Vec<*mut i8> = Vec::new();
+    for word in std::env::args() {
+        args.push(std::ffi::CString::new(word).unwrap().into_raw());
+    }
+    args.push(std::ptr::null_mut());
+    unsafe { std::process::exit(entry((args.len() - 1) as i32, args.as_mut_ptr() as *mut *mut i8)) }
+}
+"#
+    .replace("ENTRY_BODY", body)
+}
+
+#[test]
+fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
+    let code = argument_array_program(
+        r#"
+        printf(b"%s\0" as *const u8 as *const i8, *words.offset(0));
+        if count > 1 { return atoi(*words.offset(1)); }
+        0
+    "#,
+    );
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "Vec<Vec<i8>>",
+            ".into_bytes_with_nul()",
+            "args.push(Vec::new())",
+            ".map(Vec::as_slice)",
+            "].as_ptr()",
+        ],
+        &[".into_raw()", "words: &[*mut i8]"],
+    );
+}
+
+#[test]
+fn argument_array_requires_only_string_reads_and_one_caller() {
+    for body in [
+        "if (*words.offset(1)).is_null() { return 0; } atoi(*words.offset(1))",
+        "*words.offset(1) = *words.offset(0); atoi(*words.offset(1))",
+        r#"printf(b"%hhn\0" as *const u8 as *const i8, *words.offset(1))"#,
+    ] {
+        run_test(
+            &argument_array_program(body),
+            &[".into_raw()"],
+            &["&[&[i8]]"],
+        );
+    }
+    let code = argument_array_program("atoi(*words.offset(1))")
+        + "pub unsafe fn other(p: *mut *mut i8) -> i32 { entry(2, p) }";
+    run_test(&code, &[".into_raw()"], &["&[&[i8]]"]);
+}
+
+#[test]
+fn exchange_of_two_elements_uses_the_same_slice_or_cursor_once() {
+    run_test(
+        r#"
+unsafe fn exchange(first: *mut i32, second: *mut i32) {
+    let saved = *first;
+    *first = *second;
+    *second = saved;
+}
+pub unsafe fn move_to_front(data: *mut i32, index: isize) {
+    exchange(&mut *data.offset(index), &mut *data.offset(0));
+}
+pub unsafe fn repeat(data: *mut i32) {
+    exchange(data.offset(2), data.offset(2));
+}
+"#,
+        &["(data).swap(", "self.base.swap(", "&mut [i32]"],
+        &["exchange(((data)", "exchange((data)"],
+    );
+}
+
+#[test]
+fn assignments_with_a_different_effect_are_not_swaps() {
+    run_test(
+        r#"
+unsafe fn swap(a: *mut i32, b: *mut i32) {
+    let t = *a;
+    *a = *b;
+    *b = t + 1;
+}
+unsafe fn change(data: *mut i32, i: isize, j: isize) {
+    swap(&mut *data.offset(i), &mut *data.offset(j));
+}
+pub unsafe fn run(i: isize, j: isize) -> i32 {
+    let mut values = [0, 1];
+    change(values.as_mut_ptr(), i, j);
+    values[0]
+}
+"#,
+        &["t + 1", "swap("],
+        &["(data).swap("],
+    );
+}
+
+#[test]
+fn casted_boxed_array_keeps_a_borrowed_cursor_parameter() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn free(ptr: *mut core::ffi::c_void);
+}
+unsafe fn set(values: *mut i32, index: isize) {
+    *values.offset(index) = 1;
+}
+pub unsafe fn fill(n: usize, index: isize) -> i32 {
+    let mut p = malloc(n.wrapping_mul(core::mem::size_of::<i32>())) as *mut i32;
+    *p.offset(0) = 0;
+    set(p as *mut i32, index);
+    let v = *p.offset(0);
+    free(p as *mut core::ffi::c_void);
+    v
+}
+"#,
+        &["Box<[i32]>", "SliceCursorMut::new("],
+        &["values: *mut i32", "set((&mut p[..]).as_mut_ptr()"],
+    );
+}
+
 #[test]
 fn recursive_link_updates_move_children_and_borrow_search_results() {
     run_test(
