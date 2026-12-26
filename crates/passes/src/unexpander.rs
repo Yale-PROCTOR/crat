@@ -1735,6 +1735,7 @@ pub unsafe extern "C" fn compare(left: Kind, right: Kind) -> bool { left == righ
                     remove_extern_c: true,
                     replace_pub: true,
                     c_exposed_fns,
+                    ..Default::default()
                 },
                 tcx,
             )

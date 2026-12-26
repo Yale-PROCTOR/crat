@@ -21,8 +21,10 @@ use smallvec::smallvec;
 use utils::{path, unsafety};
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub remove_unused: bool,
+    pub keep_binding_names: bool,
     pub remove_no_mangle: bool,
     pub remove_extern_c: bool,
     pub replace_pub: bool,
@@ -323,7 +325,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
                 let hir::ItemKind::Fn { body, .. } = hir_item.kind else { panic!() };
                 let body = self.tcx.hir_body(body);
                 for (param, hparam) in sig.decl.inputs.iter_mut().zip(body.params) {
-                    if let hir::PatKind::Binding(_, hir_id, _, _) = hparam.pat.kind
+                    if !self.config.keep_binding_names
+                        && let hir::PatKind::Binding(_, hir_id, _, _) = hparam.pat.kind
                         && !self.used_locals.contains(&hir_id)
                     {
                         param.pat.kind = ast::PatKind::Wild;
@@ -380,7 +383,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
                     ast::LocalKind::Decl => false,
                     ast::LocalKind::Init(e) => {
                         if utils::ast::has_side_effects(e) {
-                            local.pat.kind = ast::PatKind::Wild;
+                            if !self.config.keep_binding_names {
+                                local.pat.kind = ast::PatKind::Wild;
+                            }
                             true
                         } else {
                             false

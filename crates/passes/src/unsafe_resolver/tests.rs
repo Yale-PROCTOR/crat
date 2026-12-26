@@ -1,17 +1,21 @@
 use rustc_hash::FxHashSet;
 
 fn run_transformation_test(code: &str, remove_unused: bool, includes: &[&str], excludes: &[&str]) {
-    let transformed = utils::compilation::run_compiler_on_str(code, |tcx| {
-        let config = super::Config {
+    run_with_config(
+        code,
+        super::Config {
             remove_unused,
-            remove_no_mangle: false,
-            remove_extern_c: false,
-            replace_pub: false,
-            c_exposed_fns: FxHashSet::default(),
-        };
-        super::resolve_unsafe(&config, tcx)
-    })
-    .unwrap();
+            ..Default::default()
+        },
+        includes,
+        excludes,
+    );
+}
+
+fn run_with_config(code: &str, config: super::Config, includes: &[&str], excludes: &[&str]) {
+    let transformed =
+        utils::compilation::run_compiler_on_str(code, |tcx| super::resolve_unsafe(&config, tcx))
+            .unwrap();
     utils::compilation::run_compiler_on_str(&transformed, |tcx| {
         utils::type_check(tcx);
     })
@@ -28,6 +32,35 @@ fn run_transformation_test(code: &str, remove_unused: bool, includes: &[&str], e
             "{transformed}\ncontains \"{exclude}\"",
         );
     }
+}
+
+#[test]
+fn keep_binding_names_still_prunes_unused_declarations() {
+    let code = r#"
+fn read() -> i32 { 1 }
+fn unused() {}
+fn consume(fp: *mut u8) {
+    let dead = 0;
+    let result = read();
+}
+fn main() { consume(std::ptr::null_mut()); }
+"#;
+    run_transformation_test(
+        code,
+        true,
+        &["fn consume(_: *mut u8)", "let _ = read();"],
+        &["let dead", "fn unused"],
+    );
+    run_with_config(
+        code,
+        super::Config {
+            remove_unused: true,
+            keep_binding_names: true,
+            ..Default::default()
+        },
+        &["fn consume(fp: *mut u8)", "let result = read();"],
+        &["let dead", "fn unused"],
+    );
 }
 
 #[test]
@@ -727,10 +760,8 @@ fn run_exposed_test(code: &str, c_exposed_fns: &[&str], includes: &[&str], exclu
     let transformed = utils::compilation::run_compiler_on_str(code, |tcx| {
         let config = super::Config {
             remove_unused: true,
-            remove_no_mangle: false,
-            remove_extern_c: false,
-            replace_pub: false,
             c_exposed_fns,
+            ..Default::default()
         };
         super::resolve_unsafe(&config, tcx)
     })
@@ -774,11 +805,8 @@ fn main() {
 fn run_extern_c_test(code: &str, includes: &[&str], excludes: &[&str]) {
     let transformed = utils::compilation::run_compiler_on_str(code, |tcx| {
         let config = super::Config {
-            remove_unused: false,
-            remove_no_mangle: false,
             remove_extern_c: true,
-            replace_pub: false,
-            c_exposed_fns: FxHashSet::default(),
+            ..Default::default()
         };
         super::resolve_unsafe(&config, tcx)
     })

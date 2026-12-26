@@ -2027,9 +2027,10 @@ unsafe fn classify(x: Kind) -> i32 {
     let prepared = utils::compilation::run_compiler_on_str(&enum_output, prepare)
         .unwrap()
         .unwrap();
-    let simplified =
-        utils::compilation::run_compiler_on_str(&prepared.code, crate::simplifier::simplify)
-            .unwrap();
+    let simplified = utils::compilation::run_compiler_on_str(&prepared.code, |tcx| {
+        crate::simplifier::simplify(Default::default(), tcx)
+    })
+    .unwrap();
     utils::compilation::run_compiler_on_str(&simplified, utils::type_check).unwrap();
     let simplified = compact(&simplified);
     assert_eq!(count(&simplified, "static CALLS"), 1);
@@ -2110,6 +2111,7 @@ pub fn h() -> i32 { #[export_name = "wire_symbol"] static INTERNAL: i32 = 3; INT
         remove_extern_c: true,
         replace_pub: true,
         c_exposed_fns: ["f", "g", "h"].into_iter().map(str::to_owned).collect(),
+        ..Default::default()
     };
     let output = utils::compilation::run_compiler_on_str(&prepared, |tcx| {
         crate::unsafe_resolver::resolve_unsafe(&config, tcx)
@@ -2510,9 +2512,13 @@ pub unsafe fn table(c: i32) -> i32 {
         remove_extern_c: true,
         replace_pub: true,
         c_exposed_fns: ["direct", "table"].into_iter().map(str::to_owned).collect(),
+        ..Default::default()
     };
     let outputs = [
-        utils::compilation::run_compiler_on_str(&prepared, crate::simplifier::simplify).unwrap(),
+        utils::compilation::run_compiler_on_str(&prepared, |tcx| {
+            crate::simplifier::simplify(Default::default(), tcx)
+        })
+        .unwrap(),
         utils::compilation::run_compiler_on_str(&prepared, |tcx| {
             crate::unsafe_resolver::resolve_unsafe(&unsafe_config, tcx)
         })

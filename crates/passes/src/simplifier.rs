@@ -13,6 +13,7 @@ use rustc_middle::{
     ty::{self, TyCtxt},
 };
 use rustc_span::{Symbol, sym};
+use serde::Deserialize;
 use utils::{
     ast::{unwrap_cast_and_paren_mut, unwrap_paren_mut},
     ir::{AstToHir, HirToThir, ThirToMir},
@@ -22,7 +23,13 @@ use crate::rustc_ast::mut_visit::MutVisitor as _;
 
 mod unused_assignments;
 
-pub fn simplify(tcx: TyCtxt<'_>) -> String {
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub keep_initializers: bool,
+}
+
+pub fn simplify(config: Config, tcx: TyCtxt<'_>) -> String {
     let mut expanded_ast = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut expanded_ast, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut expanded_ast);
@@ -37,6 +44,7 @@ pub fn simplify(tcx: TyCtxt<'_>) -> String {
     let unused_assignments = unused_assignments::find_unused_assignments(tcx);
 
     let mut visitor = AstVisitor {
+        config,
         tcx,
         ast_to_hir,
         hir_to_thir,
@@ -50,6 +58,7 @@ pub fn simplify(tcx: TyCtxt<'_>) -> String {
 }
 
 struct AstVisitor<'tcx> {
+    config: Config,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: AstToHir,
     hir_to_thir: HirToThir,
@@ -88,7 +97,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
     fn visit_local(&mut self, local: &mut Local) {
         mut_visit::walk_local(self, local);
 
-        if let LocalKind::Init(init) = &local.kind
+        if !self.config.keep_initializers
+            && let LocalKind::Init(init) = &local.kind
             && !utils::ast::has_side_effects(init)
             && let Some(hir_let_stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, hir_id, _, _) = hir_let_stmt.pat.kind
@@ -739,7 +749,12 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
 #[cfg(test)]
 mod tests {
     fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
-        let s = utils::compilation::run_compiler_on_str(code, super::simplify).unwrap();
+        run_with_config(code, super::Config::default(), includes, excludes);
+    }
+
+    fn run_with_config(code: &str, config: super::Config, includes: &[&str], excludes: &[&str]) {
+        let s = utils::compilation::run_compiler_on_str(code, |tcx| super::simplify(config, tcx))
+            .unwrap();
         utils::compilation::run_compiler_on_str(&s, utils::type_check).expect(&s);
         for include in includes {
             assert!(s.contains(include), "Expected to find `{include}` in:\n{s}");
@@ -750,6 +765,20 @@ mod tests {
                 "Expected not to find `{exclude}` in:\n{s}"
             );
         }
+    }
+
+    #[test]
+    fn keep_initializers_still_removes_dead_assignments() {
+        let code = "fn f(x: i32) -> i32 { let mut n: i32 = 7 as i32; n = 12; n = x; n }";
+        run_test(code, &["let mut n: i32;", "n = x;"], &["= 7", "= 12"]);
+        run_with_config(
+            code,
+            super::Config {
+                keep_initializers: true,
+            },
+            &["let mut n: i32 = 7", "n = x;"],
+            &["as i32", "= 12"],
+        );
     }
 
     #[test]

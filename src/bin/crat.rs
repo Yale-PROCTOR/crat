@@ -39,7 +39,16 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["FROM", "TO"], help = "Resolve hint for extern types (example: `from::foo to::foo`)")]
     extern_type_hints: Vec<String>,
 
+    // Simpl
+    #[arg(
+        long,
+        help = "Keep local initializers even when overwritten before use"
+    )]
+    simpl_keep_initializers: bool,
+
     // Unsafe
+    #[arg(long, help = "Keep names on unused parameters and retained locals")]
+    unsafe_keep_binding_names: bool,
     #[arg(long, help = "Remove unused items")]
     unsafe_remove_unused: bool,
     #[arg(long, help = "Remove no_mangle attributes")]
@@ -223,6 +232,8 @@ struct Config {
     #[serde(default)]
     r#extern: extern_resolver::Config,
     #[serde(default)]
+    simpl: simplifier::Config,
+    #[serde(default)]
     r#unsafe: unsafe_resolver::Config,
     #[serde(default)]
     bin: bin_file_adder::Config,
@@ -363,6 +374,9 @@ fn main() {
             .push(extern_resolver::LinkHint::new(from.clone(), to.clone()));
     }
 
+    config.simpl.keep_initializers |= args.simpl_keep_initializers;
+
+    config.r#unsafe.keep_binding_names |= args.unsafe_keep_binding_names;
     config.r#unsafe.remove_unused |= args.unsafe_remove_unused;
     config.r#unsafe.remove_no_mangle |= args.unsafe_remove_no_mangle;
     config.r#unsafe.remove_extern_c |= args.unsafe_remove_extern_c;
@@ -696,7 +710,8 @@ fn main() {
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Simpl => {
-                let s = run_compiler_on_path(&file, simplifier::simplify).unwrap();
+                let s = run_compiler_on_path(&file, |tcx| simplifier::simplify(config.simpl, tcx))
+                    .unwrap();
                 std::fs::write(&file, s).unwrap();
             }
         }
@@ -931,6 +946,31 @@ mod tests {
             None,
             "unset: the variable, the file or 600 s decide"
         );
+    }
+
+    #[test]
+    fn keep_initializers_and_binding_names_are_opt_in() {
+        let defaults = Args::try_parse_from(["crat", "input"]).unwrap();
+        assert!(!defaults.simpl_keep_initializers);
+        assert!(!defaults.unsafe_keep_binding_names);
+
+        let args = Args::try_parse_from([
+            "crat",
+            "--simpl-keep-initializers",
+            "--unsafe-keep-binding-names",
+            "input",
+        ])
+        .unwrap();
+        assert!(args.simpl_keep_initializers);
+        assert!(args.unsafe_keep_binding_names);
+
+        let config: Config = toml::from_str(
+            "[simpl]\nkeep_initializers = true\n[unsafe]\nkeep_binding_names = true",
+        )
+        .unwrap();
+        assert!(config.simpl.keep_initializers);
+        assert!(config.r#unsafe.keep_binding_names);
+        assert!(!config.r#unsafe.remove_unused);
     }
 
     #[test]
