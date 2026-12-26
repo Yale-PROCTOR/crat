@@ -355,6 +355,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
 
             if let Some(body) = body
                 && ident.name == sym::main
+                && let Some(main_id) = self.ast_to_hir.global_map.get(&item.id)
+                && !self.unsafe_fns.contains(main_id)
                 && let [.., stmt] = &mut body.stmts[..]
                 && let ast::StmtKind::Expr(expr0) = &mut stmt.kind
                 && let ast::ExprKind::Block(block, _) = &mut expr0.kind
@@ -362,7 +364,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
                 && let ast::StmtKind::Expr(expr1) = &mut stmt.kind
                 && let ast::ExprKind::Call(_, args) = &expr1.kind
                 && let [arg] = &args[..]
-                && let ast::ExprKind::Call(callee, _) = &arg.kind
+                && let ast::ExprKind::Call(callee, _) = &utils::ast::unwrap_cast_and_paren(arg).kind
                 && let Some(hir_callee) = self.ast_to_hir.get_expr(callee.id, self.tcx)
                 && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &hir_callee.kind
                 && let Res::Def(_, def_id) = path.res

@@ -327,7 +327,9 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         && let Some(symbol) = utils::ir::def_id_to_symbol(id, self.tcx)
                     {
                         let api = api_list::normalize_api_name(symbol.as_str());
-                        if super::fprintf::needs_native_printf(self.tcx, api, args) {
+                        if self.tcx.is_foreign_item(id)
+                            && super::fprintf::needs_native_printf(self.tcx, api, args)
+                        {
                             self.ctx.native_variadic.insert(expr.span);
                         } else if matches!(
                             api,

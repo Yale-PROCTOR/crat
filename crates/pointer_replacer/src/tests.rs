@@ -1499,6 +1499,36 @@ fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
 }
 
 #[test]
+fn argument_array_can_advance_and_read_flag_bytes() {
+    let code = argument_array_program(
+        r#"
+        words = words.offset(1);
+        if count > 1 && **words == 45 && *(*words).offset(1) == 100 {
+            words = words.add(1);
+        }
+        if count > 2 { return atoi(*words); }
+        0
+    "#,
+    )
+    .replace("count: i32, words:", "count: i32, mut words:");
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "words = &words[1..]",
+            "words[0][0]",
+            "words[0][1]",
+        ],
+        &[".into_raw()", ".offset(", ".add("],
+    );
+    run_test(
+        &code.replace("return atoi", "**words = 0; return atoi"),
+        &[".into_raw()"],
+        &["words: &[&[i8]]"],
+    );
+}
+
+#[test]
 fn sscanf_format_is_a_string_even_when_forwarded() {
     run_test(
         r#"

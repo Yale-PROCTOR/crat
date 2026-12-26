@@ -66,7 +66,10 @@ fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
 
 fn element_index(read: &hir::Expr<'_>) -> Option<u128> {
     let hir::ExprKind::Unary(_, ptr) = read.kind else { return None };
-    if let hir::ExprKind::Path(_) = ptr.kind {
+    if matches!(
+        ptr.kind,
+        hir::ExprKind::Path(_) | hir::ExprKind::Unary(hir::UnOp::Deref, _)
+    ) {
         return Some(0);
     }
     let hir::ExprKind::MethodCall(_, _, [index], _) = ptr.kind else { return None };
@@ -166,7 +169,38 @@ impl ByteSliceArrays {
         path: HirId,
     ) -> Option<()> {
         let tcx = visitor.tcx;
-        let read = element(tcx, path)?;
+        let array = tcx.hir_name(param);
+        let Some(read) = element(tcx, path) else {
+            // Both occurrences in argv = argv.offset(n) refer to the same suffix.
+            let mut assign = parent_expr(tcx, path)?;
+            if matches!(assign.kind, hir::ExprKind::MethodCall(..)) {
+                assign = parent_expr(tcx, assign.hir_id)?;
+            }
+            let hir::ExprKind::Assign(lhs, rhs, _) = assign.kind else { return None };
+            let hir::ExprKind::MethodCall(method, base, [n], _) = rhs.kind else { return None };
+            if hir_unwrapped_local_id(lhs) != Some(param)
+                || hir_unwrapped_local_id(base) != Some(param)
+                || !matches!(method.ident.as_str(), "offset" | "add")
+            {
+                return None;
+            }
+            let hir::ExprKind::Lit(lit) = n.kind else { return None };
+            let LitKind::Int(n, _) = lit.node else { return None };
+            let step = n.0;
+            self.replacements
+                .insert(assign.hir_id, utils::expr!("{array} = &{array}[{step}..]"));
+            return Some(());
+        };
+        if let Some(byte) = element(tcx, read.hir_id) {
+            if !matches!(visitor.expr_ctx(byte), ExprCtx::Rvalue) {
+                return None;
+            }
+            let i = element_index(read)?;
+            let j = element_index(byte)?;
+            self.replacements
+                .insert(byte.hir_id, utils::expr!("{array}[{i}][{j}]"));
+            return Some(());
+        }
         if let hir::Node::LetStmt(local) = tcx.parent_hir_node(read.hir_id)
             && let hir::PatKind::Binding(_, id, _, _) = local.pat.kind
             && matches!(visitor.effective_ptr_kind(id), Some(PtrKind::Slice(false)))
@@ -190,7 +224,6 @@ impl ByteSliceArrays {
         let hir::ExprKind::Path(hir::QPath::Resolved(_, dest)) = lhs.kind else { return None };
         let [segment] = dest.segments else { return None };
         let name = segment.ident;
-        let array = tcx.hir_name(param);
         let index = element_index(read)?;
         let assignment = if suffix {
             self.command_suffix(tcx, lhs)?;

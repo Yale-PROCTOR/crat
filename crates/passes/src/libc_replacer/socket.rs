@@ -3,7 +3,8 @@ use utils::ast::unwrap_cast_and_paren;
 use super::*;
 
 #[derive(Default)]
-struct SocketEdits {
+struct DescriptorEdits {
+    file: bool,
     bindings: Vec<HirId>,
     returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
@@ -31,7 +32,7 @@ impl<'ast> Visitor<'ast> for Calls<'_, 'ast> {
 impl<'tcx> TransformVisitor<'tcx> {
     // A listener and the clients accepted from it must change together.
     // Keep file descriptors if any alias, operation or output escapes.
-    pub(super) fn collect_sockets(&mut self, krate: &Crate) {
+    pub(super) fn collect_descriptors(&mut self, krate: &Crate) {
         let mut calls = Calls {
             map: &self.ast_to_hir,
             args: FxHashMap::default(),
@@ -39,14 +40,47 @@ impl<'tcx> TransformVisitor<'tcx> {
         calls.visit_crate(krate);
         let calls = calls.args;
         for (&id, &args) in &calls {
-            let [domain, kind, protocol] = args else { continue };
-            let call = self.tcx.hir_expect_expr(id);
-            if foreign_name(self.tcx, call).is_none_or(|name| name.as_str() != "socket") {
-                continue;
-            }
-            let mut edits = SocketEdits::default();
+            let hir::Node::Expr(call) = self.tcx.hir_node(id) else { continue };
+            let Some(name) = foreign_name(self.tcx, call) else { continue };
             let bytemuck = self.bytemuck;
-            if self.socket_uses(call, &calls, &mut edits).is_none()
+            let mut edits = DescriptorEdits {
+                file: name.as_str() == "open",
+                ..Default::default()
+            };
+            let open = match (name.as_str(), args) {
+                ("socket", [domain, kind, protocol]) => {
+                    let domain = pprust::expr_to_string(domain);
+                    let kind = pprust::expr_to_string(kind);
+                    let protocol = pprust::expr_to_string(protocol);
+                    expr!(
+                        "::socket2::Socket::new_raw(({domain}).into(), ({kind}).into(), Some(({protocol}).into())).ok()"
+                    )
+                }
+                ("open", [path, flags]) => {
+                    let Some(flags) = self.ast_to_hir.get_expr(unwrap_paren(flags).id, self.tcx)
+                    else {
+                        continue;
+                    };
+                    if errno::eval_to_int(flags, self.tcx) != Some(0) {
+                        continue;
+                    }
+                    let Some(bytes) = self.c_byte_slice(path) else { continue };
+                    expr!(
+                        "::std::fs::File::open(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+                            ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes())).ok()"
+                    )
+                }
+                _ => continue,
+            };
+            let call = if edits.file
+                && let Some(cast) = parent_expr(self.tcx, id)
+                && matches!(cast.kind, hir::ExprKind::Cast(..))
+            {
+                cast
+            } else {
+                call
+            };
+            if self.descriptor_uses(call, &calls, &mut edits).is_none()
                 || !edits.stream_params.keys().all(|&did| {
                     direct_calls(self.tcx, did, None).is_some_and(|sites| {
                         sites.iter().all(|site| edits.stream_calls.contains(site))
@@ -56,28 +90,27 @@ impl<'tcx> TransformVisitor<'tcx> {
                 self.bytemuck = bytemuck;
                 continue;
             }
-            let domain = pprust::expr_to_string(domain);
-            let kind = pprust::expr_to_string(kind);
-            let protocol = pprust::expr_to_string(protocol);
-            let open = expr!(
-                "::socket2::Socket::new_raw(({domain}).into(), ({kind}).into(), Some(({protocol}).into())).ok()"
-            );
-            self.sockets.extend(edits.bindings);
+            if edits.file {
+                self.files.extend(edits.bindings);
+            } else {
+                self.sockets.extend(edits.bindings);
+            }
             self.socket_returns.extend(edits.returns);
             self.stream_params.extend(edits.stream_params);
             self.unused_socket_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
-            self.replacements.insert(id, open);
+            self.replacements.insert(call.hir_id, open);
         }
     }
 
-    fn socket_uses(
+    fn descriptor_uses(
         &mut self,
         source: &hir::Expr<'_>,
         calls: &FxHashMap<HirId, &[P<Expr>]>,
-        edits: &mut SocketEdits,
+        edits: &mut DescriptorEdits,
     ) -> Option<()> {
         let tcx = self.tcx;
+        let file = edits.file;
         let (binding, assigned) = match tcx.parent_hir_node(source.hir_id) {
             hir::Node::LetStmt(stmt) => (stmt.pat.hir_id, None),
             hir::Node::Expr(expr) => {
@@ -86,8 +119,9 @@ impl<'tcx> TransformVisitor<'tcx> {
             }
             _ => return None,
         };
+        let ty = tcx.typeck(binding.owner).node_type(binding);
         if edits.bindings.contains(&binding)
-            || tcx.typeck(binding.owner).node_type(binding) != tcx.types.i32
+            || (ty != tcx.types.i32 && !(file && ty == tcx.types.i64))
         {
             return None;
         }
@@ -109,8 +143,17 @@ impl<'tcx> TransformVisitor<'tcx> {
             if Some(id) == assigned {
                 continue;
             }
-            let parent = parent_expr(tcx, id)?;
-            if let hir::ExprKind::Ret(Some(value)) = parent.kind
+            let mut parent = parent_expr(tcx, id)?;
+            let mut id = id;
+            if file
+                && matches!(parent.kind, hir::ExprKind::Cast(..))
+                && tcx.typeck(id.owner).expr_ty(parent) == tcx.types.i32
+            {
+                id = parent.hir_id;
+                parent = parent_expr(tcx, id)?;
+            }
+            if !file
+                && let hir::ExprKind::Ret(Some(value)) = parent.kind
                 && value.hir_id == id
             {
                 let did = id.owner.def_id;
@@ -118,7 +161,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     return None;
                 }
                 for call in direct_calls(tcx, did, Some(parent.hir_id))? {
-                    self.socket_uses(tcx.hir_expect_expr(call), calls, edits)?;
+                    self.descriptor_uses(tcx.hir_expect_expr(call), calls, edits)?;
                 }
                 continue;
             }
@@ -166,10 +209,27 @@ impl<'tcx> TransformVisitor<'tcx> {
                     edits.replacements.push((call_id, close));
                     continue;
                 }
+                ("read", [buf, len]) if file => {
+                    let buf = self.c_byte_slice_mut(buf)?;
+                    let len = pprust::expr_to_string(len);
+                    let ty = tcx.typeck(call_id.owner).expr_ty(parent);
+                    edits.replacements.push((
+                        call_id,
+                        expr!(
+                            "{name}.as_ref().map_or(-1, |mut ___file| {{
+                            let ___len = ({len}) as usize;
+                            ::std::io::Read::read(&mut ___file, &mut ({buf})[..___len])
+                                .map_or(-1, |n| n as {ty})
+                        }})"
+                        ),
+                    ));
+                    continue;
+                }
+                _ if file => return None,
                 ("accept", [addr, len]) => {
                     self.discard_output(addr, edits)?;
                     self.discard_output(len, edits)?;
-                    self.socket_uses(parent, calls, edits)?;
+                    self.descriptor_uses(parent, calls, edits)?;
                     edits.replacements.push((
                         call_id,
                         expr!("{socket}.accept_raw().ok().map(|(stream, _)| stream)"),
@@ -245,7 +305,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         call: &hir::Expr<'_>,
         owned: bool,
         calls: &FxHashMap<HirId, &[P<Expr>]>,
-        edits: &mut SocketEdits,
+        edits: &mut DescriptorEdits,
     ) -> Option<()> {
         let tcx = self.tcx;
         let hir::ExprKind::Call(func, _) = call.kind else { return None };
@@ -427,7 +487,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         ))
     }
 
-    fn discard_output(&self, arg: &Expr, edits: &mut SocketEdits) -> Option<()> {
+    fn discard_output(&self, arg: &Expr, edits: &mut DescriptorEdits) -> Option<()> {
         let tcx = self.tcx;
         let expr = self
             .ast_to_hir

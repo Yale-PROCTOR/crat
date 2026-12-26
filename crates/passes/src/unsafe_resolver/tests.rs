@@ -35,6 +35,21 @@ fn run_with_config(code: &str, config: super::Config, includes: &[&str], exclude
 }
 
 #[test]
+fn main_wrapper_with_cast_exit_status() {
+    let code = r#"
+unsafe fn run(n: i64) -> i64 { n }
+fn main() { unsafe { std::process::exit(run(0) as i32) } }
+"#;
+    run_transformation_test(code, true, &["exit(run(0) as i32)"], &["unsafe"]);
+    run_transformation_test(
+        &code.replace("run(0)", "run(*(&0i64 as *const i64))"),
+        true,
+        &["unsafe {"],
+        &["unsafe fn run"],
+    );
+}
+
+#[test]
 fn keep_binding_names_still_prunes_unused_declarations() {
     let code = r#"
 fn read() -> i32 { 1 }

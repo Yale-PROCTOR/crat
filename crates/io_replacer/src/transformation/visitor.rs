@@ -582,9 +582,30 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
             return Some((format!("&({})", pprust::expr_to_string(array)), elem_ty));
         }
 
-        let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(e).kind else {
+        let mut base = utils::ast::unwrap_cast_and_paren(e);
+        // C2Rust can wrap an offset into a string literal in an address-of-deref pair.
+        if let ExprKind::AddrOf(_, _, inner) = &base.kind
+            && let ExprKind::Unary(UnOp::Deref, ptr) = &utils::ast::unwrap_paren(inner).kind
+        {
+            base = utils::ast::unwrap_cast_and_paren(ptr);
+        }
+        let ExprKind::MethodCall(call) = &base.kind else {
             return None;
         };
+        if matches!(call.seg.ident.as_str(), "offset" | "add")
+            && let [index] = &call.args[..]
+            && let bytes = utils::ast::unwrap_cast_and_paren(&call.receiver)
+            && matches!(&bytes.kind, ExprKind::Lit(lit) if lit.kind == rustc_ast::token::LitKind::ByteStr)
+        {
+            let hir = self.ast_to_hir.get_expr(base.id, self.tcx)?;
+            let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
+            if matches!(ty.kind(), ty::RawPtr(t, _) if *t == self.tcx.types.i8 || *t == self.tcx.types.u8)
+            {
+                let bytes = pprust::expr_to_string(bytes);
+                let index = pprust::expr_to_string(index);
+                return Some((format!("&{bytes}[({index}) as usize..]"), self.tcx.types.u8));
+            }
+        }
         if call.seg.ident.name != sym::as_ptr {
             return None;
         }

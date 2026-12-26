@@ -74,6 +74,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         ast_to_hir,
         uses: uses.0,
         sockets: FxHashSet::default(),
+        files: FxHashSet::default(),
         socket_returns: FxHashSet::default(),
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
@@ -93,7 +94,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         xj_scanf: false,
         current_fn_has_raw_deref: false,
     };
-    visitor.collect_sockets(&krate);
+    visitor.collect_descriptors(&krate);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -121,6 +122,7 @@ struct TransformVisitor<'tcx> {
     ast_to_hir: utils::ir::AstToHir,
     uses: FxHashMap<HirId, Vec<HirId>>,
     sockets: FxHashSet<HirId>,
+    files: FxHashSet<HirId>,
     socket_returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
@@ -149,6 +151,8 @@ impl MutVisitor for TransformVisitor<'_> {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
             if self.sockets.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::socket2::Socket>")));
+            } else if self.files.contains(&binding) {
+                local.ty = Some(P(utils::ty!("Option<::std::fs::File>")));
             }
             if let TyKind::RawPtr(inner, _) = ty.kind()
                 && *inner == self.tcx.types.i8

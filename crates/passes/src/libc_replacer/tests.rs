@@ -73,6 +73,59 @@ unsafe fn exchange(s: &TcpStream, r: &Record, n: usize) -> i64 {
 }
 
 #[test]
+fn local_read_only_descriptors_follow_open_read_and_close() {
+    let code = r#"
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, n: usize) -> i64;
+    fn close(fd: i32) -> i32;
+}
+unsafe fn load(path: &[i8], buf: &mut [i8], count: usize) -> i64 {
+    let mut fd: i64 = 0;
+    fd = open(path.as_ptr(), 0) as i64;
+    if fd < 0 { return -1; }
+    let n = read(fd as i32, buf.as_mut_ptr() as *mut _, count);
+    close(fd as i32);
+    n
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "Option<::std::fs::File>",
+            "File::open",
+            "fd.is_none()",
+            "Read::read",
+            "fd.take()",
+        ],
+        &["open(path.as_ptr()", "close(fd as", "read(fd as"],
+    );
+    assert!(result.bytemuck && !result.socket2);
+    let direct = code
+        .replace("let mut fd: i64 = 0;", "")
+        .replace(
+            "fd = open(path.as_ptr(), 0) as i64",
+            "let fd = open(path.as_ptr(), 0)",
+        )
+        .replace("fd as i32", "fd")
+        .replace("as *mut _, count", "as *mut _, buf.len()");
+    run_test(&direct, &["Read::read", "drop(fd)"], &["fd.take()"]);
+    for skip in [
+        code.replace("path.as_ptr(), 0", "path.as_ptr(), 1"),
+        code.replace("let n = read", "let alias = fd; let n = read"),
+        code.replace("fd < 0", "(fd as i8) < 0"),
+        code.replace("close(fd as", "let status = close(fd as"),
+    ] {
+        let result = run_test(
+            &skip,
+            &["open(path.as_ptr()", "read(fd as", "close(fd as"],
+            &["File::open"],
+        );
+        assert!(!result.bytemuck && !result.socket2);
+    }
+}
+
+#[test]
 fn file_io_preserves_counts_and_terminal_queries() {
     let result = run_test(
         r#"

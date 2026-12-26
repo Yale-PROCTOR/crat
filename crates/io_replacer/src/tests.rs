@@ -815,6 +815,38 @@ unsafe fn f(mut entry: Entry) {
 }
 
 #[test]
+fn rust_printf_does_not_block_stdout_conversion() {
+    run_test(
+        r#"
+unsafe fn show(fmt: &[i8], args: &[proctor_libc::Argument<'_>]) {
+    proctor_libc::printf(fmt, args);
+    printf(b"%s\0" as *const u8 as *const i8, b"ok\0" as *const u8 as *const i8);
+}"#,
+        &["proctor_libc::printf(fmt, args)", "::proctor_libc::printf("],
+        &["printf(b\"%s"],
+    );
+}
+
+#[test]
+fn printf_borrows_an_offset_in_a_byte_string() {
+    run_test(
+        r#"
+unsafe fn show(i: i64) {
+    printf(b"%5.3s\0" as *const u8 as *const i8,
+        &*(b"one,two,\0" as *const u8 as *const i8).offset((4*i) as isize) as *const i8);
+    printf(b"%s\0" as *const u8 as *const i8,
+        (b"abc\0" as *const u8 as *const i8).add(1));
+}"#,
+        &[
+            "cast_slice(&b\"one,two,",
+            "cast_slice(&b\"abc",
+            "as usize..",
+        ],
+        &["from_raw_parts", "from_ptr", ".offset(", ".add("],
+    );
+}
+
+#[test]
 fn printf_borrows_nested_conditional_strings() {
     run_test(
         r#"

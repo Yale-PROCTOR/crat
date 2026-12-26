@@ -1044,13 +1044,6 @@ impl<'tcx> AstVisitor<'tcx> {
     /// and replace with `core::mem::offset_of!(T, field)`.
     fn try_replace_offsetof(&self, expr: &Expr) -> Option<Expr> {
         let ExprKind::Cast(inner, _) = &expr.kind else { return None };
-
-        let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
-        let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
-        if typeck.expr_ty(hir_expr) != self.tcx.types.usize {
-            return None;
-        }
-
         let inner = unwrap_cast_and_paren(inner);
         let ExprKind::AddrOf(_, _, field_expr) = &inner.kind else { return None };
 
@@ -1064,6 +1057,13 @@ impl<'tcx> AstVisitor<'tcx> {
             return None;
         }
 
+        let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
+        let typeck = self
+            .tcx
+            .typeck(self.tcx.hir_enclosing_body_owner(hir_expr.hir_id));
+        if typeck.expr_ty(hir_expr) != self.tcx.types.usize {
+            return None;
+        }
         let hir_deref = self.ast_to_hir.get_expr(deref_expr.id, self.tcx)?;
         let struct_ty = typeck.expr_ty(hir_deref);
         let ty_str = mir_ty_to_string(struct_ty, self.tcx);
@@ -2776,6 +2776,15 @@ unsafe fn f() {
             "#,
             &["as_ptr"],
             &["as_mut_ptr"],
+        );
+    }
+
+    #[test]
+    fn array_length_cast_in_struct_field() {
+        run_test(
+            "const N: u32 = 3; struct Rows { data: Vec<[i64; N as usize]> }",
+            &["N as usize"],
+            &["offset_of!"],
         );
     }
 

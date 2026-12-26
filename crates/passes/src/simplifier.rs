@@ -126,7 +126,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
             if let Some(v) = self.eval_lit_cast(hir_expr) {
                 let annotation = if self.need_annotation(hir_expr) || !v.fits_i32() {
-                    let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
+                    let typeck = self
+                        .tcx
+                        .typeck(self.tcx.hir_enclosing_body_owner(hir_expr.hir_id));
                     let ty = typeck.expr_ty(hir_expr);
                     format!("{ty}")
                 } else {
@@ -397,7 +399,9 @@ impl<'tcx> AstVisitor<'tcx> {
     }
 
     fn eval_lit_cast(&self, expr: &hir::Expr) -> Option<Int> {
-        let typeck = self.tcx.typeck(expr.hir_id.owner);
+        let typeck = self
+            .tcx
+            .typeck(self.tcx.hir_enclosing_body_owner(expr.hir_id));
         let ty = typeck.expr_ty(expr);
         if !ty.is_integral() {
             return None;
@@ -437,7 +441,9 @@ impl<'tcx> AstVisitor<'tcx> {
                 hir::ExprKind::Index(_, idx, _) if idx.hir_id == curr_id => return true,
                 hir::ExprKind::Index(_, _, _) => return false,
                 hir::ExprKind::Cast(_, _) => {
-                    let typeck = self.tcx.typeck(parent.hir_id.owner);
+                    let typeck = self
+                        .tcx
+                        .typeck(self.tcx.hir_enclosing_body_owner(parent.hir_id));
                     let target = typeck.expr_ty(parent);
                     return target.is_raw_ptr() || target.is_floating_point();
                 }
@@ -449,7 +455,9 @@ impl<'tcx> AstVisitor<'tcx> {
     }
 
     fn compress_casts(&self, expr: &hir::Expr) -> Option<Vec<ty::Ty<'tcx>>> {
-        let typeck = self.tcx.typeck(expr.hir_id.owner);
+        let typeck = self
+            .tcx
+            .typeck(self.tcx.hir_enclosing_body_owner(expr.hir_id));
         let ty = typeck.expr_ty(expr);
         if !ty.is_integral() && !ty.is_bool() {
             return None;
@@ -807,6 +815,15 @@ fn set(mut flags: Flags) -> u8 {
             },
             &["let mut n: i32 = 7", "n = x;"],
             &["as i32", "= 12"],
+        );
+    }
+
+    #[test]
+    fn array_length_cast_in_struct_field() {
+        run_test(
+            "const N: u32 = 3; struct Rows { data: Vec<[i64; N as usize]>, bytes: [u8; 4u32 as usize] }",
+            &["N as usize", "[u8; 4]"],
+            &["4u32 as usize"],
         );
     }
 
