@@ -483,7 +483,7 @@ fn find_context<'a, 'tcx>(
                                 expr = parent;
                             }
                             "is_null" | "is_none" | "is_some" | "unwrap" | "expect" => {}
-                            "is_empty" | "len"
+                            "is_empty" | "len" | "to_vec"
                                 if matches!(
                                     typeck.expr_ty(receiver).peel_refs().kind(),
                                     ty::Slice(_) | ty::Array(..)
@@ -587,6 +587,15 @@ static mut X: u32 = 0;
 unsafe fn f() -> u32 { X }
 "#;
         run_test(code, &["static X"], &["static mut"]);
+    }
+
+    #[test]
+    fn cloning_an_array_into_a_vector_only_reads_the_static() {
+        run_test(
+            "static mut DATA: [i8; 2] = [1, 0]; unsafe fn copy() -> Vec<i8> { DATA.to_vec() }",
+            &["static DATA:"],
+            &["static mut", "thread_local!"],
+        );
     }
 
     #[test]

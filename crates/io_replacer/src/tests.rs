@@ -2559,6 +2559,30 @@ unsafe fn f(mut x: libc::c_int) {
 }
 
 #[test]
+fn local_writer_can_own_stderr_or_a_file_across_calls() {
+    run_test(
+        r#"
+unsafe fn emit(stream: *mut FILE) { fputc(65, stream); }
+unsafe fn write(path: *const i8, use_file: bool) {
+    let mut out = stderr;
+    if use_file {
+        out = fopen(path, b"w\0".as_ptr() as *const i8);
+        if out.is_null() { return; }
+    }
+    emit(out);
+    fflush(out);
+}
+"#,
+        &[
+            "Box<dyn std::io::Write>",
+            "(out).as_mut()",
+            "std::io::Write::flush",
+        ],
+        &["Box::leak", "*mut dyn", "FILE"],
+    );
+}
+
+#[test]
 fn test_stdout_stderr() {
     run_test(
         r#"

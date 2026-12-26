@@ -323,13 +323,9 @@ impl MutVisitor for AstVisitor<'_> {
                 } else {
                     panic!("{func}");
                 }
-            } else if md == sym::hint {
-                if func == sym::must_use {
-                    let [arg] = &args[..] else { panic!() };
-                    *expr = (**arg).clone();
-                } else {
-                    panic!("{func}");
-                }
+            } else if md == sym::hint && func == sym::must_use {
+                let [arg] = &args[..] else { panic!() };
+                *expr = (**arg).clone();
             } else if md == sym::fmt
                 && func == sym::format
                 && let [arg] = &args[..]
@@ -1362,6 +1358,12 @@ mod tests {
         .unwrap();
         utils::compilation::run_compiler_on_str(&normalized, utils::type_check).expect(&normalized);
         normalized
+    }
+
+    #[test]
+    fn preserves_black_box_calls() {
+        let source = normalize_source("pub fn keep(n: u32) -> u32 { std::hint::black_box(n) }");
+        assert!(source.contains("black_box(n)"), "{source}");
     }
 
     #[test]

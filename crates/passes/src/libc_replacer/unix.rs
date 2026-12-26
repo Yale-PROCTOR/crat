@@ -1,6 +1,98 @@
 use super::*;
 
 impl TransformVisitor<'_> {
+    // The caller owns a C time record. Copy its fields rather than relying on
+    // the layout of rustix's native time type.
+    fn time_record(&self, arg: &Expr, record: &str, output: bool) -> Option<String> {
+        let expr = self
+            .ast_to_hir
+            .get_expr(utils::ast::unwrap_cast_and_paren(arg).id, self.tcx)?;
+        let hir::ExprKind::AddrOf(_, mutability, value) = expr.kind else { return None };
+        if output && mutability != Mutability::Mut {
+            return None;
+        }
+        let id = local_id(value)?;
+        let ty = self.tcx.typeck(id.owner).node_type(id);
+        let TyKind::Adt(adt, _) = ty.kind() else { return None };
+        if !adt.is_struct() || self.tcx.item_name(adt.did()).as_str() != record {
+            return None;
+        }
+        Some(self.tcx.hir_name(id).to_string())
+    }
+
+    pub(super) fn clock_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let [first, second] = args else { return None };
+        let (dst, clock, fraction) = match name {
+            "clock_gettime" => {
+                let clock = self.ast_to_hir.get_expr(unwrap_paren(first).id, self.tcx)?;
+                let clock = match errno::eval_to_int(clock, self.tcx)? {
+                    0 => "Realtime",
+                    1 => "Monotonic",
+                    _ => return None,
+                };
+                (
+                    self.time_record(second, "timespec", true)?,
+                    clock,
+                    "tv_nsec = ___time.tv_nsec",
+                )
+            }
+            "gettimeofday" => {
+                let tz = self
+                    .ast_to_hir
+                    .get_expr(utils::ast::unwrap_cast_and_paren(second).id, self.tcx)?;
+                let hir::ExprKind::Call(f, []) = tz.kind else { return None };
+                let TyKind::FnDef(def, _) = self.tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
+                else {
+                    return None;
+                };
+                if def.is_local() || self.tcx.item_name(*def).as_str() != "null_mut" {
+                    return None;
+                }
+                (
+                    self.time_record(first, "timeval", true)?,
+                    "Realtime",
+                    "tv_usec = (___time.tv_nsec / 1000)",
+                )
+            }
+            "nanosleep" => {
+                let req = self.time_record(first, "timespec", false)?;
+                let rem = self.time_record(second, "timespec", true)?;
+                self.rustix_features.insert("thread");
+                self.nix = true;
+                return Some(expr!(
+                    r#"{{
+                    let ___request = ::rustix::thread::Timespec {{
+                        tv_sec: {req}.tv_sec as _, tv_nsec: {req}.tv_nsec as _
+                    }};
+                    match ::rustix::thread::nanosleep(&___request) {{
+                        ::rustix::thread::NanosleepRelativeResult::Ok => 0i32,
+                        ::rustix::thread::NanosleepRelativeResult::Interrupted(___time) => {{
+                            {rem}.tv_sec = ___time.tv_sec as _;
+                            {rem}.tv_nsec = ___time.tv_nsec as _;
+                            ::nix::errno::Errno::EINTR.set();
+                            -1i32
+                        }}
+                        ::rustix::thread::NanosleepRelativeResult::Err(error) => {{
+                            ::nix::errno::Errno::set_raw(error.raw_os_error());
+                            -1i32
+                        }}
+                    }}
+                }}"#
+                ));
+            }
+            _ => return None,
+        };
+        self.rustix_features.insert("time");
+        Some(expr!(
+            r#"{{
+            let ___time = ::rustix::time::clock_gettime(::rustix::time::ClockId::{clock});
+            {dst}.tv_sec = ___time.tv_sec as _;
+            {dst}.{fraction} as _;
+            0i32
+        }}"#
+        ))
+    }
+
     // Borrow the original owner without taking ownership of a raw descriptor.
     pub(super) fn descriptor_borrow(&self, fd: &Expr, expected: &str) -> Option<String> {
         let ExprKind::MethodCall(call) = &unwrap_paren(fd).kind else { return None };

@@ -25,6 +25,7 @@ pub(super) struct LocCtx<'tcx> {
     pub is_generic: bool,
     pub is_union: bool,
     pub is_non_local_assign: bool,
+    pub owns_writer: bool,
     pub is_param_without_assign: bool,
     pub is_recursive: bool,
     pub ty: rustc_middle::ty::Ty<'tcx>,
@@ -37,6 +38,7 @@ impl<'tcx> LocCtx<'tcx> {
             is_generic: false,
             is_union: false,
             is_non_local_assign: false,
+            owns_writer: false,
             is_param_without_assign: false,
             is_recursive: false,
             ty,
@@ -187,7 +189,7 @@ impl<'a> TypeArena<'a> {
                 traits.insert(StreamTrait::Lock);
             }
             let ty = self.alloc(StreamType::Dyn(TraitBound(traits)));
-            let ty = if permissions.contains(Permission::Close) {
+            let ty = if permissions.contains(Permission::Close) || ctx.owns_writer {
                 self.box_(ty)
             } else {
                 self.ptr(ty)

@@ -9259,6 +9259,24 @@ pub unsafe fn foo() -> i32 {
 }
 
 #[test]
+fn test_c_string_pointer_borrows_bytes_including_terminator() {
+    run_test(
+        r#"
+unsafe fn read(p: *const i8) -> i8 { *p.offset(1) }
+pub unsafe fn foo(a: std::ffi::CString, b: &std::ffi::CStr) -> i8 {
+    read(a.as_ptr()) + read(b.as_ptr())
+}
+"#,
+        &[
+            "as_bytes_with_nul()",
+            "to_bytes_with_nul()",
+            "bytemuck::cast_slice",
+        ],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
 fn test_as_ptr_from_vec_ref_uses_safe_slice_view() {
     run_test(
         r#"

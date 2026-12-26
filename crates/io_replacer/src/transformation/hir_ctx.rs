@@ -39,6 +39,8 @@ impl HirLoc {
 pub(super) struct HirCtx {
     pub(super) uses_stdout: bool,
     pub(super) unbuffered_outputs: FxHashSet<Span>,
+    /// Direct assignments of a fresh writer and non-escaping uses.
+    pub(super) local_writer_uses: FxHashSet<Span>,
     pub(super) flush_stdout: bool,
     pub(super) native_variadic: FxHashSet<Span>,
     pub(super) printf_formats: FxHashMap<Span, super::fprintf::PrintfFormat>,
@@ -132,6 +134,21 @@ impl HirVisitor<'_> {
     }
 
     fn add_assignment(&mut self, lhs: Span, rhs: &hir::Expr<'_>) {
+        let fresh_writer = match rhs.kind {
+            hir::ExprKind::Path(QPath::Resolved(_, path)) => {
+                matches!(path.res, Res::Def(DefKind::Static { .. }, id)
+                    if self.tcx.is_foreign_item(id) && matches!(self.tcx.item_name(id).as_str(), "stdout" | "stderr"))
+            }
+            hir::ExprKind::Call(callee, _) => {
+                matches!(callee.kind, hir::ExprKind::Path(QPath::Resolved(_, path))
+                    if matches!(path.res, Res::Def(DefKind::Fn, id)
+                        if self.tcx.is_foreign_item(id) && self.tcx.item_name(id).as_str() == "fopen"))
+            }
+            _ => false,
+        };
+        if fresh_writer {
+            self.ctx.local_writer_uses.insert(lhs);
+        }
         self.ctx.lhs_to_rhs.entry(lhs).or_default().push(rhs.span);
         self.ctx.rhs_to_lhs.insert(rhs.span, lhs);
         self.add_if_assignment(lhs, rhs);
@@ -352,6 +369,10 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         "fread" | "getdelim" | "fwrite" => 3,
                         _ => return,
                     };
+                    if matches!(path.res, Res::Def(DefKind::Fn, id) if self.tcx.is_foreign_item(id))
+                    {
+                        self.ctx.local_writer_uses.insert(args[i].span);
+                    }
                     let arg_name = match &args[i].kind {
                         hir::ExprKind::Path(QPath::Resolved(_, path)) => {
                             path.segments.last().unwrap().ident.name
@@ -367,6 +388,11 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         self.ctx.fn_ptr_arg_spans.push(arg.span);
                     }
                 }
+            }
+            hir::ExprKind::MethodCall(method, receiver, [], _)
+                if method.ident.as_str() == "is_null" =>
+            {
+                self.ctx.local_writer_uses.insert(receiver.span);
             }
             hir::ExprKind::Ret(Some(e)) => {
                 let curr_func = expr.hir_id.owner.def_id;

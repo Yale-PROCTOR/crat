@@ -79,7 +79,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
-        end_bytes: FxHashSet::default(),
+        end_views: FxHashMap::default(),
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
         nix: false,
@@ -127,7 +127,7 @@ struct TransformVisitor<'tcx> {
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
-    end_bytes: FxHashSet<HirId>,
+    end_views: FxHashMap<HirId, strto::EndView>,
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
@@ -157,10 +157,14 @@ impl MutVisitor for TransformVisitor<'_> {
             if let TyKind::RawPtr(inner, _) = ty.kind()
                 && *inner == self.tcx.types.i8
                 && let Some(uses) = self.uses.remove(&binding)
-                && self.collect_end_byte(stmt, &uses)
+                && let Some(view) = self.collect_end_view(stmt, &uses)
             {
-                local.ty = Some(P(utils::ty!("i8")));
-                local.kind = LocalKind::Init(P(expr!("0")));
+                let (ty, init) = match view {
+                    strto::EndView::Byte => (utils::ty!("i8"), expr!("0")),
+                    strto::EndView::Suffix => (utils::ty!("&[i8]"), expr!("&[]")),
+                };
+                local.ty = Some(P(ty));
+                local.kind = LocalKind::Init(P(init));
                 return;
             }
             if let TyKind::Adt(adt, _) = ty.kind()
@@ -679,6 +683,18 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            "getpid" if args.is_empty() => return Some(expr!("::std::process::id() as i32")),
+            "getppid" if args.is_empty() => {
+                self.rustix_features.insert("process");
+                return Some(expr!(
+                    "::rustix::process::Pid::as_raw(::rustix::process::getppid())"
+                ));
+            }
+            "getpagesize" if args.is_empty() => {
+                self.rustix_features.insert("param");
+                return Some(expr!("::rustix::param::page_size() as i32"));
+            }
+            "clock_gettime" | "gettimeofday" | "nanosleep" => return self.clock_call(name, args),
             "clock" if args.is_empty() => {
                 self.rustix_features.insert("time");
                 // POSIX clock_t counts microseconds of process CPU time.
@@ -759,6 +775,7 @@ impl TransformVisitor<'_> {
                 return Some(expr!("{ty}::to_be({value})"));
             }
             "err" | "errx" => self.transform_err(id, args, name == "err")?,
+            "error" => self.transform_gnu_error(args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;
                 self.xj_scanf = true;

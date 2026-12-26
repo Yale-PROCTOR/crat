@@ -213,6 +213,81 @@ pub unsafe fn sample(seed: u32) -> (i64, i32) {
 }
 
 #[test]
+fn posix_clock_and_process_calls_copy_local_records() {
+    let result = run_test(
+        r#"
+#[repr(C)]
+struct timespec { tv_sec: i64, tv_nsec: i64 }
+#[repr(C)]
+struct timeval { tv_sec: i64, tv_usec: i64 }
+const CLOCK_MONOTONIC: i32 = 1;
+extern "C" {
+    fn clock_gettime(id: i32, time: *mut timespec) -> i32;
+    fn gettimeofday(time: *mut timeval, tz: *mut i8) -> i32;
+    fn nanosleep(req: *const timespec, rem: *mut timespec) -> i32;
+    fn getpagesize() -> i32;
+    fn getpid() -> i32;
+    fn getppid() -> i32;
+}
+unsafe fn sample(mut now: timespec, mut rem: timespec, mut start: timeval) -> i32 {
+    if clock_gettime(CLOCK_MONOTONIC, &raw mut now) != 0 { return -1; }
+    gettimeofday(&mut start, std::ptr::null_mut());
+    let status = nanosleep(&raw const now, &mut rem);
+    status + getpagesize() + getpid() + getppid()
+}
+unsafe fn other(mut t: timespec, tz: *mut i8, tv: *mut timeval, id: i32) {
+    clock_gettime(id, &mut t);
+    gettimeofday(tv, tz);
+    nanosleep(&t, std::ptr::null_mut());
+}
+"#,
+        &[
+            "ClockId::Monotonic",
+            "ClockId::Realtime",
+            "start.tv_usec",
+            "rem.tv_nsec",
+            "Errno::EINTR",
+            "page_size()",
+            "process::id()",
+            "Pid::as_raw",
+            "clock_gettime(id, &mut t)",
+            "gettimeofday(tv, tz)",
+            "nanosleep(&t,",
+        ],
+        &["clock_gettime(CLOCK_MONOTONIC", "nanosleep(&raw const"],
+    );
+    assert!(result.nix);
+    assert_eq!(
+        result.rustix_features,
+        ["param", "process", "thread", "time"]
+    );
+}
+
+#[test]
+fn gnu_error_keeps_status_and_explicit_errno() {
+    run_test(
+        r#"
+extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
+unsafe fn report(path: &[i8], errno: i32, fmt: *const i8) {
+    error(0, 0, b"missing command\0" as *const u8 as *const i8);
+    error(1, errno, b"cannot run %s\0" as *const u8 as *const i8, path.as_ptr());
+    error(0, errno, fmt);
+}
+"#,
+        &[
+            "let ___status = 0",
+            "let ___errnum = errno",
+            "if ___errnum != 0",
+            "from_raw_os_error",
+            "if ___status != 0",
+            "Argument::String",
+            "error(0, errno, fmt)",
+        ],
+        &["error(1, errno", "last_os_error()"],
+    );
+}
+
+#[test]
 fn errx_exits_without_printing_an_os_error() {
     run_test(
         r#"
@@ -1228,6 +1303,29 @@ pub unsafe fn read() -> bool {
         &["*__errno_location()"],
     );
     assert!(result.nix);
+}
+
+#[test]
+fn strtol_borrows_the_remainder_for_position_checks_and_forward_steps() {
+    run_test(
+        r#"
+extern "C" { fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64; }
+pub unsafe fn parse(s: &[i8]) -> bool {
+    let mut end: *mut i8 = std::ptr::null_mut();
+    strtol(s.as_ptr(), &raw mut end, 10);
+    if end == s.as_ptr().cast_mut() { return false; }
+    if *end == 75 { end = end.offset(1); }
+    *end == 0
+}
+"#,
+        &[
+            "end: &[i8]",
+            "end = ___rest;",
+            "end.as_ptr()",
+            "end = &end[1..]",
+        ],
+        &["*end", "end.offset", "from_raw_parts"],
+    );
 }
 
 #[test]

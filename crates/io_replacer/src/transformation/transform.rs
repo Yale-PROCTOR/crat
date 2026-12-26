@@ -301,6 +301,16 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
         })
         .collect();
 
+    for param in param_to_hir_loc.keys() {
+        if !non_generic_params.contains(param)
+            && let Some(spans) = hir_ctx
+                .fn_param_to_arg_spans
+                .get(&(param.func, param.index))
+        {
+            hir_ctx.local_writer_uses.extend(spans);
+        }
+    }
+
     // is a global variable or a field assigned to this location without assigning
     // a local variable to the variable/field in the same function
     let mut non_local_assigns: FxHashSet<_> = FxHashSet::default();
@@ -360,6 +370,17 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
             }
 
             ctx.is_non_local_assign |= non_local_assigns.contains(&hir_loc);
+            ctx.owns_writer = matches!(hir_loc, HirLoc::Local(_))
+                && !hir_loc_to_param.contains_key(&hir_loc)
+                && permissions.contains(Permission::Write)
+                && hir_ctx
+                    .loc_to_bound_spans
+                    .get(&hir_loc)
+                    .is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .all(|span| hir_ctx.local_writer_uses.contains(span))
+                    });
 
             if let Some(param) = hir_loc_to_param.get(&hir_loc)
                 && !non_generic_params.contains(param)

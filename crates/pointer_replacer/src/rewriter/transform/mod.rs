@@ -6378,6 +6378,24 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return None;
         }
 
+        if !want_mut
+            && pe.as_ptr
+            && pe.projs.is_empty()
+            && (target_inner_ty == self.tcx.types.i8 || target_inner_ty == self.tcx.types.u8)
+            && let ty::Adt(adt, _) = pe.base_ty.peel_refs().kind()
+            && !adt.did().is_local()
+        {
+            let method = match self.tcx.item_name(adt.did()).as_str() {
+                "CString" => Some("as_bytes_with_nul"),
+                "CStr" => Some("to_bytes_with_nul"),
+                _ => None,
+            };
+            if let Some(method) = method {
+                let base = pprust::expr_to_string(pe.base);
+                return Some((utils::expr!("({base}).{method}()"), self.tcx.types.u8, true));
+            }
+        }
+
         let mut source_inner_ty = slice_like_container_inner_ty(pe.base_ty, self.tcx)
             .or_else(|| unwrap_ptr_or_arr_from_mir_ty(pe.base_ty, self.tcx))?;
         let mut is_slice_ref = ty_is_slice_ref(pe.base_ty)
