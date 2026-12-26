@@ -1,6 +1,108 @@
 use super::*;
 
 impl TransformVisitor<'_> {
+    // Recover the existing File, without taking ownership of a raw descriptor.
+    fn file_borrow(&self, fd: &Expr) -> Option<String> {
+        let ExprKind::MethodCall(call) = &unwrap_paren(fd).kind else { return None };
+        if call.seg.ident.as_str() != "as_raw_fd" || !call.args.is_empty() {
+            return None;
+        }
+        let receiver = self
+            .ast_to_hir
+            .get_expr(unwrap_paren(&call.receiver).id, self.tcx)?;
+        let ty = self.tcx.typeck(receiver.hir_id.owner).expr_ty(receiver);
+        let TyKind::Adt(adt, _) = ty.peel_refs().kind() else { return None };
+        if self.tcx.def_path_str(adt.did()) != "std::fs::File" {
+            return None;
+        }
+        let receiver = pprust::expr_to_string(&call.receiver);
+        Some(format!("&({receiver}) as &::std::fs::File"))
+    }
+
+    pub(super) fn descriptor_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let [fd, rest @ ..] = args else { return None };
+        if name == "isatty" && rest.is_empty() {
+            let fd_expr = self.ast_to_hir.get_expr(unwrap_paren(fd).id, self.tcx)?;
+            let stream = match errno::eval_to_int(fd_expr, self.tcx) {
+                Some(0) => "&::std::io::stdin()".to_owned(),
+                Some(1) => "&::std::io::stdout()".to_owned(),
+                Some(2) => "&::std::io::stderr()".to_owned(),
+                _ => self.file_borrow(fd)?,
+            };
+            return Some(expr!(
+                "(::std::io::IsTerminal::is_terminal({stream}) as i32)"
+            ));
+        }
+        let file = self.file_borrow(fd)?;
+        if let ("ioctl", [request, dst]) = (name, rest) {
+            return self.window_size(&file, request, dst);
+        }
+        let [buf, count] = rest else { return None };
+        let len = pprust::expr_to_string(count);
+        let (op, bytes) = match name {
+            "read" => (
+                "Read::read",
+                format!("&mut ({})[..___len]", self.c_byte_slice_mut(buf)?),
+            ),
+            "write" => (
+                "Write::write",
+                format!("&({})[..___len]", self.c_byte_slice(buf)?),
+            ),
+            _ => return None,
+        };
+        Some(expr!(
+            r#"{{
+                let mut ___file = {file};
+                let ___len = ({len}) as usize;
+                ::std::io::{op}(&mut ___file, {bytes}).map_or(-1isize, |n| n as isize)
+            }}"#
+        ))
+    }
+
+    fn window_size(&mut self, file: &str, request: &Expr, dst: &Expr) -> Option<Expr> {
+        let request = self
+            .ast_to_hir
+            .get_expr(utils::ast::unwrap_cast_and_paren(request).id, self.tcx)?;
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = request.kind else { return None };
+        let Res::Def(DefKind::Const, def) = path.res else { return None };
+        if self.tcx.item_name(def).as_str() != "TIOCGWINSZ" {
+            return None;
+        }
+        let out = self
+            .ast_to_hir
+            .get_expr(utils::ast::unwrap_cast_and_paren(dst).id, self.tcx)?;
+        let hir::ExprKind::AddrOf(_, Mutability::Mut, dst) = out.kind else { return None };
+        let binding = local_id(dst)?;
+        let TyKind::Adt(adt, _) = self.tcx.typeck(dst.hir_id.owner).expr_ty(dst).kind() else {
+            return None;
+        };
+        if !adt.is_struct()
+            || self.tcx.item_name(adt.did()).as_str() != "winsize"
+            || !adt
+                .non_enum_variant()
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .eq(["ws_row", "ws_col", "ws_xpixel", "ws_ypixel"])
+        {
+            return None;
+        }
+        let ws = self.tcx.hir_name(binding);
+        self.rustix = true;
+        Some(expr!(
+            r#"match ::rustix::termios::tcgetwinsize({file}) {{
+                    Ok(___size) => {{
+                        {ws}.ws_row = ___size.ws_row;
+                        {ws}.ws_col = ___size.ws_col;
+                        {ws}.ws_xpixel = ___size.ws_xpixel;
+                        {ws}.ws_ypixel = ___size.ws_ypixel;
+                        0i32
+                    }}
+                    Err(_) => -1i32,
+                }}"#
+        ))
+    }
+
     // A local stat record can be populated from metadata if the program
     // observes only its mode and never passes the record elsewhere.
     pub(super) fn stat_mode(&mut self, args: &[P<Expr>]) -> Option<Expr> {

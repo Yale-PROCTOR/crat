@@ -13,7 +13,9 @@ bytemuck = { version = "1.24.0", features = ["derive", "min_const_generics", "mu
 xj_scanf = "0.3.0"
 proctor-libc = "0.4.0"
 nix = { version = "0.31.3", features = ["user"] }
+rustix = { version = "1", features = ["termios"] }
+lexopt = "0.3.2"
 dns-lookup = "4.0.2"
 socket2 = { version = "0.6.3", features = ["all"] }
-regex = { version = "1", default-features = false, features = ["std", "perf"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 openssl = "0.10"

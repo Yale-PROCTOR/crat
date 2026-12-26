@@ -39,6 +39,7 @@ pub struct TransformationResult {
     pub proctor_libc: bool,
     pub xj_scanf: bool,
     pub nix: bool,
+    pub rustix: bool,
     pub socket2: bool,
 }
 
@@ -80,6 +81,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
         nix: false,
+        rustix: false,
         errno_calls,
         source_nums,
         bytemuck: false,
@@ -106,6 +108,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
+        rustix: visitor.rustix,
         socket2: !visitor.sockets.is_empty(),
     }
 }
@@ -123,6 +126,7 @@ struct TransformVisitor<'tcx> {
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
+    rustix: bool,
     errno_calls: errno::ErrnoCalls,
     source_nums: FxHashMap<HirId, usize>,
     bytemuck: bool,
@@ -648,6 +652,7 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            "isatty" | "read" | "write" | "ioctl" => return self.descriptor_call(name, args),
             "strtod" | "strtol" | "strtoul" => {
                 let num = self
                     .ast_to_hir
@@ -676,7 +681,7 @@ impl TransformVisitor<'_> {
                 // Host-to-network and network-to-host are the same byte swap.
                 return Some(expr!("{ty}::to_be({value})"));
             }
-            "err" => self.transform_err(id, args)?,
+            "err" | "errx" => self.transform_err(id, args, name == "err")?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;
                 self.xj_scanf = true;

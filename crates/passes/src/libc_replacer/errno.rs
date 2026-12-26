@@ -133,7 +133,7 @@ fn hir_id_to_location(
     locs.first().copied()
 }
 
-fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
+pub(super) fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
     match &expr.kind {
         ExprKind::Lit(lit) => match &lit.node {
             rustc_ast::LitKind::Int(value, _) => Some(value.0 as i32),

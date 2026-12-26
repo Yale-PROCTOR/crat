@@ -483,6 +483,11 @@ fn find_context<'a, 'tcx>(
                                 expr = parent;
                             }
                             "is_null" | "is_none" | "is_some" | "unwrap" | "expect" => {}
+                            "is_empty" | "len"
+                                if matches!(
+                                    typeck.expr_ty(receiver).peel_refs().kind(),
+                                    ty::Slice(_) | ty::Array(..)
+                                ) => {}
                             _ if method.starts_with("wrapping_") => {}
                             _ => {
                                 // A method taking a copy by value only reads the static.
@@ -582,6 +587,21 @@ static mut X: u32 = 0;
 unsafe fn f() -> u32 { X }
 "#;
         run_test(code, &["static X"], &["static mut"]);
+    }
+
+    #[test]
+    fn indexed_slice_length_only_reads_the_static() {
+        run_test(
+            r#"
+struct Entry { name: &'static [i8], key: i32 }
+unsafe fn key(i: usize) -> i32 {
+    static mut TABLE: [Entry; 1] = [Entry { name: &[], key: 0 }];
+    if TABLE[i].name.is_empty() { return 0; }
+    TABLE[i].key
+}"#,
+            &["static TABLE:"],
+            &["static mut", "thread_local!"],
+        );
     }
 
     #[test]

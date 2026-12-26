@@ -111,12 +111,17 @@ fn direct_raw_pointer_field_slot<'tcx, D: HasLocalDecls<'tcx>>(
 ) -> Option<(StructFieldSlot, u8, bool)> {
     let mut base_ty = local_decls.local_decls()[place.local].ty;
     let mut deref_depth = 0u8;
+    let mut indexed = false;
 
     for (index, projection_elem) in place.projection.iter().enumerate() {
         match projection_elem {
             PlaceElem::Deref => {
                 deref_depth = deref_depth.checked_add(1)?;
                 base_ty = base_ty.builtin_deref(true)?;
+            }
+            PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } => {
+                base_ty = base_ty.builtin_index()?;
+                indexed = true;
             }
             PlaceElem::Field(field, field_ty) if index + 1 == place.projection.len() => {
                 let TyKind::Adt(adt_def, _) = base_ty.kind() else {
@@ -128,6 +133,11 @@ fn direct_raw_pointer_field_slot<'tcx, D: HasLocalDecls<'tcx>>(
                 let TyKind::RawPtr(_, mutability) = field_ty.kind() else {
                     return None;
                 };
+                // Shared fields can use one provenance for every table entry.
+                // Mutable borrows would need to distinguish individual elements.
+                if indexed && mutability.is_mut() {
+                    return None;
+                }
                 return Some((
                     StructFieldSlot {
                         struct_did: adt_def.did().expect_local(),

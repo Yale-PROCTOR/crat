@@ -601,6 +601,15 @@ fn main() {
                     )
                     .unwrap();
                 }
+                if res.rustix {
+                    utils::dependency::ensure_crates_io_dependency_with_features(
+                        &dir.join("Cargo.toml"),
+                        "rustix",
+                        "1",
+                        &["termios"],
+                    )
+                    .unwrap();
+                }
                 if res.socket2 {
                     utils::dependency::ensure_crates_io_dependency_with_features(
                         &dir.join("Cargo.toml"),

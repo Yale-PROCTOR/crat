@@ -124,23 +124,36 @@ impl super::TransformVisitor<'_> {
         ))
     }
 
-    pub(super) fn transform_err(&mut self, id: NodeId, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn transform_err(
+        &mut self,
+        id: NodeId,
+        args: &[P<Expr>],
+        with_errno: bool,
+    ) -> Option<Expr> {
         let [status, fmt, args @ ..] = args else { return None };
         let status = pprust::expr_to_string(status);
         let (fmt, values) = self.print_arguments(fmt, args)?;
-        let error =
-            super::unix::preceding_exec_error(self.tcx, *self.ast_to_hir.local_map.get(&id)?)
-                .unwrap_or_else(|| "::std::io::Error::last_os_error()".to_owned());
         // errno must be read before the first write. Rust's Display appends
         // an OS error number that err(3) omits.
+        let (capture, suffix) = if with_errno {
+            let error =
+                super::unix::preceding_exec_error(self.tcx, *self.ast_to_hir.local_map.get(&id)?)
+                    .unwrap_or_else(|| "::std::io::Error::last_os_error()".to_owned());
+            (
+                format!("let ___error = {error}.to_string();"),
+                r#"eprintln!(": {}", ___error.split(" (os error ").next().unwrap());"#,
+            )
+        } else {
+            (String::new(), "eprintln!();")
+        };
         Some(expr!(
             r#"{{
-            let ___error = {error}.to_string();
+            {capture}
             let ___status = {status};
             let ___program = ::std::env::args().next().unwrap_or_default();
             eprint!("{{}}: ", ___program.rsplit('/').next().unwrap());
             let _ = ::proctor_libc::fprintf(&mut ::std::io::stderr(), {fmt}, &[{values}]);
-            eprintln!(": {{}}", ___error.split(" (os error ").next().unwrap());
+            {suffix}
             ::std::process::exit(___status)
         }}"#
         ))

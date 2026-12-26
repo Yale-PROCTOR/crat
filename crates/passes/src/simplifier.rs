@@ -82,6 +82,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     e.kind,
                     hir::ExprKind::Assign(_, _, _) | hir::ExprKind::AssignOp(_, _, _)
                 )
+                // Overloaded assignments mutate the receiver through a call.
+                // Only the call's unit result is dead.
+                && self.tcx.typeck(e.hir_id.owner).type_dependent_def_id(e.hir_id).is_none()
                 && let Some(loc) = self.hir_expr_to_loc(e)
             {
                 !self
@@ -731,7 +734,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
     fn visit_use(&mut self, path: &'tcx rustc_hir::UsePath<'tcx>, hir_id: rustc_hir::HirId) {
         intravisit::walk_use(self, path, hir_id);
 
-        let mod_id = self.tcx.parent_module(path.segments[0].hir_id);
+        let mod_id = self.tcx.parent_module(hir_id);
         let mut add = |res: Option<Res>| {
             if let Some(res) = res
                 && let Res::Def(_, def_id) = res
@@ -765,6 +768,32 @@ mod tests {
                 "Expected not to find `{exclude}` in:\n{s}"
             );
         }
+    }
+
+    #[test]
+    fn overloaded_assignments_keep_their_receiver_effects() {
+        run_test(
+            r#"
+struct Flags(u8);
+impl std::ops::BitOrAssign<u8> for Flags {
+    fn bitor_assign(&mut self, value: u8) { self.0 |= value; }
+}
+fn set(mut flags: Flags) -> u8 {
+    flags |= 1;
+    flags.0
+}"#,
+            &["flags |= 1;"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn grouped_import_with_self() {
+        run_test(
+            "use std::io::{self, Read}; fn f(r: &mut impl Read) -> io::Result<usize> { r.read(&mut []) }",
+            &["io::Result<usize>"],
+            &[],
+        );
     }
 
     #[test]

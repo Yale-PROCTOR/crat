@@ -23,6 +23,89 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) -> super::Transfor
 }
 
 #[test]
+fn file_io_preserves_counts_and_terminal_queries() {
+    let result = run_test(
+        r#"
+use std::os::fd::AsRawFd;
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, n: usize) -> isize;
+    fn write(fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+struct winsize { ws_row: u16, ws_col: u16, ws_xpixel: u16, ws_ypixel: u16 }
+const TIOCGWINSZ: i32 = 0x5413;
+unsafe fn copy(file: &std::fs::File, n: usize) -> isize {
+    let mut ws = winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    if isatty(1) == 0 || isatty(file.as_raw_fd()) == 0 { return -1; }
+    if ioctl(file.as_raw_fd(), TIOCGWINSZ as u64, &raw mut ws) == -1 { return -1; }
+    let mut buf = [0i8; 4];
+    let count = read(file.as_raw_fd(), buf.as_mut_ptr() as *mut _, n);
+    if count < 0 { return count; }
+    write(file.as_raw_fd(), buf.as_ptr() as *const _, count as usize)
+}
+"#,
+        &[
+            "IsTerminal::is_terminal",
+            "tcgetwinsize",
+            "ws.ws_col =",
+            "Read::read",
+            "Write::write",
+            "[..___len]",
+        ],
+        &["file.as_raw_fd()", "from_raw_parts"],
+    );
+    assert!(result.rustix);
+}
+
+#[test]
+fn raw_descriptors_and_unknown_requests_stay_native() {
+    let result = run_test(
+        r#"
+use std::os::fd::AsRawFd;
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+unsafe fn copy(fd: i32, file: &std::fs::File, ptr: *mut u8) {
+    let mut buf = [0u8; 2];
+    isatty(fd);
+    ioctl(file.as_raw_fd(), 0, &raw mut buf);
+    read(fd, buf.as_mut_ptr(), 1);
+    read(file.as_raw_fd(), ptr, 1);
+}
+"#,
+        &[
+            "isatty(fd)",
+            "ioctl(file.as_raw_fd()",
+            "read(fd,",
+            "read(file.as_raw_fd()",
+        ],
+        &["Read::read", "IsTerminal", "tcgetwinsize"],
+    );
+    assert!(!result.rustix);
+}
+
+#[test]
+fn errx_exits_without_printing_an_os_error() {
+    run_test(
+        r#"
+extern "C" { fn errx(code: i32, fmt: *const i8, ...) -> !; }
+pub unsafe fn fail(code: i32) -> ! {
+    errx(code, b"invalid %d\0" as *const u8 as *const i8, code)
+}
+"#,
+        &[
+            "::proctor_libc::fprintf(",
+            "eprintln!()",
+            "::std::process::exit(",
+        ],
+        &["last_os_error", "errx(code,", "os error "],
+    );
+}
+
+#[test]
 fn test_memcpy_autoref() {
     run_test(
         r#"

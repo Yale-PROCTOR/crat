@@ -99,11 +99,13 @@ dependencies = [
  "c2rust-bitfields",
  "dns-lookup",
  "f128",
+ "lexopt",
  "nix",
  "num-traits",
  "openssl",
  "proctor-libc",
  "regex",
+ "rustix",
  "socket2",
  "tempfile",
  "xj_scanf",
@@ -195,6 +197,12 @@ dependencies = [
  "r-efi",
  "wasi",
 ]
+
+[[package]]
+name = "lexopt"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
 
 [[package]]
 name = "libc"

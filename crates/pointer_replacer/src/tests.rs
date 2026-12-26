@@ -4557,6 +4557,26 @@ pub unsafe fn length(s: *const i8) -> usize {
 }
 
 #[test]
+fn indexed_string_fields_preserve_null_sentinels() {
+    run_test(
+        r#"
+extern "C" { fn strlen(s: *const i8) -> usize; }
+pub struct Entry { pub name: *const i8, pub key: i32 }
+pub unsafe fn get(i: usize) -> usize {
+    static mut ENTRIES: [Entry; 2] = [
+        { let init = Entry { name: b"x\0" as *const u8 as *const i8, key: 1 }; init },
+        { let init = Entry { name: 0 as *const i8, key: 0 }; init },
+    ];
+    if ENTRIES[i].name.is_null() { return 0; }
+    strlen(ENTRIES[i].name)
+}
+"#,
+        &["name: &[120i8, 0i8]", "name: &[]", ".is_empty()"],
+        &["name: *const i8", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn static_signed_byte_slice_preserves_bytes_and_nul() {
     run_test(
         r#"
