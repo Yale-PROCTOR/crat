@@ -3608,7 +3608,6 @@ impl ArrayLocalIndexRewriteVisitor<'_, '_> {
         if let Some(hir_id) =
             hir_id_of_ast_expr(self.ast_to_hir, self.tcx, unwrap_cast_and_paren(expr).id)
             && let Some(rewrite) = self.introduced_index_backed_rewrite(hir_id)
-            && !rewrite.nullable
             && rewrite.base_hir_id == anchor.base_hir_id
             && rewrite.base_name == anchor.base_name
         {
@@ -4166,7 +4165,8 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
                 rhs_hir.and_then(|hir_id| self.introduced_index_backed_rewrite(hir_id));
             let anchor = lhs_rewrite.or(rhs_rewrite);
             if let Some(anchor) = anchor
-                && !anchor.nullable
+                && !lhs_rewrite.is_some_and(|r| r.nullable)
+                && !rhs_rewrite.is_some_and(|r| r.nullable)
                 && let Some(lhs_idx) = self.index_expr_for_operand(lhs, anchor)
                 && let Some(rhs_idx) = self.index_expr_for_operand(rhs, anchor)
             {
@@ -4219,6 +4219,8 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
         if let ExprKind::MethodCall(call) = &expr.kind
             && call.seg.ident.name.as_str() == "offset_from"
             && call.args.len() == 1
+            && receiver_cast_preserves_pointee_layout(&call.receiver, self.ast_to_hir, self.tcx)
+            && receiver_cast_preserves_pointee_layout(&call.args[0], self.ast_to_hir, self.tcx)
         {
             let receiver = unwrap_cast_and_paren(&call.receiver);
             let arg = unwrap_cast_and_paren(&call.args[0]);
@@ -4230,7 +4232,11 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
                 arg_hir.and_then(|hir_id| self.introduced_index_backed_rewrite(hir_id));
             let anchor = receiver_rewrite.or(arg_rewrite);
             let replacement = anchor.and_then(|anchor| {
-                if anchor.nullable {
+                // A distance from a live base requires a valid position even
+                // when the cursor started as null. Preserve two nullable operands.
+                if receiver_rewrite.is_some_and(|r| r.nullable)
+                    && arg_rewrite.is_some_and(|r| r.nullable)
+                {
                     return None;
                 }
                 let receiver_idx = self.index_expr_for_operand(receiver, anchor)?;

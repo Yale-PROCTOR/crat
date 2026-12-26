@@ -9001,6 +9001,18 @@ pub unsafe fn first() -> u8 {
 }
 
 #[test]
+fn test_byte_string_as_ptr_borrows_the_literal() {
+    run_test(
+        r#"
+unsafe fn read(bytes: *const i8) -> i8 { *bytes.offset(1) }
+pub unsafe fn foo() -> i8 { read(b"a\0".as_ptr() as *const i8) }
+"#,
+        &[r#"bytemuck::cast_slice(b"a\0")"#],
+        &["as_ptr()", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn test_integer_address_assignment_keeps_pointer_raw() {
     run_test(
         r#"
@@ -12592,6 +12604,27 @@ pub unsafe fn f(mut s: *mut State, mut n: isize) -> i32 {
     ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
     assert!(s.contains("(*s).out = cur"), "{s}");
     assert!(!s.contains("out_idx"), "{s}");
+}
+
+#[test]
+fn test_array_local_rewriter_subtracts_cursor_indices_after_null_initialization() {
+    let code = r#"
+pub unsafe fn f(mut base: *mut i8, skip: bool) -> isize {
+    let mut cur: *mut i8 = 0 as *mut i8;
+    if !skip { cur = base; }
+    if cur.is_null() { return -1; }
+    *cur = 42;
+    cur = cur.offset(1);
+    let len = cur.offset_from(base);
+    base = base.offset(1);
+    len + base.offset_from(cur)
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("cur_idx.unwrap()"), "{s}");
+    assert!(!s.contains("offset_from("), "{s}");
 }
 
 #[test]

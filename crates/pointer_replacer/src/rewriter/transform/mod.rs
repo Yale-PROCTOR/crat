@@ -5889,6 +5889,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         if pe.base_kind == PtrExprBaseKind::ByteStr {
+            // Borrow a byte literal directly when it was passed through as_ptr().
+            let (e, hir_e) = if pe.as_ptr && pe.projs.is_empty() {
+                (pe.base, pe.hir_base)
+            } else {
+                (e, hir_e)
+            };
             match ctx {
                 PtrCtx::Rhs(PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice) => {
                     unreachable!("non-optional pointer targets are handled before byte strings")
