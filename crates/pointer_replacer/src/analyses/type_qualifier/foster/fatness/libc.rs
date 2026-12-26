@@ -79,7 +79,8 @@ pub fn libc_call<'tcx>(
                 database,
             );
         }
-        "strtod" | "strtof" | "strtold" | "strtol" | "strtoll" | "strtoul" | "strtoull" => {
+        "strtod" | "strtof" | "strtold" | "strtol" | "strtoll" | "strtoul" | "strtoull"
+        | "strtoimax" | "strtoumax" => {
             call_strto(args, local_decls, locals, struct_fields, database);
         }
         // TODO generate constraints when the first argument is not 1
@@ -125,6 +126,14 @@ pub fn libc_call<'tcx>(
         }
         "printf" => call_printf(
             args,
+            local_decls,
+            locals,
+            struct_fields,
+            string_literals,
+            database,
+        ),
+        "error" if args.len() >= 3 => call_printf(
+            &args[2..],
             local_decls,
             locals,
             struct_fields,
@@ -214,7 +223,9 @@ fn call_printf<'tcx>(
     database: &mut BooleanSystem<Fatness>,
 ) {
     let [fmt, args @ ..] = args else { panic!() };
-    if let Some(lit) = string_literals.get(&fmt.node.place().unwrap().local) {
+    if let Some(place) = fmt.node.place()
+        && let Some(lit) = string_literals.get(&place.local)
+    {
         let specs = fprintf::parse_specs(lit);
         for (arg, spec) in args.iter().zip(specs) {
             if spec.conversion != fprintf::Conversion::Str {

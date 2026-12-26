@@ -73,6 +73,88 @@ unsafe fn exchange(s: &TcpStream, r: &Record, n: usize) -> i64 {
 }
 
 #[test]
+fn files_borrowed_for_metadata_seek_and_resize_keep_close_errors() {
+    let code = r#"
+struct Info { st_mode: u32, st_size: i64, st_blksize: i64 }
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn fstat(fd: i32, info: *mut Info) -> i32;
+    fn ftruncate(fd: i32, size: i64) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn close(fd: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+fn regular(info: &Info) -> bool { info.st_mode & 0o170000 == 0o100000 }
+unsafe fn adjust(fd: i32, size: i64) -> i32 {
+    let mut info = Info { st_mode: 0, st_size: 0, st_blksize: 0 };
+    if size != 0 && fstat(fd, &raw mut info) != 0 { return *__errno_location(); }
+    let old = if regular(Some(&info).unwrap()) { info.st_size } else { lseek(fd, 0, 2) };
+    ftruncate(fd, old + info.st_blksize * size)
+}
+unsafe fn run(path: &[i8], flags: i32) -> bool {
+    let mut fd = open(path.as_ptr(), flags, 0o666u32);
+    if fd < 0 { return false; }
+    let rc = adjust(fd, 2);
+    close(fd) == 0 && rc == 0
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "Option<::std::fs::File>",
+            "&::std::fs::File",
+            "::nix::fcntl::open(",
+            "OFlag::from_bits_retain(flags)",
+            "Mode::from_bits_truncate",
+            "fd.as_ref().unwrap()",
+            "info.st_size =",
+            "info.st_mode =",
+            "info.st_blksize =",
+            "Errno::set_raw(",
+            "Whence::SeekEnd",
+            "::nix::unistd::ftruncate",
+            "::nix::unistd::close(",
+        ],
+        &["fstat(fd,", "lseek(fd, 0, 2)", "close(fd)"],
+    );
+    assert!(result.nix_fs);
+    for extra in [
+        "unsafe fn other() -> i32 { adjust(2, 1) }",
+        "fn alias() { let _ptr = adjust; }",
+    ] {
+        let skipped = run_test(
+            &format!("{code}\n{extra}"),
+            &["open(path.as_ptr(), flags", "fstat(fd,", "close(fd)"],
+            &["::std::fs::File", "nix::fcntl::open"],
+        );
+        assert!(!skipped.nix_fs);
+    }
+}
+
+#[test]
+fn file_seek_with_reversed_success_check() {
+    run_test(
+        r#"
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn close(fd: i32) -> i32;
+}
+unsafe fn length(path: &[i8]) -> i64 {
+    let fd = open(path.as_ptr(), 0);
+    if 0 <= fd {
+        let size = lseek(fd, 0, 2);
+        close(fd);
+        return size;
+    }
+    -1
+}"#,
+        &["File::open", "fd.is_some()", "Whence::SeekEnd", "drop(fd)"],
+        &["close(fd)"],
+    );
+}
+
+#[test]
 fn local_read_only_descriptors_follow_open_read_and_close() {
     let code = r#"
 extern "C" {
@@ -271,19 +353,26 @@ extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
 unsafe fn report(path: &[i8], errno: i32, fmt: *const i8) {
     error(0, 0, b"missing command\0" as *const u8 as *const i8);
     error(1, errno, b"cannot run %s\0" as *const u8 as *const i8, path.as_ptr());
+    error(0, errno, b"bad %s\0" as *const u8 as *const i8, std::ffi::CString::new("name").unwrap().as_ptr());
     error(0, errno, fmt);
 }
 "#,
         &[
             "let ___status = 0",
             "let ___errnum = errno",
+            "as_bytes_with_nul()",
             "if ___errnum != 0",
             "from_raw_os_error",
             "if ___status != 0",
             "Argument::String",
             "error(0, errno, fmt)",
         ],
-        &["error(1, errno", "last_os_error()"],
+        &[
+            "error(1, errno",
+            "last_os_error()",
+            "eprint!(",
+            "eprintln!(",
+        ],
     );
 }
 
@@ -1306,6 +1395,41 @@ pub unsafe fn read() -> bool {
 }
 
 #[test]
+fn max_width_conversions_read_and_advance_a_borrowed_suffix() {
+    let code = r#"
+extern "C" {
+    fn strtoimax(s: *const i8, end: *mut *mut i8, base: i32) -> i64;
+    fn __errno_location() -> *mut i32;
+}
+pub unsafe fn parse(s: &[i8]) -> bool {
+    let mut end = std::ptr::null_mut();
+    let value = strtoimax(s.as_ptr(), &mut end, 10);
+    if *__errno_location() != 0 || end == s.as_ptr().cast_mut() { return false; }
+    let width = if *end == 75 && *end.offset(1) == 66 { 2 } else { 1 };
+    end = end.offset(width as isize);
+    value != 0 && *end == 0
+}
+"#;
+    for (name, ty, replacement) in [
+        ("strtoimax", "i64", "strtol"),
+        ("strtoumax", "u64", "strtoul"),
+    ] {
+        let src = code.replace("strtoimax", name).replace("i64", ty);
+        run_test(
+            &src,
+            &[
+                &format!("::proctor_libc::{replacement}("),
+                "end: &[i8]",
+                "end.get(1)",
+                "end = &end[width as usize..]",
+                "StrtoIntError::OutOfRange",
+            ],
+            &["*end", "end.offset(", "from_raw_parts"],
+        );
+    }
+}
+
+#[test]
 fn strtol_borrows_the_remainder_for_position_checks_and_forward_steps() {
     run_test(
         r#"
@@ -1746,29 +1870,38 @@ unsafe fn unknown(ptr: *mut i8) -> bool {
 }
 
 #[test]
-fn stat_uses_metadata_only_for_mode_observers() {
+fn stat_uses_metadata_for_supported_fields_only() {
     run_test(
         r#"
 #[repr(C)]
-pub struct Info { st_mode: u32, st_size: i64 }
+pub struct Info { st_mode: u32, st_size: i64, other: i64 }
 extern "C" { fn stat(path: *const i8, out: *mut Info) -> i32; }
 pub unsafe fn mode(path: &[i8]) -> u32 {
-    let mut info = Info { st_mode: 0, st_size: 0 };
+    let mut info = Info { st_mode: 0, st_size: 0, other: 0 };
     if stat(path.as_ptr(), &raw mut info) == -1 { return 0; }
     info.st_mode
 }
 pub unsafe fn size(path: &[i8]) -> i64 {
-    let mut other = Info { st_mode: 0, st_size: 0 };
+    let mut data = Info { st_mode: 0, st_size: 0, other: 0 };
+    stat(path.as_ptr(), &mut data);
+    data.st_size
+}
+pub unsafe fn unsupported(path: &[i8]) -> i64 {
+    let mut other = Info { st_mode: 0, st_size: 0, other: 0 };
     stat(path.as_ptr(), &mut other);
-    other.st_size
+    other.other
 }
 "#,
         &[
             "::std::fs::metadata(",
             "info.st_mode =",
+            "data.st_size =",
             "stat(path.as_ptr(), &mut other)",
         ],
-        &["stat(path.as_ptr(), &raw mut info)"],
+        &[
+            "stat(path.as_ptr(), &raw mut info)",
+            "stat(path.as_ptr(), &mut data)",
+        ],
     );
 }
 

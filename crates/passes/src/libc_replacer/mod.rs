@@ -39,6 +39,7 @@ pub struct TransformationResult {
     pub proctor_libc: bool,
     pub xj_scanf: bool,
     pub nix: bool,
+    pub nix_fs: bool,
     pub rustix_features: Vec<&'static str>,
     pub fastrand: bool,
     pub socket2: bool,
@@ -75,6 +76,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         uses: uses.0,
         sockets: FxHashSet::default(),
         files: FxHashSet::default(),
+        file_params: FxHashSet::default(),
         socket_returns: FxHashSet::default(),
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
@@ -83,6 +85,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
         nix: false,
+        nix_fs: false,
         rustix_features: Default::default(),
         fastrand: false,
         errno_calls,
@@ -111,6 +114,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
+        nix_fs: visitor.nix_fs,
         rustix_features: visitor.rustix_features.into_iter().collect(),
         fastrand: visitor.fastrand,
         socket2: !visitor.sockets.is_empty(),
@@ -123,6 +127,7 @@ struct TransformVisitor<'tcx> {
     uses: FxHashMap<HirId, Vec<HirId>>,
     sockets: FxHashSet<HirId>,
     files: FxHashSet<HirId>,
+    file_params: FxHashSet<LocalDefId>,
     socket_returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
@@ -131,6 +136,7 @@ struct TransformVisitor<'tcx> {
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
+    nix_fs: bool,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
     errno_calls: errno::ErrnoCalls,
@@ -217,7 +223,9 @@ impl MutVisitor for TransformVisitor<'_> {
                 if self.socket_returns.contains(did) {
                     f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
                 }
-                if let Some(&owned) = self.stream_params.get(did) {
+                if self.file_params.contains(did) {
+                    f.sig.decl.inputs[0].ty = P(utils::ty!("&::std::fs::File"));
+                } else if let Some(&owned) = self.stream_params.get(did) {
                     f.sig.decl.inputs[0].ty = P(if owned {
                         utils::ty!("::std::net::TcpStream")
                     } else {
@@ -732,7 +740,7 @@ impl TransformVisitor<'_> {
                     pprust::expr_to_string(seconds)
                 ));
             }
-            "strtod" | "strtol" | "strtoul" => {
+            name if strto::conversion(name).is_some() => {
                 let num = self
                     .ast_to_hir
                     .local_map
@@ -740,7 +748,13 @@ impl TransformVisitor<'_> {
                     .and_then(|hir_id| self.source_nums.get(hir_id))
                     .copied();
                 let [input, end, base @ ..] = args else { return None };
-                self.transform_strto(name, input, end, base.first().map(|e| &**e), num)
+                self.transform_strto(
+                    strto::conversion(name)?,
+                    input,
+                    end,
+                    base.first().map(|e| &**e),
+                    num,
+                )
             }
             "atof" | "atoi" => {
                 let input = self.c_number_input(args.first()?);
@@ -752,7 +766,7 @@ impl TransformVisitor<'_> {
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
             "perror" => return self.transform_perror(args.first()?),
-            "stat" => return self.stat_mode(args),
+            "stat" => return self.stat_metadata(args),
             "eaccess" => return self.effective_access(args),
             "getcwd" => return self.current_directory(args),
             // Point lookups do not need a persistent password database cursor.

@@ -233,36 +233,101 @@ impl TransformVisitor<'_> {
         ))
     }
 
-    // A local stat record can be populated from metadata if the program
-    // observes only its mode and never passes the record elsewhere.
-    pub(super) fn stat_mode(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn stat_metadata(&mut self, args: &[P<Expr>]) -> Option<Expr> {
         let [path, dst] = args else { return None };
+        let bytes = self.c_byte_slice(path)?;
+        let source = format!(
+            "::std::fs::metadata(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+                ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes()))"
+        );
+        self.metadata_output(dst, &source)
+    }
+
+    // Copy only fields read from this local record, including reads through
+    // a direct helper that borrows the record without letting it escape.
+    pub(super) fn metadata_output(&self, dst: &Expr, source: &str) -> Option<Expr> {
         let dst = self.ast_to_hir.get_expr(unwrap_paren(dst).id, self.tcx)?;
         let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
         let binding = local_id(record)?;
         let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
+        let mut fields = std::collections::BTreeSet::new();
         for &id in self.uses.get(&binding)? {
-            if id != record.hir_id
-                && !matches!(parent_expr(self.tcx, id)?.kind,
-                hir::ExprKind::Field(_, field) if field.as_str() == "st_mode")
-            {
-                return None;
+            if id == record.hir_id {
+                continue;
+            }
+            let parent = parent_expr(self.tcx, id)?;
+            if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) = parent.kind {
+                let mut arg = parent;
+                let mut call = parent_expr(self.tcx, arg.hir_id)?;
+                // The pointer pass can emit Some(&record).unwrap().
+                if let hir::ExprKind::Call(ctor, [_]) = call.kind
+                    && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = ctor.kind
+                    && let Res::Def(DefKind::Ctor(..), def) = path.res
+                    && self
+                        .tcx
+                        .is_lang_item(self.tcx.parent(def), hir::LangItem::OptionSome)
+                {
+                    arg = parent_expr(self.tcx, call.hir_id)?;
+                    let hir::ExprKind::MethodCall(method, _, [], _) = arg.kind else { return None };
+                    if method.ident.as_str() != "unwrap" {
+                        return None;
+                    }
+                    call = parent_expr(self.tcx, arg.hir_id)?;
+                }
+                let hir::ExprKind::Call(func, args) = call.kind else { return None };
+                let TyKind::FnDef(def, _) = self.tcx.typeck(id.owner).expr_ty(func).kind() else {
+                    return None;
+                };
+                if self.tcx.def_kind(*def) != DefKind::Fn || self.tcx.is_foreign_item(*def) {
+                    return None;
+                }
+                let index = args.iter().position(|a| a.hir_id == arg.hir_id)?;
+                let param = self
+                    .tcx
+                    .hir_body_owned_by(def.as_local()?)
+                    .params
+                    .get(index)?;
+                let hir::PatKind::Binding(_, param_id, _, None) = param.pat.kind else {
+                    return None;
+                };
+                for &read in self.uses.get(&param_id)? {
+                    fields.insert(metadata_field(parent_expr(self.tcx, read)?)?);
+                }
+            } else {
+                fields.insert(metadata_field(parent)?);
             }
         }
         let name = self.tcx.hir_name(binding);
-        let bytes = self.c_byte_slice(path)?;
-        Some(expr!(
-            r#"{{
-            let ___path = ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap();
-            match ::std::fs::metadata(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(___path.to_bytes())) {{
-                Ok(metadata) => {{
-                    {name}.st_mode = ::std::os::unix::fs::MetadataExt::mode(&metadata) as _;
-                    0
-                }}
-                Err(_) => -1,
-            }}
-        }}"#
-        ))
+        let stores = fields.into_iter().map(|(field, method)| {
+            format!("{name}.{field} = ::std::os::unix::fs::MetadataExt::{method}(&___metadata) as _;")
+        }).collect::<String>();
+        // std can probe more than one system call. Use the returned error
+        // even if a later probe changed errno.
+        if self
+            .errno_calls
+            .reads
+            .iter()
+            .any(|id| id.owner == binding.owner)
+        {
+            Some(expr!(
+                "{source}.map_or_else(|___err| {{
+                    if let Some(code) = ___err.raw_os_error() {{ ::nix::errno::Errno::set_raw(code); }}
+                    -1
+                }}, |___metadata| {{ {stores} 0 }})"
+            ))
+        } else {
+            Some(expr!("{source}.map_or(-1, |___metadata| {{ {stores} 0 }})"))
+        }
+    }
+}
+
+fn metadata_field(e: &hir::Expr<'_>) -> Option<(&'static str, &'static str)> {
+    let hir::ExprKind::Field(_, field) = e.kind else { return None };
+    match field.as_str() {
+        "st_mode" => Some(("st_mode", "mode")),
+        "st_size" => Some(("st_size", "size")),
+        "st_blksize" => Some(("st_blksize", "blksize")),
+        _ => None,
     }
 }
 

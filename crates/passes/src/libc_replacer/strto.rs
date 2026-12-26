@@ -10,13 +10,33 @@ pub(super) enum EndView {
     Suffix,
 }
 
-fn advances_one(expr: &hir::Expr<'_>, binding: HirId) -> bool {
-    let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind else { return false };
-    let hir::ExprKind::MethodCall(method, receiver, [step], _) = rhs.kind else { return false };
-    local_id(lhs) == Some(binding)
-        && matches!(method.ident.as_str(), "offset" | "add")
-        && local_id(receiver) == Some(binding)
-        && matches!(step.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, rustc_ast::LitKind::Int(n, _) if n.0 == 1))
+// On the Linux LP64 target intmax_t and long have the same range.
+pub(super) fn conversion(name: &str) -> Option<&str> {
+    match name {
+        "strtoimax" => Some("strtol"),
+        "strtoumax" => Some("strtoul"),
+        "strtod" | "strtol" | "strtoul" => Some(name),
+        _ => None,
+    }
+}
+
+fn step(expr: &hir::Expr<'_>, binding: HirId, tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
+    let hir::ExprKind::MethodCall(method, receiver, [n], _) = expr.kind else { return None };
+    if !matches!(method.ident.as_str(), "offset" | "add") || local_id(receiver) != Some(binding) {
+        return None;
+    }
+    let n = if let hir::ExprKind::Cast(inner, _) = n.kind {
+        inner
+    } else {
+        n
+    };
+    if let hir::ExprKind::Lit(lit) = n.kind
+        && let rustc_ast::LitKind::Int(value, _) = lit.node
+    {
+        let value = value.0;
+        return Some(value.to_string());
+    }
+    Some(format!("{} as usize", tcx.hir_name(local_id(n)?)))
 }
 
 impl super::TransformVisitor<'_> {
@@ -41,6 +61,7 @@ impl super::TransformVisitor<'_> {
         let mut reads = Vec::new();
         let mut positions = Vec::new();
         let mut advances = Vec::new();
+        let mut indexed_reads = Vec::new();
         for &id in uses {
             let parent = parent_expr(tcx, id)?;
             match parent.kind {
@@ -48,10 +69,7 @@ impl super::TransformVisitor<'_> {
                     let call = parent_expr(tcx, parent.hir_id)?;
                     let hir::ExprKind::Call(_, [input, end, ..]) = call.kind else { return None };
                     if end.hir_id != parent.hir_id
-                        || !matches!(
-                            foreign_name(tcx, call)?.as_str(),
-                            "strtol" | "strtoul" | "strtod"
-                        )
+                        || conversion(foreign_name(tcx, call)?.as_str()).is_none()
                     {
                         return None;
                     }
@@ -70,46 +88,69 @@ impl super::TransformVisitor<'_> {
                 {
                     positions.push(id)
                 }
-                hir::ExprKind::Assign(..) if advances_one(parent, binding) => {}
-                hir::ExprKind::MethodCall(..)
-                    if advances_one(parent_expr(tcx, parent.hir_id)?, binding) =>
-                {
-                    advances.push(parent.hir_id)
+                hir::ExprKind::Assign(lhs, rhs, _)
+                    if lhs.hir_id == id && step(rhs, binding, tcx).is_some() => {}
+                hir::ExprKind::MethodCall(..) => {
+                    let offset = step(parent, binding, tcx)?;
+                    let outer = parent_expr(tcx, parent.hir_id)?;
+                    match outer.kind {
+                        hir::ExprKind::Assign(lhs, rhs, _)
+                            if local_id(lhs) == Some(binding) && rhs.hir_id == parent.hir_id =>
+                        {
+                            advances.push((parent.hir_id, offset));
+                        }
+                        hir::ExprKind::Unary(hir::UnOp::Deref, _)
+                            if matches!(
+                                parent_expr(tcx, outer.hir_id)?.kind,
+                                hir::ExprKind::Cast(..) | hir::ExprKind::Binary(..)
+                            ) =>
+                        {
+                            indexed_reads.push((outer.hir_id, offset))
+                        }
+                        _ => return None,
+                    }
                 }
                 _ => return None,
             }
         }
         let name = tcx.hir_name(binding);
-        let (view, read) = if positions.is_empty() && advances.is_empty() {
-            if writes.is_empty() {
-                return None;
-            }
-            (EndView::Byte, utils::expr!("{name}"))
-        } else {
-            let [(_, input)] = writes.as_slice() else { return None };
-            let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
-                return None;
+        let (view, read) =
+            if positions.is_empty() && advances.is_empty() && indexed_reads.is_empty() {
+                if writes.is_empty() {
+                    return None;
+                }
+                (EndView::Byte, utils::expr!("{name}"))
+            } else {
+                let [(_, input)] = writes.as_slice() else { return None };
+                let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
+                    return None;
+                };
+                let ty = tcx.typeck(binding.owner).expr_ty(receiver);
+                if method.ident.as_str() != "as_ptr"
+                    || local_id(receiver).is_none()
+                    || !ty.peel_refs().is_slice()
+                {
+                    return None;
+                }
+                for position in positions {
+                    self.replacements
+                        .insert(position, utils::expr!("{name}.as_ptr().cast_mut()"));
+                }
+                for (advance, offset) in advances {
+                    self.replacements
+                        .insert(advance, utils::expr!("&{name}[{offset}..]"));
+                }
+                for (read, offset) in indexed_reads {
+                    self.replacements.insert(
+                        read,
+                        utils::expr!("{name}.get({offset}).copied().unwrap_or(0)"),
+                    );
+                }
+                (
+                    EndView::Suffix,
+                    utils::expr!("{name}.first().copied().unwrap_or(0)"),
+                )
             };
-            let ty = tcx.typeck(binding.owner).expr_ty(receiver);
-            if method.ident.as_str() != "as_ptr"
-                || local_id(receiver).is_none()
-                || !ty.peel_refs().is_slice()
-            {
-                return None;
-            }
-            for position in positions {
-                self.replacements
-                    .insert(position, utils::expr!("{name}.as_ptr().cast_mut()"));
-            }
-            for advance in advances {
-                self.replacements
-                    .insert(advance, utils::expr!("&{name}[1..]"));
-            }
-            (
-                EndView::Suffix,
-                utils::expr!("{name}.first().copied().unwrap_or(0)"),
-            )
-        };
         self.end_views
             .extend(writes.into_iter().map(|(id, _)| (id, view)));
         for id in reads {

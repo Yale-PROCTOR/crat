@@ -68,7 +68,7 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
         // A conversion status may also be read as an integer, e.g. by strerror.
         for (read, errno_call) in visitor.ctx.errno_reads {
             if let Some(call) = source(errno_call)
-                && matches!(call.name.as_str(), "strtod" | "strtol" | "strtoul")
+                && super::strto::conversion(call.name.as_str()).is_some()
             {
                 strto_reads.insert(read, call.hir_id);
             } else {

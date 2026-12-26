@@ -130,20 +130,29 @@ impl super::TransformVisitor<'_> {
         let errnum = pprust::expr_to_string(errnum);
         let (fmt, values) = self.print_arguments(fmt, args)?;
         // GNU error takes an explicit error number and returns on status zero.
+        // A string argument can borrow a temporary CString. Keep the argument
+        // expressions alive until fprintf has consumed all of them.
         Some(expr!(
             r#"{{
                 let ___status = {status};
                 let ___errnum = {errnum};
-                let ___args = [{values}];
-                let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
-                let ___program = ::std::env::args_os().next().unwrap_or_default();
-                eprint!("{{}}: ", ___program.to_string_lossy());
-                let _ = ::proctor_libc::fprintf(&mut ::std::io::stderr(), {fmt}, &___args);
-                if ___errnum != 0 {{
-                    let ___error = ::std::io::Error::from_raw_os_error(___errnum).to_string();
-                    eprint!(": {{}}", ___error.split(" (os error ").next().unwrap());
+                match [{values}] {{
+                    ___args => {{
+                        let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
+                        let ___program = ::std::env::args_os().next().unwrap_or_default();
+                        let mut ___stderr = ::std::io::stderr().lock();
+                        let _ = ::std::io::Write::write_all(&mut ___stderr, ___program.as_encoded_bytes());
+                        let _ = ::std::io::Write::write_all(&mut ___stderr, b": ");
+                        let _ = ::proctor_libc::fprintf(&mut ___stderr, {fmt}, &___args);
+                        if ___errnum != 0 {{
+                            let ___error = ::std::io::Error::from_raw_os_error(___errnum).to_string();
+                            let ___text = ___error.split(" (os error ").next().unwrap();
+                            let _ = ::std::io::Write::write_all(&mut ___stderr, b": ");
+                            let _ = ::std::io::Write::write_all(&mut ___stderr, ___text.as_bytes());
+                        }}
+                        let _ = ::std::io::Write::write_all(&mut ___stderr, b"\n");
+                    }}
                 }}
-                eprintln!();
                 if ___status != 0 {{ ::std::process::exit(___status); }}
             }}"#
         ))

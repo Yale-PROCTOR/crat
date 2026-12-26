@@ -4934,6 +4934,19 @@ pub unsafe fn copy_previous(p: *mut u8) {
 }
 
 #[test]
+fn gnu_error_string_arguments_borrow_the_whole_message() {
+    run_test(
+        r#"
+extern "C" { fn error(code: i32, errno: i32, fmt: *const i8, ...); }
+pub unsafe fn report(msg: *const i8) {
+    error(0, 0, b"invalid %s\0" as *const u8 as *const i8, msg);
+}"#,
+        &["msg: &[i8]", "as_ptr()"],
+        &["msg: Option<&i8>"],
+    );
+}
+
+#[test]
 fn test_rewriter_keeps_raw_casted_foreign_call_input_raw() {
     run_test(
         r#"

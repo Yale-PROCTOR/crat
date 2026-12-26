@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 struct DescriptorEdits {
     file: bool,
+    nix_fs: bool,
     bindings: Vec<HirId>,
     returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
@@ -70,6 +71,19 @@ impl<'tcx> TransformVisitor<'tcx> {
                             ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes())).ok()"
                     )
                 }
+                ("open", [path, flags, mode]) => {
+                    let Some(bytes) = self.c_byte_slice(path) else { continue };
+                    let flags = pprust::expr_to_string(flags);
+                    let mode = pprust::expr_to_string(mode);
+                    edits.nix_fs = true;
+                    expr!(
+                        "::nix::fcntl::open(
+                            ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap(),
+                            ::nix::fcntl::OFlag::from_bits_retain({flags}),
+                            ::nix::sys::stat::Mode::from_bits_truncate(({mode}) as _)
+                        ).ok().map(::std::fs::File::from)"
+                    )
+                }
                 _ => continue,
             };
             let call = if edits.file
@@ -92,11 +106,13 @@ impl<'tcx> TransformVisitor<'tcx> {
             }
             if edits.file {
                 self.files.extend(edits.bindings);
+                self.file_params.extend(edits.stream_params.into_keys());
+                self.nix_fs |= edits.nix_fs;
             } else {
                 self.sockets.extend(edits.bindings);
+                self.stream_params.extend(edits.stream_params);
             }
             self.socket_returns.extend(edits.returns);
-            self.stream_params.extend(edits.stream_params);
             self.unused_socket_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
             self.replacements.insert(call.hir_id, open);
@@ -195,7 +211,31 @@ impl<'tcx> TransformVisitor<'tcx> {
             }
             let [_, args @ ..] = *calls.get(&call_id)? else { return None };
             let socket = format!("{name}.as_ref().unwrap()");
+            if file && foreign_name(tcx, parent).is_none() {
+                self.stream_call(parent, false, calls, edits)?;
+                edits.replacements.push((id, expr!("{socket}")));
+                continue;
+            }
             let operation = match (foreign_name(tcx, parent)?.as_str(), args) {
+                ("close", [])
+                    if file
+                        && parent_expr(tcx, call_id)
+                            .is_some_and(|expr| error_test_zero(expr, call_id)) =>
+                {
+                    if Some(&id) != uses.last() {
+                        return None;
+                    }
+                    edits.nix_fs = true;
+                    let file = if mode.1 == Mutability::Mut {
+                        format!("{name}.take()")
+                    } else {
+                        name.to_string()
+                    };
+                    edits.replacements.push((call_id, expr!(
+                        "{file}.map_or(-1, |___file| ::nix::unistd::close(___file).map_or(-1, |_| 0))"
+                    )));
+                    continue;
+                }
                 ("close", []) => {
                     let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call_id) else { return None };
                     if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
@@ -225,7 +265,12 @@ impl<'tcx> TransformVisitor<'tcx> {
                     ));
                     continue;
                 }
-                _ if file => return None,
+                (op, args) if file => {
+                    let replacement = self.file_operation(&socket, op, args)?;
+                    edits.nix_fs = true;
+                    edits.replacements.push((call_id, replacement));
+                    continue;
+                }
                 ("accept", [addr, len]) => {
                     self.discard_output(addr, edits)?;
                     self.discard_output(len, edits)?;
@@ -298,8 +343,36 @@ impl<'tcx> TransformVisitor<'tcx> {
         Some(())
     }
 
-    // A worker takes ownership of the accepted stream. Follow its first
-    // argument through helpers that borrow it, checking every call site.
+    fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
+        match (op, args) {
+            ("fstat", [dst]) => self.metadata_output(dst, &format!("{file}.metadata()")),
+            ("ftruncate", [len]) => {
+                let len = pprust::expr_to_string(len);
+                Some(expr!(
+                    "::nix::unistd::ftruncate({file}, {len}).map_or(-1, |_| 0)"
+                ))
+            }
+            ("lseek", [offset, whence]) => {
+                let whence = self
+                    .ast_to_hir
+                    .get_expr(unwrap_paren(whence).id, self.tcx)?;
+                let whence = match errno::eval_to_int(whence, self.tcx)? {
+                    0 => "SeekSet",
+                    1 => "SeekCur",
+                    2 => "SeekEnd",
+                    _ => return None,
+                };
+                let offset = pprust::expr_to_string(offset);
+                Some(expr!(
+                    "::nix::unistd::lseek({file}, {offset}, ::nix::unistd::Whence::{whence}).unwrap_or(-1)"
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    // A worker can own an accepted stream. Other helpers borrow a file
+    // or stream through their first argument. Check every call site.
     fn stream_call(
         &mut self,
         call: &hir::Expr<'_>,
@@ -340,6 +413,11 @@ impl<'tcx> TransformVisitor<'tcx> {
                 continue;
             };
             let replacement = match operation.as_str() {
+                op if edits.file => {
+                    let [_, args @ ..] = *calls.get(&parent.hir_id)? else { return None };
+                    edits.nix_fs = true;
+                    self.file_operation(&name.to_string(), op, args)?
+                }
                 "close" if owned && Some(&id) == uses.last() => {
                     let hir::Node::Stmt(stmt) = tcx.parent_hir_node(parent.hir_id) else {
                         return None;
@@ -601,8 +679,20 @@ fn negative_one(e: &hir::Expr<'_>) -> bool {
         if matches!(operand.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 1)))
 }
 
+fn error_test_zero(e: &hir::Expr<'_>, value: HirId) -> bool {
+    matches!(e.kind, hir::ExprKind::Binary(op, lhs, rhs)
+        if lhs.hir_id == value && matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne)
+        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)))
+}
+
 fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
     let hir::ExprKind::Binary(op, lhs, rhs) = e.kind else { return None };
+    if rhs.hir_id == value
+        && matches!(op.node, hir::BinOpKind::Le)
+        && matches!(lhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
+    {
+        return Some(false);
+    }
     if lhs.hir_id != value {
         return None;
     }

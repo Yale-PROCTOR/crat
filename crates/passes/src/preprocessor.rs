@@ -888,6 +888,21 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 }
             }
             ExprKind::Call(callee, args) => {
+                // C2Rust emits identity transmutes for bit operations on
+                // integer typedefs. Keep the type even for unsuffixed literals.
+                if let [arg] = &args[..]
+                    && let Some(call) = self.ast_to_hir.get_expr(expr_id, self.tcx)
+                    && let hir::ExprKind::Call(func, [value]) = call.kind
+                    && let types = self.tcx.typeck(call.hir_id.owner)
+                    && let ty::FnDef(def, _) = types.expr_ty(func).kind()
+                    && self.tcx.is_intrinsic(*def, sym::transmute)
+                    && let ty = types.expr_ty(call)
+                    && ty.is_integral()
+                    && types.expr_ty(value) == ty
+                {
+                    *expr = expr!("({}) as {ty}", pprust::expr_to_string(arg));
+                    return;
+                }
                 if let ExprKind::Path(_, path) = &callee.kind
                     && let [.., seg] = &path.segments[..]
                     && seg.ident.name == sym::transmute
@@ -2262,6 +2277,21 @@ pub unsafe extern "C" fn f() {
                 "PUBLIC.is_some()",
             ],
             &["EMPTY."],
+        );
+    }
+
+    #[test]
+    fn remove_identity_integer_transmute() {
+        run_test(
+            r#"
+            type Flags = u32;
+            pub unsafe fn update(flags: Flags) -> (Flags, i32) {
+                let bits = core::mem::transmute::<u32, Flags>(1);
+                (core::mem::transmute::<Flags, u32>(flags | bits),
+                 core::mem::transmute::<u32, i32>(flags))
+            }"#,
+            &["as u32", "transmute::<u32, i32>"],
+            &["transmute::<u32, Flags>", "transmute::<Flags, u32>"],
         );
     }
 
