@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
     self as hir, HirId,
     def::{DefKind, Res},
+    def_id::LocalDefId,
 };
 use rustc_middle::ty::{TyCtxt, TyKind};
 use thin_vec::ThinVec;
@@ -71,6 +72,8 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         ast_to_hir,
         uses: uses.0,
         sockets: FxHashSet::default(),
+        socket_returns: FxHashSet::default(),
+        stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
         end_bytes: FxHashSet::default(),
@@ -112,6 +115,8 @@ struct TransformVisitor<'tcx> {
     ast_to_hir: utils::ir::AstToHir,
     uses: FxHashMap<HirId, Vec<HirId>>,
     sockets: FxHashSet<HirId>,
+    socket_returns: FxHashSet<LocalDefId>,
+    stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
     end_bytes: FxHashSet<HirId>,
@@ -132,7 +137,6 @@ impl MutVisitor for TransformVisitor<'_> {
     fn visit_local(&mut self, local: &mut Local) {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
-            && let Some(uses) = self.uses.remove(&binding)
         {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
             if self.sockets.contains(&binding) {
@@ -140,6 +144,7 @@ impl MutVisitor for TransformVisitor<'_> {
             }
             if let TyKind::RawPtr(inner, _) = ty.kind()
                 && *inner == self.tcx.types.i8
+                && let Some(uses) = self.uses.remove(&binding)
                 && self.collect_end_byte(stmt, &uses)
             {
                 local.ty = Some(P(utils::ty!("i8")));
@@ -148,6 +153,7 @@ impl MutVisitor for TransformVisitor<'_> {
             }
             if let TyKind::Adt(adt, _) = ty.kind()
                 && utils::ir::is_option(adt.did(), self.tcx)
+                && let Some(uses) = self.uses.remove(&binding)
                 && let Some(name) = self.account_type(stmt, &uses)
             {
                 local.ty = Some(P(utils::ty!("Option<::nix::unistd::{name}>")));
@@ -188,10 +194,22 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         let old_current_fn_has_raw_deref = self.current_fn_has_raw_deref;
-        if let ItemKind::Fn(f) = &item.kind
+        if let ItemKind::Fn(f) = &mut item.kind
             && let Some(body) = &f.body
         {
             self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
+            if let Some(did) = self.ast_to_hir.global_map.get(&item.id) {
+                if self.socket_returns.contains(did) {
+                    f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
+                }
+                if let Some(&owned) = self.stream_params.get(did) {
+                    f.sig.decl.inputs[0].ty = P(if owned {
+                        utils::ty!("::std::net::TcpStream")
+                    } else {
+                        utils::ty!("&::std::net::TcpStream")
+                    });
+                }
+            }
         }
 
         mut_visit::walk_item(self, item);
@@ -220,6 +238,12 @@ impl MutVisitor for TransformVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(replacement) = self.replacements.remove(id)
+        {
+            *expr = replacement;
+            return;
+        }
+        if matches!(expr.kind, ExprKind::Ret(None))
+            && let Some(replacement) = self.early_stream_return(expr)
         {
             *expr = replacement;
             return;
@@ -411,8 +435,13 @@ impl MutVisitor for TransformVisitor<'_> {
                     }
                 }
                 "memset" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_memset(arg1, arg2, arg3) {
+                    // Slice fill returns (), while memset returns its destination.
+                    if let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
+                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
+                        && let [arg1, arg2, arg3] = args.as_slice()
+                        && let Some(e) = self.transform_memset(arg1, arg2, arg3)
+                    {
                         *expr = e;
                     }
                 }
@@ -633,12 +662,20 @@ impl TransformVisitor<'_> {
                 let input = self.c_number_input(args.first()?);
                 expr!("::proctor_libc::{name}({input})")
             }
-            "strcmp" | "strncmp" | "strcpy" | "strcat" | "strncat" | "strchr" | "strrchr"
-            | "strstr" => self.transform_string(name, args)?,
+            "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcpy" | "strcat"
+            | "strncat" | "strchr" | "strrchr" | "strstr" => self.transform_string(name, args)?,
             "memchr" => self.transform_memchr(&args[0], &args[1], &args[2])?,
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
             "perror" => return self.transform_perror(args.first()?),
+            "stat" => return self.stat_mode(args),
+            "htons" | "ntohs" | "htonl" | "ntohl" => {
+                let [arg] = args else { return None };
+                let ty = if name.ends_with('s') { "u16" } else { "u32" };
+                let value = pprust::expr_to_string(arg);
+                // Host-to-network and network-to-host are the same byte swap.
+                return Some(expr!("{ty}::to_be({value})"));
+            }
             "err" => self.transform_err(id, args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;

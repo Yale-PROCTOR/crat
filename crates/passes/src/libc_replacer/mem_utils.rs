@@ -105,6 +105,28 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     pub fn transform_memset(&mut self, s: &Expr, c: &Expr, n: &Expr) -> Option<Expr> {
+        if let ExprKind::AddrOf(_, Mutability::Mut, pointee) = &unwrap_cast_and_paren(s).kind
+            && let Some(value) = self
+                .ast_to_hir
+                .get_expr(utils::ast::unwrap_paren(pointee).id, self.tcx)
+            && super::local_id(value).is_some()
+            && let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value)
+            && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
+            && self.size_matches_type(n, ty, value.hir_id.owner.def_id)
+            && self.bytemuck_derives.require_type(
+                self.tcx,
+                &mut self.bytemuck_classifier,
+                ty,
+                BytemuckRequirement::Pod,
+            )
+        {
+            self.bytemuck = true;
+            return Some(utils::expr!(
+                "bytemuck::bytes_of_mut(&mut ({})).fill(({}) as u8)",
+                pprust::expr_to_string(pointee),
+                pprust::expr_to_string(c)
+            ));
+        }
         let ptr = self.array_of_ptr_or_offset(s)?;
         if self.current_fn_has_raw_deref
             && (!ptr.is_plain() || (!ptr.ty.is_numeric() && !is_i8_or_u8(ptr.ty, self.tcx)))

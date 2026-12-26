@@ -1,5 +1,39 @@
 use super::*;
 
+impl TransformVisitor<'_> {
+    // A local stat record can be populated from metadata if the program
+    // observes only its mode and never passes the record elsewhere.
+    pub(super) fn stat_mode(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+        let [path, dst] = args else { return None };
+        let dst = self.ast_to_hir.get_expr(unwrap_paren(dst).id, self.tcx)?;
+        let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
+        let binding = local_id(record)?;
+        let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
+        for &id in self.uses.get(&binding)? {
+            if id != record.hir_id
+                && !matches!(parent_expr(self.tcx, id)?.kind,
+                hir::ExprKind::Field(_, field) if field.as_str() == "st_mode")
+            {
+                return None;
+            }
+        }
+        let name = self.tcx.hir_name(binding);
+        let bytes = self.c_byte_slice(path)?;
+        Some(expr!(
+            r#"{{
+            let ___path = ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap();
+            match ::std::fs::metadata(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(___path.to_bytes())) {{
+                Ok(metadata) => {{
+                    {name}.st_mode = ::std::os::unix::fs::MetadataExt::mode(&metadata) as _;
+                    0
+                }}
+                Err(_) => -1,
+            }}
+        }}"#
+        ))
+    }
+}
+
 fn c_literal(mut e: &hir::Expr<'_>) -> Option<String> {
     loop {
         match e.kind {

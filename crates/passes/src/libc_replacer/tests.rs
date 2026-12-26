@@ -1044,6 +1044,136 @@ pub unsafe fn f(b: &mut [i8], n: usize) -> i32 {
 }
 
 #[test]
+fn accepted_stream_is_owned_by_worker_and_borrowed_by_helpers() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn accept(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+    fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
+    fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+    fn strlen(buf: *const i8) -> usize;
+    fn close(fd: i32) -> i32;
+}
+const MSG_PEEK: u32 = 2;
+unsafe fn handle(fd: i32) {
+    let buf = [65i8, 0];
+    echo(fd, &buf);
+    if buf[0] == 0 { return; }
+    close(fd);
+    return;
+}
+unsafe fn echo(sock: i32, s: &[i8]) {
+    let mut byte = 0i8;
+    if recv(sock, &raw mut byte as *mut _, 1, MSG_PEEK as i32) > 0 {
+        recv(sock, &raw mut byte as *mut _, 1, 0);
+        send(sock, &raw const byte as *const _, 1, 0);
+        send(sock, s.as_ptr() as *const _, strlen(s.as_ptr()), 0);
+    }
+}
+pub unsafe fn run() {
+    let s = socket(2, 1, 0);
+    if s == -1 { return; }
+    let client = accept(s, std::ptr::null_mut(), std::ptr::null_mut());
+    if client != -1 { std::thread::spawn(move || handle(client)); }
+}
+"#;
+    let res = run_test(
+        code,
+        &[
+            "handle(fd: ::std::net::TcpStream)",
+            "echo(sock: &::std::net::TcpStream",
+            "TcpStream::from(client.unwrap())",
+            "peek(",
+            "Read::read(",
+            "Write::write(",
+            "fd.shutdown(::std::net::Shutdown::Write)",
+            "drop(fd)",
+        ],
+        &[
+            "send(sock",
+            "recv(sock",
+            "strlen(s.",
+            "close(fd);",
+            "from_raw_parts",
+        ],
+    );
+    assert_eq!(res.code.matches("map_or(-1isize").count(), 1);
+    for other in [
+        code.replace("MSG_PEEK as i32", "123"),
+        code.replace("handle(client)", "{ handle(client); handle(client); }"),
+        format!("{code} pub unsafe fn caller() {{ handle(7); }}"),
+        code.replace("echo(fd, &buf);", "echo(fd, &buf); close(fd);"),
+    ] {
+        run_test(
+            &other,
+            &["send(sock", "accept(s,"],
+            &["::socket2::Socket", "TcpStream"],
+        );
+    }
+}
+
+#[test]
+fn ipv4_listener_returns_to_the_accept_loop() {
+    let code = r#"
+use std::ffi::c_void;
+#[repr(C)]
+struct in_addr { s_addr: u32 }
+#[repr(C)]
+struct sockaddr_in { sin_family: u16, sin_port: u16, sin_addr: in_addr, pad: [u8; 8] }
+extern "C" {
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32;
+    fn bind(fd: i32, addr: *const c_void, len: u32) -> i32;
+    fn listen(fd: i32, size: i32) -> i32;
+    fn getsockname(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+    fn accept(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+unsafe fn start(port: &mut u16) -> i32 {
+    let mut addr = sockaddr_in { sin_family: 2, sin_port: port.to_be(),
+        sin_addr: in_addr { s_addr: 0 }, pad: [0; 8] };
+    let server = socket(2, 1, 0);
+    if server == -1 { std::process::exit(1); }
+    if bind(server, &raw const addr as *const _, std::mem::size_of::<sockaddr_in>() as u32) < 0 { std::process::exit(1); }
+    if *port == 0 {
+        let mut n = std::mem::size_of::<sockaddr_in>() as u32;
+        if getsockname(server, &raw mut addr as *mut _, &raw mut n) == -1 { std::process::exit(1); }
+        *port = u16::from_be(addr.sin_port);
+    }
+    if listen(server, 5) < 0 { std::process::exit(1); }
+    return server;
+}
+pub unsafe fn run() {
+    let s = start(&mut 0);
+    let client = accept(s, std::ptr::null_mut(), std::ptr::null_mut());
+    if client != -1 { close(client); }
+}
+"#;
+    run_test(
+        code,
+        &[
+            "-> Option<::socket2::Socket>",
+            ".local_addr()",
+            "SocketAddrV4::new",
+            ".listen(5).is_err()",
+            ".accept_raw()",
+        ],
+        &["bind(server", "accept(s,", "getsockname(server"],
+    );
+    for change in [
+        "if *port == 0 { return -1; } return server;",
+        "if *port == 0 { return server; } -1",
+        "let ptr = start; return server;",
+    ] {
+        run_test(
+            &code.replace("return server;", change),
+            &["accept(s,", "bind(server,"],
+            &["::socket2::Socket"],
+        );
+    }
+}
+
+#[test]
 fn test_socket_listener_and_clients_change_ownership_together() {
     let server = r#"
 use std::ffi::c_void;
@@ -1160,18 +1290,112 @@ pub unsafe fn write(mut out: Option<Box<[i8]>>, n: i64) -> i32 {
 }
 
 #[test]
+fn memset_over_complete_pod_and_network_byte_order() {
+    let code = r#"
+#[repr(C)]
+struct Record { src: u16, dst: u16, addr: u32 }
+impl Copy for Record {}
+impl Clone for Record { fn clone(&self) -> Self { *self } }
+extern "C" {
+    fn memset(p: *mut core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void;
+    fn htons(port: u16) -> u16;
+    fn ntohs(port: u16) -> u16;
+    fn htonl(addr: u32) -> u32;
+    fn ntohl(addr: u32) -> u32;
+}
+pub unsafe fn fill(port: u16, addr: u32) -> (u16, u32) {
+    let mut record = Record { src: 1, dst: 2, addr: 3 };
+    memset(&raw mut record as *mut _, 0, std::mem::size_of::<Record>());
+    record.src = htons(port);
+    record.addr = htonl(addr);
+    (ntohs(record.src), ntohl(record.addr))
+}
+"#;
+    let res = run_test(
+        code,
+        &["bytes_of_mut(", "u16::to_be(port)", "u32::to_be(addr)"],
+        &["memset(&raw", "ntohs(record", "ntohl(record"],
+    );
+    assert!(res.bytemuck_derive);
+    run_test(
+        &code.replace(
+            "    memset(",
+            "    let dst: *mut core::ffi::c_void = memset(",
+        ),
+        &["memset(&raw"],
+        &["bytes_of_mut("],
+    );
+}
+
+#[test]
+fn stat_uses_metadata_only_for_mode_observers() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Info { st_mode: u32, st_size: i64 }
+extern "C" { fn stat(path: *const i8, out: *mut Info) -> i32; }
+pub unsafe fn mode(path: &[i8]) -> u32 {
+    let mut info = Info { st_mode: 0, st_size: 0 };
+    if stat(path.as_ptr(), &raw mut info) == -1 { return 0; }
+    info.st_mode
+}
+pub unsafe fn size(path: &[i8]) -> i64 {
+    let mut other = Info { st_mode: 0, st_size: 0 };
+    stat(path.as_ptr(), &mut other);
+    other.st_size
+}
+"#,
+        &[
+            "::std::fs::metadata(",
+            "info.st_mode =",
+            "stat(path.as_ptr(), &mut other)",
+        ],
+        &["stat(path.as_ptr(), &raw mut info)"],
+    );
+}
+
+#[test]
+fn case_insensitive_comparisons_use_signed_slices() {
+    run_test(
+        r#"
+extern "C" {
+    fn strcasecmp(a: *const i8, b: *const i8) -> i32;
+    fn strncasecmp(a: *const i8, b: *const i8, n: usize) -> i32;
+}
+pub unsafe fn compare(a: &[i8], b: &[i8], n: usize) -> bool {
+    strcasecmp(a.as_ptr(), b"get\0".as_ptr() as *const i8) == 0
+        && strncasecmp(a.as_ptr(), b.as_ptr(), n) == 0
+}
+"#,
+        &[
+            "::proctor_libc::strcasecmp(",
+            "::proctor_libc::strncasecmp(",
+            "(n) as usize",
+        ],
+        &["strcasecmp(a.as_ptr()", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn test_perror_constant_prefix() {
     run_test(
         r#"
 extern "C" { fn perror(prefix: *const i8); }
-pub unsafe fn report(dynamic: *const i8) {
+pub unsafe fn report(dynamic: *const i8, label: &[i8]) {
     perror(b"open\0unused".as_ptr() as *const i8);
     perror(b"\0" as *const u8 as *const i8);
     perror(dynamic);
+    perror(label.as_ptr());
 }
 "#,
-        &["last_os_error()", "\"open: \"", "\"\"", "perror(dynamic)"],
-        &["unused", "proctor_libc"],
+        &[
+            "last_os_error()",
+            "\"open: \"",
+            "\"\"",
+            "perror(dynamic)",
+            "from_bytes_until_nul",
+        ],
+        &["unused", "proctor_libc", "perror(label."],
     );
 }
 

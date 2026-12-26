@@ -97,15 +97,29 @@ impl super::TransformVisitor<'_> {
         Some((self.c_char_slice(fmt)?, values.join(", ")))
     }
 
-    pub(super) fn transform_perror(&self, arg: &Expr) -> Option<Expr> {
-        let mut prefix = String::from_utf8(self.constant_c_string(arg)?).ok()?;
-        if !prefix.is_empty() {
-            prefix.push_str(": ");
-        }
+    pub(super) fn transform_perror(&mut self, arg: &Expr) -> Option<Expr> {
+        let prefix = if let Some(bytes) = self.constant_c_string(arg) {
+            let mut text = String::from_utf8(bytes).ok()?;
+            if !text.is_empty() {
+                text.push_str(": ");
+            }
+            format!("{text:?}")
+        } else {
+            let bytes = self.c_byte_slice(arg)?;
+            format!(
+                r#"{{
+                let ___prefix = ::std::ffi::CStr::from_bytes_until_nul({bytes})
+                    .map(|s| s.to_bytes()).unwrap_or_default();
+                let mut ___text = ::std::string::String::from_utf8_lossy(___prefix).into_owned();
+                if !___text.is_empty() {{ ___text.push_str(": "); }}
+                ___text
+            }}"#
+            )
+        };
         Some(expr!(
             r#"{{
                 let ___error = ::std::io::Error::last_os_error().to_string();
-                eprintln!("{{}}{{}}", {prefix:?}, ___error.split(" (os error ").next().unwrap());
+                eprintln!("{{}}{{}}", {prefix}, ___error.split(" (os error ").next().unwrap());
             }}"#
         ))
     }

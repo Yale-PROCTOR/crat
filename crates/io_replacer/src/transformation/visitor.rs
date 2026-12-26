@@ -485,11 +485,6 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
             .unwrap_or_else(|| self.cstr_expr_fallback(e, &e_str))
     }
 
-    pub(super) fn cstr_to_str_expr(&self, e: &Expr) -> String {
-        let cstr = self.cstr_expr(e);
-        format!("{cstr}.to_str().unwrap()")
-    }
-
     fn cstr_expr_fallback(&self, e: &Expr, e_str: &str) -> String {
         match &utils::ast::unwrap_cast_and_paren(e).kind {
             ExprKind::AddrOf(_, _, pointee) => {

@@ -124,11 +124,12 @@ unsafe fn f(filename: &[libc::c_char]) {
         &[
             "std::ffi::CStr::from_bytes_until_nul",
             "bytemuck::cast_slice(&(filename))",
+            "OsStrExt>::from_bytes",
             "std::fs::File::open",
             "::proctor_libc::fgetc",
             "drop",
         ],
-        &["std::ffi::CStr::from_ptr", "fopen", "fclose"],
+        &["std::ffi::CStr::from_ptr", ".to_str()", "fopen", "fclose"],
     );
 }
 
@@ -137,7 +138,7 @@ fn test_fopen_u8_array_path() {
     run_test(
         r#"
 unsafe fn f() {
-    let filename = [b'a', 0];
+    let filename = [0xffu8, 0];
     let mut stream: *mut FILE = fopen(
         filename.as_ptr() as *const libc::c_char,
         b"w\0" as *const u8 as *const libc::c_char,
@@ -147,12 +148,14 @@ unsafe fn f() {
 }"#,
         &[
             "std::ffi::CStr::from_bytes_until_nul(&(filename))",
+            "OsStrExt>::from_bytes",
             "std::fs::File::create",
             "::proctor_libc::fputc",
             "drop",
         ],
         &[
             "std::ffi::CStr::from_ptr",
+            ".to_str()",
             "bytemuck::cast_slice",
             "fopen",
             "fclose",

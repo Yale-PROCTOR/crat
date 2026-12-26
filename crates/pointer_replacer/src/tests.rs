@@ -1107,6 +1107,15 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
     }
 }
 
+#[test]
+fn cstr_from_ptr_reads_the_whole_string() {
+    run_test(
+        "pub unsafe fn len(s: *const i8) -> usize { std::ffi::CStr::from_ptr(s).to_bytes().len() }",
+        &["s: &[i8]", "(s).as_ptr()"],
+        &[],
+    );
+}
+
 fn run_test_with_config(code: &str, config: &Config, includes: &[&str], excludes: &[&str]) {
     let (s, _) = rewrite_with_config(code, config);
     ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
@@ -10226,6 +10235,39 @@ pub unsafe fn foo(mut p: *mut i32) -> i32 {
     assert!(!s.contains("let mut q: *mut i32"), "{s}");
     assert!(s.contains("*((p).offset(q_idx) as *mut i32) = 3"), "{s}");
     assert!(s.contains("*((p).offset(q_idx) as *mut i32)"), "{s}");
+}
+
+#[test]
+fn array_cursor_keeps_a_nullable_index_across_a_direct_array_use() {
+    let code = r#"
+extern "C" { fn strlen(s: *const i8) -> usize; }
+unsafe fn length(s: *const i8) -> usize {
+    if s.is_null() { 0 } else { strlen(s) }
+}
+pub unsafe fn split(mut scan: bool) -> usize {
+    let mut bytes: [i8; 16] = [0; 16];
+    let mut suffix: *mut i8 = std::ptr::null_mut();
+    if scan {
+        suffix = bytes.as_mut_ptr();
+        while *suffix != 0 && *suffix != 47 {
+            suffix = suffix.offset(1);
+        }
+        if *suffix == 47 {
+            *suffix = 0;
+            suffix = suffix.offset(1);
+        }
+    }
+    strlen(bytes.as_ptr()) + length(suffix)
+}
+"#;
+    let (out, _) = rewrite_struct_arrays_then_array_local_then_pointer(code, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&out, ::utils::type_check).expect(&out);
+    assert!(out.contains("suffix_idx: Option<isize>"), "{out}");
+    assert!(out.contains("if suffix_idx.is_none()"), "{out}");
+    assert!(
+        !out.contains("from_raw_parts") && !out.contains(".as_mut().unwrap()"),
+        "{out}"
+    );
 }
 
 #[test]

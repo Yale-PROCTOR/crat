@@ -5,6 +5,9 @@ use super::*;
 #[derive(Default)]
 struct SocketEdits {
     bindings: Vec<HirId>,
+    returns: FxHashSet<LocalDefId>,
+    stream_params: FxHashMap<LocalDefId, bool>,
+    stream_calls: FxHashSet<HirId>,
     unused_stores: Vec<HirId>,
     replacements: Vec<(HirId, Expr)>,
 }
@@ -25,7 +28,7 @@ impl<'ast> Visitor<'ast> for Calls<'_, 'ast> {
     }
 }
 
-impl TransformVisitor<'_> {
+impl<'tcx> TransformVisitor<'tcx> {
     // A listener and the clients accepted from it must change together.
     // Keep file descriptors if any alias, operation or output escapes.
     pub(super) fn collect_sockets(&mut self, krate: &Crate) {
@@ -43,7 +46,13 @@ impl TransformVisitor<'_> {
             }
             let mut edits = SocketEdits::default();
             let bytemuck = self.bytemuck;
-            if self.socket_uses(call, &calls, &mut edits).is_none() {
+            if self.socket_uses(call, &calls, &mut edits).is_none()
+                || !edits.stream_params.keys().all(|&did| {
+                    direct_calls(self.tcx, did, None).is_some_and(|sites| {
+                        sites.iter().all(|site| edits.stream_calls.contains(site))
+                    })
+                })
+            {
                 self.bytemuck = bytemuck;
                 continue;
             }
@@ -54,6 +63,8 @@ impl TransformVisitor<'_> {
                 "::socket2::Socket::new_raw(({domain}).into(), ({kind}).into(), Some(({protocol}).into())).ok()"
             );
             self.sockets.extend(edits.bindings);
+            self.socket_returns.extend(edits.returns);
+            self.stream_params.extend(edits.stream_params);
             self.unused_socket_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
             self.replacements.insert(id, open);
@@ -93,11 +104,24 @@ impl TransformVisitor<'_> {
             edits.replacements.push((init.hir_id, expr!("None")));
         }
         edits.bindings.push(binding);
-        for id in self.uses.get(&binding)?.clone() {
+        let uses = self.uses.get(&binding)?.clone();
+        for &id in &uses {
             if Some(id) == assigned {
                 continue;
             }
             let parent = parent_expr(tcx, id)?;
+            if let hir::ExprKind::Ret(Some(value)) = parent.kind
+                && value.hir_id == id
+            {
+                let did = id.owner.def_id;
+                if !edits.returns.insert(did) {
+                    return None;
+                }
+                for call in direct_calls(tcx, did, Some(parent.hir_id))? {
+                    self.socket_uses(tcx.hir_expect_expr(call), calls, edits)?;
+                }
+                continue;
+            }
             if let Some(test) = error_test(parent, id) {
                 let method = if test { "is_none" } else { "is_some" };
                 edits
@@ -110,6 +134,22 @@ impl TransformVisitor<'_> {
                 return None;
             }
             let call_id = parent.hir_id;
+            if foreign_name(tcx, source).is_some_and(|s| s.as_str() == "accept")
+                && foreign_name(tcx, parent).is_none()
+            {
+                // The worker consumes this stream. Other uses are limited to
+                // the assignment and testing whether accept succeeded.
+                for &other in &uses {
+                    if other != id && Some(other) != assigned {
+                        error_test(parent_expr(tcx, other)?, other)?;
+                    }
+                }
+                self.stream_call(parent, true, calls, edits)?;
+                edits
+                    .replacements
+                    .push((id, expr!("::std::net::TcpStream::from({name}.unwrap())")));
+                continue;
+            }
             let [_, args @ ..] = *calls.get(&call_id)? else { return None };
             let socket = format!("{name}.as_ref().unwrap()");
             let operation = match (foreign_name(tcx, parent)?.as_str(), args) {
@@ -140,6 +180,42 @@ impl TransformVisitor<'_> {
                     self.socket_option(level, opt, val, len)?
                 }
                 ("bind", [addr, len]) => self.bind_address(addr, len)?,
+                ("getsockname", [addr, len]) => {
+                    let (record, ty) = self.ipv4_record(addr, true)?;
+                    let name = tcx.hir_name(record);
+                    let ExprKind::AddrOf(_, _, loc) = &unwrap_cast_and_paren(len).kind else {
+                        return None;
+                    };
+                    let id = local_id(self.ast_to_hir.get_expr(unwrap_paren(loc).id, tcx)?)?;
+                    let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id) else { return None };
+                    let mut init = stmt.init?;
+                    while let hir::ExprKind::Cast(inner, _) = init.kind {
+                        init = inner;
+                    }
+                    let hir::ExprKind::Call(f, []) = init.kind else { return None };
+                    let typeck = tcx.typeck(id.owner);
+                    let TyKind::FnDef(def, substs) = typeck.expr_ty(f).kind() else { return None };
+                    if !tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *def)
+                        || substs.type_at(0) != ty
+                        || self.uses.get(&id)?.len() != 1
+                    {
+                        return None;
+                    }
+                    edits.replacements.push((
+                        call_id,
+                        expr!(
+                            "match {socket}.local_addr().ok().and_then(|a| a.as_socket_ipv4()) {{
+                            Some(___local) => {{
+                                {name}.sin_port = ___local.port().to_be();
+                                {name}.sin_addr.s_addr = u32::from_ne_bytes(___local.ip().octets());
+                                0
+                            }}
+                            None => -1,
+                        }}"
+                        ),
+                    ));
+                    continue;
+                }
                 ("listen", [backlog]) => format!("listen({})", pprust::expr_to_string(backlog)),
                 ("send", [buf, len, flags]) => {
                     let buf = self.c_byte_slice(buf)?;
@@ -160,6 +236,154 @@ impl TransformVisitor<'_> {
                 .push((check.hir_id, expr!("{socket}.{operation}.{test}()")));
         }
         Some(())
+    }
+
+    // A worker takes ownership of the accepted stream. Follow its first
+    // argument through helpers that borrow it, checking every call site.
+    fn stream_call(
+        &mut self,
+        call: &hir::Expr<'_>,
+        owned: bool,
+        calls: &FxHashMap<HirId, &[P<Expr>]>,
+        edits: &mut SocketEdits,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let hir::ExprKind::Call(func, _) = call.kind else { return None };
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
+        let Res::Def(DefKind::Fn, def) = path.res else { return None };
+        let did = def.as_local()?;
+        if tcx.is_foreign_item(def) {
+            return None;
+        }
+        edits.stream_calls.insert(call.hir_id);
+        if let Some(prev) = edits.stream_params.insert(did, owned) {
+            return (prev == owned).then_some(());
+        }
+        let param = tcx.hir_body_owned_by(did).params.first()?;
+        let hir::PatKind::Binding(_, binding, name, _) = param.pat.kind else { return None };
+        if tcx.typeck(did).node_type(binding) != tcx.types.i32 {
+            return None;
+        }
+        let uses = self.uses.get(&binding)?.clone();
+        let mut closed = false;
+        for &id in &uses {
+            let parent = parent_expr(tcx, id)?;
+            let hir::ExprKind::Call(_, [arg, ..]) = parent.kind else { return None };
+            if arg.hir_id != id {
+                return None;
+            }
+            let Some(operation) = foreign_name(tcx, parent) else {
+                self.stream_call(parent, false, calls, edits)?;
+                if owned {
+                    edits.replacements.push((id, expr!("&{name}")));
+                }
+                continue;
+            };
+            let replacement = match operation.as_str() {
+                "close" if owned && Some(&id) == uses.last() => {
+                    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(parent.hir_id) else {
+                        return None;
+                    };
+                    if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
+                        return None;
+                    }
+                    closed = true;
+                    expr!("drop({name})")
+                }
+                "send" | "recv" => {
+                    let stream = if owned {
+                        format!("&{name}")
+                    } else {
+                        name.to_string()
+                    };
+                    self.stream_io(
+                        parent.hir_id,
+                        &stream,
+                        operation.as_str(),
+                        calls.get(&parent.hir_id)?,
+                    )?
+                }
+                _ => return None,
+            };
+            edits.replacements.push((parent.hir_id, replacement));
+        }
+        (!owned || closed).then_some(())
+    }
+
+    // On an early return RAII closes a socket that C left open. With unread
+    // input this can reset the connection before pending writes reach the peer.
+    pub(super) fn early_stream_return(&self, expr: &Expr) -> Option<Expr> {
+        let tcx = self.tcx;
+        let ret = self.ast_to_hir.get_expr(expr.id, tcx)?;
+        let owner = tcx.hir_enclosing_body_owner(ret.hir_id);
+        if self.stream_params.get(&owner) != Some(&true) {
+            return None;
+        }
+        let param = tcx.hir_body_owned_by(owner).params.first()?;
+        let hir::PatKind::Binding(_, id, name, _) = param.pat.kind else { return None };
+        let close = tcx.hir_expect_expr(*self.uses.get(&id)?.last()?);
+        (ret.span.lo() < close.span.lo())
+            .then(|| expr!("{{ let _ = {name}.shutdown(::std::net::Shutdown::Write); return; }}"))
+    }
+
+    fn stream_io(&mut self, call: HirId, stream: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let [_, buf, len, flags] = args else { return None };
+        let flags = self
+            .ast_to_hir
+            .get_expr(unwrap_cast_and_paren(flags).id, self.tcx)?;
+        let peek = match flags.kind {
+            hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0) => false,
+            hir::ExprKind::Path(hir::QPath::Resolved(_, path))
+                if op == "recv"
+                    && matches!(path.res, Res::Def(DefKind::Const, def) if self.tcx.item_name(def).as_str() == "MSG_PEEK") =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        let bytes = if let ExprKind::AddrOf(_, m, value) = &unwrap_cast_and_paren(buf).kind {
+            let hir = self.ast_to_hir.get_expr(unwrap_paren(value).id, self.tcx)?;
+            let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
+            if ty != self.tcx.types.i8 && ty != self.tcx.types.u8 {
+                return None;
+            }
+            let value = pprust::expr_to_string(value);
+            self.bytemuck = true;
+            if op == "send" {
+                format!("bytemuck::bytes_of(&({value}))")
+            } else if m.is_mut() {
+                format!("bytemuck::bytes_of_mut(&mut ({value}))")
+            } else {
+                return None;
+            }
+        } else if op == "send" {
+            self.c_byte_slice(buf)?
+        } else {
+            self.c_byte_slice_mut(buf)?
+        };
+        let len = if let ExprKind::Call(_, args) = &unwrap_paren(len).kind
+            && let [s] = args.as_slice()
+            && let Some(call) = self.ast_to_hir.get_expr(unwrap_paren(len).id, self.tcx)
+            && foreign_name(self.tcx, call).is_some_and(|n| n.as_str() == "strlen")
+        {
+            pprust::expr_to_string(&self.transform_strlen(s))
+        } else {
+            pprust::expr_to_string(len)
+        };
+        let io = if op == "send" {
+            format!("::std::io::Write::write(&mut &*({stream}), &({bytes})[..{len}])")
+        } else if peek {
+            format!("({stream}).peek(&mut ({bytes})[..{len}])")
+        } else {
+            format!("::std::io::Read::read(&mut &*({stream}), &mut ({bytes})[..{len}])")
+        };
+        if let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call)
+            && matches!(stmt.kind, hir::StmtKind::Semi(_))
+        {
+            Some(expr!("{{ let _ = {io}; }}"))
+        } else {
+            Some(expr!("{io}.map_or(-1isize, |n| n as isize)"))
+        }
     }
 
     fn discard_output(&self, arg: &Expr, edits: &mut SocketEdits) -> Option<()> {
@@ -200,7 +424,31 @@ impl TransformVisitor<'_> {
         Some(())
     }
 
+    fn ipv4_record(&self, addr: &Expr, write: bool) -> Option<(HirId, rustc_middle::ty::Ty<'tcx>)> {
+        let ExprKind::AddrOf(_, mutability, loc) = &unwrap_cast_and_paren(addr).kind else {
+            return None;
+        };
+        if write && !mutability.is_mut() {
+            return None;
+        }
+        let id = local_id(self.ast_to_hir.get_expr(unwrap_paren(loc).id, self.tcx)?)?;
+        let ty = self.tcx.typeck(id.owner).node_type(id);
+        let TyKind::Adt(adt, _) = ty.kind() else { return None };
+        (self.tcx.item_name(adt.did()).as_str() == "sockaddr_in").then_some((id, ty))
+    }
+
     fn bind_address(&self, addr: &Expr, len: &Expr) -> Option<String> {
+        if let Some((id, ty)) = self.ipv4_record(addr, false) {
+            if !self.size_matches_type(len, ty, id.owner.def_id) {
+                return None;
+            }
+            let name = self.tcx.hir_name(id);
+            return Some(format!(
+                "bind(&::std::net::SocketAddrV4::new(
+                ::std::net::Ipv4Addr::from({name}.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be({name}.sin_port)).into())"
+            ));
+        }
         let method = |arg: &Expr, name: &str| {
             let expr = self
                 .ast_to_hir
@@ -254,7 +502,15 @@ fn negative_one(e: &hir::Expr<'_>) -> bool {
 
 fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
     let hir::ExprKind::Binary(op, lhs, rhs) = e.kind else { return None };
-    if lhs.hir_id != value || !negative_one(rhs) {
+    if lhs.hir_id != value {
+        return None;
+    }
+    if matches!(op.node, hir::BinOpKind::Lt)
+        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
+    {
+        return Some(true);
+    }
+    if !negative_one(rhs) {
         return None;
     }
     match op.node {
@@ -262,4 +518,59 @@ fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
         hir::BinOpKind::Ne => Some(false),
         _ => None,
     }
+}
+
+// Follow a changed signature only across direct calls. A second return
+// path or a function-pointer use must keep the descriptor ABI intact.
+fn direct_calls(tcx: TyCtxt<'_>, did: LocalDefId, ret: Option<HirId>) -> Option<Vec<HirId>> {
+    if let Some(ret) = ret
+        && let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(did).value.kind
+        && let Some(tail) = block.expr
+        && tail.hir_id != ret
+    {
+        return None;
+    }
+    struct Find {
+        did: LocalDefId,
+        ret: Option<HirId>,
+        paths: Vec<HirId>,
+        other_return: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Find {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
+                && path.res == Res::Def(DefKind::Fn, self.did.to_def_id())
+            {
+                self.paths.push(expr.hir_id);
+            }
+            if self.ret.is_some()
+                && self.did == expr.hir_id.owner.def_id
+                && Some(expr.hir_id) != self.ret
+                && matches!(expr.kind, hir::ExprKind::Ret(_))
+            {
+                self.other_return = true;
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut find = Find {
+        did,
+        ret,
+        paths: vec![],
+        other_return: false,
+    };
+    for owner in tcx.hir_body_owners() {
+        hir::intravisit::Visitor::visit_body(&mut find, tcx.hir_body_owned_by(owner));
+    }
+    if find.other_return || find.paths.is_empty() {
+        return None;
+    }
+    find.paths
+        .into_iter()
+        .map(|id| {
+            let call = parent_expr(tcx, id)?;
+            let hir::ExprKind::Call(func, _) = call.kind else { return None };
+            (func.hir_id == id).then_some(call.hir_id)
+        })
+        .collect()
 }

@@ -336,6 +336,8 @@ use utils::{
     ty,
 };
 
+mod thread;
+
 pub fn preprocess(tcx: TyCtxt<'_>) -> String {
     let mut expanded_ast = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut expanded_ast, tcx);
@@ -409,6 +411,7 @@ pub fn preprocess(tcx: TyCtxt<'_>) -> String {
             .contains(def_id)
     });
     let mut visitor = AstVisitor {
+        thread_workers: thread::workers(tcx, &visitor.ctx),
         tcx,
         ast_to_hir,
         lets_to_remove,
@@ -504,6 +507,7 @@ fn replace_inline_extern_fns(items: &mut ThinVec<P<Item>>) {
 }
 
 struct AstVisitor<'tcx> {
+    thread_workers: FxHashMap<HirId, LocalDefId>,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: AstToHir,
     lets_to_remove: FxHashSet<HirId>,
@@ -523,6 +527,13 @@ struct AstVisitor<'tcx> {
 impl mut_visit::MutVisitor for AstVisitor<'_> {
     fn visit_item(&mut self, item: &mut Item) {
         mut_visit::walk_item(self, item);
+
+        if let ItemKind::Fn(func) = &mut item.kind
+            && let Some(id) = self.ast_to_hir.global_map.get(&item.id)
+            && self.thread_workers.values().any(|worker| worker == id)
+        {
+            thread::rewrite_worker(func);
+        }
 
         // Replace *const i8 string literal statics with [i8; N] arrays
         if let ItemKind::Static(box ref mut static_item) = item.kind
@@ -846,6 +857,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     }
                 }
                 let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
+                if self.thread_workers.contains_key(&hir_expr.hir_id) {
+                    *expr = thread::spawn(args);
+                    return;
+                }
                 let mut indices: Vec<ArgIdx> = vec![];
                 if let Some(if_args) = self.call_to_if_args.get(&hir_expr.hir_id) {
                     indices.extend(if_args);
@@ -1394,6 +1409,8 @@ struct LhsFreshLet {
 
 #[derive(Default)]
 struct HirCtx {
+    thread_creates: Vec<HirId>,
+    function_uses: FxHashMap<LocalDefId, usize>,
     call_to_args: FxHashMap<HirId, Vec<(Span, Vec<BoundOccurrence>)>>,
     call_to_nested_args: FxHashMap<HirId, Vec<ArgIdx>>,
     call_to_if_args: FxHashMap<HirId, Vec<ArgIdx>>,
@@ -1551,6 +1568,13 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
             hir::ExprKind::Call(callee, args) => {
                 if let hir::ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
                     && let Res::Def(DefKind::Fn, def_id) = path.res
+                    && self.tcx.item_name(def_id).as_str() == "pthread_create"
+                    && self.tcx.is_foreign_item(def_id)
+                {
+                    self.ctx.thread_creates.push(expr.hir_id);
+                }
+                if let hir::ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
+                    && let Res::Def(DefKind::Fn, def_id) = path.res
                     && utils::file::api_list::is_def_id_api(def_id, self.tcx)
                 {
                     let mut if_args = vec![];
@@ -1573,6 +1597,11 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 self.ctx.call_to_args.insert(expr.hir_id, args);
             }
             hir::ExprKind::Path(QPath::Resolved(_, path)) => {
+                if let Res::Def(DefKind::Fn, def) = path.res
+                    && let Some(id) = def.as_local()
+                {
+                    *self.ctx.function_uses.entry(id).or_default() += 1;
+                }
                 if let Res::Local(hir_id) = path.res {
                     let typeck = self.tcx.typeck(expr.hir_id.owner.def_id);
                     let ty = typeck.expr_ty(expr);
@@ -1728,6 +1757,59 @@ mod tests {
             assert!(
                 !s.contains(exclude),
                 "Expected not to find `{exclude}` in:\n{s}"
+            );
+        }
+    }
+
+    const THREAD: &str = r#"
+        use core::{ffi::c_void, mem::transmute};
+        type Entry = unsafe extern "C" fn(*mut c_void);
+        extern "C" {
+            fn pthread_create(handle: *mut usize, attrs: *const u8,
+                entry: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+                arg: *mut c_void) -> i32;
+        }
+        unsafe extern "C" fn consume(raw: *mut c_void) {
+            let mut value: i32 = raw as i64 as i32;
+            value += 1;
+        }
+        unsafe fn start(input: i32) -> i32 {
+            let mut handle = 0;
+            let result = pthread_create(&mut handle, 0 as *const u8,
+                transmute::<*mut c_void, _>(transmute::<Option<Entry>, *mut c_void>(
+                    Some(consume as Entry))), input as i64 as *mut c_void);
+            result
+        }
+    "#;
+
+    #[test]
+    fn spawn_thread_with_integer_argument() {
+        run_test(
+            THREAD,
+            &[
+                "fn consume(mut value: i32)",
+                "spawn(move ||",
+                "consume(input)",
+                "raw_os_error()",
+            ],
+            &["raw as i64", "pthread_create(&mut"],
+        );
+    }
+
+    #[test]
+    fn keep_threads_with_extra_uses_or_lossy_casts() {
+        for (before, after) in [
+            ("0 as *const u8", "&1u8"),
+            ("let result =", "let _also = consume; let result ="),
+            ("value += 1", "let _ptr = raw; value += 1"),
+            ("result\n", "result + handle as i32\n"),
+            ("input as i64", "input as i8"),
+            ("raw as i64", "raw as i16"),
+        ] {
+            run_test(
+                &THREAD.replace(before, after),
+                &["pthread_create(&mut", "fn consume(raw:"],
+                &["spawn(move"],
             );
         }
     }

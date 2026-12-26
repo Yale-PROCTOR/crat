@@ -426,7 +426,19 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
         // the liveness check below cannot pass either.
         let has_multi_mut = mut_source_vars.len() >= 2;
         let has_mixed = !mut_source_vars.is_empty() && has_any_imm;
-        if !has_multi_mut && !has_mixed {
+        // A nullable cursor can also conflict with direct uses of its backing
+        // array even when it is the only named pointer into that array.
+        let array = &body.local_decls[base_local];
+        let nullable_cursor = matches!(array.ty.kind(), ty::Array(..))
+            && array.mutability.is_mut()
+            && members.iter().any(|&slot| {
+                local_mut_roots.contains(&provenance.slot_table().slot_infos[slot].root)
+                    && provenance
+                        .provenance()
+                        .unique_base(&PfgNode::Slot(slot))
+                        .is_none()
+            });
+        if !has_multi_mut && !has_mixed && !nullable_cursor {
             continue;
         }
         // simultaneous-liveness gate: require at least one MIR location where the
@@ -442,7 +454,8 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
                 return true;
             }
             if live_mut_count >= 1 {
-                return local_imm_roots.iter().any(|l| live.contains(*l));
+                return (nullable_cursor && live.contains(base_local))
+                    || local_imm_roots.iter().any(|l| live.contains(*l));
             }
             false
         });

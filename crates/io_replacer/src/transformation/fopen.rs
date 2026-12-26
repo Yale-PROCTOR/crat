@@ -44,9 +44,15 @@ impl TransformVisitor<'_, '_, '_> {
     }
 
     fn make_open_expr(&self, open_mode: OpenMode, path: &Expr, mode: &Expr) -> Expr {
+        let pathname = || {
+            let cstr = self.cstr_expr(path);
+            format!(
+                "<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes({cstr}.to_bytes())"
+            )
+        };
         match open_mode {
             OpenMode::Read(plus) => {
-                let path_str = self.cstr_to_str_expr(path);
+                let path_str = pathname();
                 if plus {
                     expr!(
                         "std::fs::OpenOptions::new()
@@ -61,7 +67,7 @@ impl TransformVisitor<'_, '_, '_> {
                 }
             }
             OpenMode::Write(plus) => {
-                let path_str = self.cstr_to_str_expr(path);
+                let path_str = pathname();
                 if plus {
                     expr!(
                         "std::fs::OpenOptions::new()
@@ -78,7 +84,7 @@ impl TransformVisitor<'_, '_, '_> {
                 }
             }
             OpenMode::Append(plus) => {
-                let path_str = self.cstr_to_str_expr(path);
+                let path_str = pathname();
                 if plus {
                     expr!(
                         "std::fs::OpenOptions::new()
@@ -149,7 +155,8 @@ impl OpenMode {
 
 pub(super) static FOPEN: &str = r#"
 pub(crate) unsafe fn rs_fopen(pathname: *const i8, mode: *const i8) -> Option<std::fs::File> {
-    let pathname = std::ffi::CStr::from_ptr(pathname as _).to_str().unwrap();
+    let pathname = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+        std::ffi::CStr::from_ptr(pathname as _).to_bytes());
     let mode = std::ffi::CStr::from_ptr(mode as _).to_str().unwrap();
     let (prefix, suffix) = mode.split_at(1);
     match prefix {

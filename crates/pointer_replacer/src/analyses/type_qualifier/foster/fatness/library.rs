@@ -22,6 +22,16 @@ pub fn library_call<'tcx>(
     database: &mut BooleanSystem<Fatness>,
     tcx: TyCtxt<'tcx>,
 ) {
+    if tcx.item_name(callee).as_str() == "from_ptr"
+        && let [arg] = args
+        && let Some(adt) = destination.ty(local_decls, tcx).ty.peel_refs().ty_adt_def()
+        && tcx.is_lang_item(adt.did(), rustc_hir::LangItem::CStr)
+        && let Some(place) = arg.node.place()
+        && let Some(var) = place_vars(&place, local_decls, locals, struct_fields).next()
+    {
+        database.bottom(var);
+        return;
+    }
     let def_path = tcx.def_path(callee);
     // if it is a library call in core::ptr
     if def_path

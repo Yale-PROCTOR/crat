@@ -77,6 +77,7 @@ struct BindingRewrite {
     base_path: BasePath,
     base_index_name: Option<String>,
     base_is_raw_ptr: bool,
+    nullable_array_cursor: bool,
     nullable: bool,
     ptr_ty: String,
     ptr_mut: bool,
@@ -1243,6 +1244,14 @@ fn add_group_to_plan(context: &mut GroupPlanContext<'_, '_>, group: &RewriteGrou
                 base_path: base_path.clone(),
                 base_index_name: base_index_name.clone(),
                 base_is_raw_ptr,
+                nullable_array_cursor: nullable
+                    && matches!(
+                        context.body.local_decls[group.base_local].ty.kind(),
+                        ty::Array(..)
+                    )
+                    && context.body.local_decls[group.base_local]
+                        .mutability
+                        .is_mut(),
                 nullable,
                 ptr_ty,
                 ptr_mut: mutability.is_mut(),
@@ -1796,6 +1805,7 @@ fn collect_binding_use_summaries_for_names_for_test(
                     },
                     base_index_name: None,
                     base_is_raw_ptr: true,
+                    nullable_array_cursor: false,
                     nullable: false,
                     ptr_ty: "*mut i32".to_string(),
                     ptr_mut: true,
@@ -3414,6 +3424,10 @@ fn base_offset_expr_for_index(rewrite: &BindingRewrite, index_expr: &str) -> Str
         rewrite.base_index_name.as_deref(),
         index_expr,
     );
+    if rewrite.nullable_array_cursor && rewrite.ptr_mut {
+        let base = format!("({}).as_mut_ptr()", rewrite.base_name);
+        return base_offset_expr_for_parts(&base, true, &offset);
+    }
     base_offset_expr_for_parts(&rewrite.base_name, rewrite.base_is_raw_ptr, &offset)
 }
 
@@ -3471,6 +3485,17 @@ fn pointer_value_expr(rewrite: &BindingRewrite) -> Expr {
         } else {
             "std::ptr::null()"
         };
+        if rewrite.nullable_array_cursor {
+            // Keep both branches visible to the later slice rewrite.
+            return utils::expr!(
+                "if {}.is_none() {{ {} as {} }} else {{ {} as {} }}",
+                rewrite.index_name,
+                null_fn,
+                rewrite.ptr_ty,
+                base_offset_expr_for_index(rewrite, &idx_read_expr(rewrite)),
+                rewrite.ptr_ty,
+            );
+        }
         utils::expr!(
             "{}.map_or({} as {}, |idx| ({}) as {})",
             rewrite.index_name,

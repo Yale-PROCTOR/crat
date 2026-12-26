@@ -165,7 +165,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let [first, second, rest @ ..] = args else { return None };
         let n = rest.first().map(|e| pprust::expr_to_string(e));
         match name {
-            "strcmp" | "strncmp" => {
+            "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" => {
                 let left = self.c_char_slice(first)?;
                 let right = self.c_char_slice(second)?;
                 let count = n.map_or_else(String::new, |n| format!(", ({n}) as usize"));
