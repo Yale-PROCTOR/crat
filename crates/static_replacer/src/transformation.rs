@@ -8,11 +8,13 @@ use rustc_hir::{
     def_id::LocalDefId,
     intravisit,
 };
+use rustc_infer::infer::TyCtxtInferExt;
 use rustc_middle::{
     hir::nested_filter,
     ty::{self, Ty, TyCtxt},
 };
 use rustc_span::{Symbol, sym};
+use rustc_trait_selection::traits::type_known_to_meet_bound_modulo_regions;
 use utils::{expr, item};
 
 use crate::return_escape;
@@ -36,38 +38,51 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     let mut immutables = FxHashSet::default();
     let mut cells = FxHashSet::default();
     let mut refcells = FxHashSet::default();
+    let mut mutating_calls = FxHashSet::default();
     for (def_id, exprs) in visitor.statics {
         if exprs.is_empty() || returned_statics.contains(&def_id) {
             continue;
         }
+        let ty = tcx.type_of(def_id).instantiate_identity();
+        let env = ty::TypingEnv::post_analysis(tcx, def_id);
         if exprs.iter().all(|(_, mutated)| !*mutated) {
-            immutables.insert(def_id);
-        } else if exprs.iter().all(|(e, _)| {
-            !matches!(
-                e.kind,
-                hir::ExprKind::AddrOf(_, _, _) | hir::ExprKind::MethodCall(_, _, _, _)
-            )
-        }) {
+            let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(env);
+            if let Some(sync) = tcx.lang_items().sync_trait()
+                && type_known_to_meet_bound_modulo_regions(&infcx, param_env, ty, sync)
+            {
+                immutables.insert(def_id);
+            }
+        } else if exprs.iter().all(|(e, _)| match e.kind {
+            hir::ExprKind::AddrOf(..) | hir::ExprKind::MethodCall(..) => false,
+            hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, _) => {
+                !matches!(lhs.kind, hir::ExprKind::Field(..))
+            }
+            _ => true,
+        }) && tcx.type_is_copy_modulo_regions(env, ty)
+        {
             cells.insert(def_id);
         } else {
             refcells.insert(def_id);
+            for (expr, mutated) in exprs {
+                if mutated {
+                    mutating_calls.extend(enclosing_calls(tcx, expr.hir_id).map(|id| (id, def_id)));
+                }
+            }
         }
     }
 
     if !cells.is_empty() || !refcells.is_empty() {
-        krate.attrs.extend([
-            utils::ast::make_inner_attribute(sym::feature, sym::never_type, tcx),
-            utils::ast::make_inner_attribute(
-                sym::feature,
-                Symbol::intern("thread_local_internals"),
-                tcx,
-            ),
-            utils::ast::make_inner_attribute(
-                sym::feature,
-                Symbol::intern("as_array_of_cells"),
-                tcx,
-            ),
-        ]);
+        for feature in [
+            sym::never_type,
+            Symbol::intern("thread_local_internals"),
+            Symbol::intern("as_array_of_cells"),
+        ] {
+            if !tcx.features().enabled(feature) {
+                krate
+                    .attrs
+                    .push(utils::ast::make_inner_attribute(sym::feature, feature, tcx));
+            }
+        }
     }
 
     let mut visitor = AstVisitor {
@@ -76,6 +91,7 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
         immutables,
         cells,
         refcells,
+        mutating_calls,
         borrows: FxHashMap::default(),
     };
     visitor.visit_crate(&mut krate);
@@ -89,26 +105,44 @@ struct AstVisitor<'tcx> {
     immutables: FxHashSet<LocalDefId>,
     cells: FxHashSet<LocalDefId>,
     refcells: FxHashSet<LocalDefId>,
-    borrows: FxHashMap<Symbol, bool>,
+    mutating_calls: FxHashSet<(HirId, LocalDefId)>,
+    borrows: FxHashMap<LocalDefId, Borrow>,
+}
+
+struct Borrow {
+    path: String,
+    binding: String,
+    mutable: bool,
 }
 
 impl<'tcx> AstVisitor<'tcx> {
+    fn borrow_static(&mut self, id: LocalDefId, path: &Expr, mutable: bool) -> &str {
+        let name = self.tcx.item_name(id.to_def_id());
+        let mut binding = format!("{name}_ref");
+        if self.borrows.values().any(|b| b.binding == binding) {
+            binding = format!("{name}_{}_ref", id.local_def_index.as_u32());
+        }
+        let borrow = self.borrows.entry(id).or_insert_with(|| Borrow {
+            path: pprust::expr_to_string(path),
+            binding,
+            mutable: false,
+        });
+        borrow.mutable |= mutable;
+        &borrow.binding
+    }
+
     fn introduce_borrow(&mut self, expr: &mut Expr) {
-        for (x, is_mut) in self.borrows.drain() {
-            let method = if is_mut {
+        for (_, borrow) in self.borrows.drain() {
+            let path = borrow.path;
+            let binding = borrow.binding;
+            let method = if borrow.mutable {
                 "with_borrow_mut"
             } else {
                 "with_borrow"
             };
             let e = pprust::expr_to_string(expr);
-            *expr = expr!("{x}.{method}(|{x}_ref| {e})");
+            *expr = expr!("{path}.{method}(|{binding}| {e})");
         }
-    }
-
-    fn has_only_new_shared_borrows(&self, had_previous_borrows: bool) -> bool {
-        !had_previous_borrows
-            && !self.borrows.is_empty()
-            && self.borrows.values().all(|is_mut| !*is_mut)
     }
 
     fn hir_expr_type_contains_ref_or_raw_ptr(&self, expr: &hir::Expr<'_>) -> bool {
@@ -138,24 +172,20 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         {
             if self.immutables.contains(def_id) {
                 static_item.mutability = Mutability::Not;
-            } else if self.cells.contains(def_id) {
+            } else if self.cells.contains(def_id) || self.refcells.contains(def_id) {
+                let cell = if self.cells.contains(def_id) {
+                    "Cell"
+                } else {
+                    "RefCell"
+                };
+                let visibility = pprust::vis_to_string(&item.vis);
                 let name = static_item.ident.name;
                 let ty = pprust::ty_to_string(&static_item.ty);
                 let init = pprust::expr_to_string(static_item.expr.as_ref().unwrap());
                 *item = item!(
                     "thread_local! {{
-                        static {name}: std::cell::Cell<{ty}> =
-                            const {{ std::cell::Cell::new({init}) }};
-                    }}"
-                );
-            } else if self.refcells.contains(def_id) {
-                let name = static_item.ident.name;
-                let ty = pprust::ty_to_string(&static_item.ty);
-                let init = pprust::expr_to_string(static_item.expr.as_ref().unwrap());
-                *item = item!(
-                    "thread_local! {{
-                        static {name}: std::cell::RefCell<{ty}> =
-                            const {{ std::cell::RefCell::new({init}) }};
+                        {visibility} static {name}: std::cell::{cell}<{ty}> =
+                            const {{ std::cell::{cell}::new({init}) }};
                     }}"
                 );
             }
@@ -172,14 +202,23 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 if let Some(def_id) = get_static_from_hir_expr(hir_expr)
                     && let Some((ctx, is_mut)) = find_context(hir_expr, self.tcx)
                 {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) && !is_mut {
-                        *expr = expr!("{x}.get()");
-                    } else if self.refcells.contains(&def_id)
-                        && matches!(ctx.kind, hir::ExprKind::Path(..))
+                    if self.cells.contains(&def_id)
+                        && !is_mut
+                        && !matches!(ctx.kind, hir::ExprKind::Index(..))
                     {
-                        *self.borrows.entry(x).or_default() |= is_mut;
-                        *expr = expr!("*{x}_ref");
+                        let path = pprust::expr_to_string(expr);
+                        *expr = expr!("{path}.get()");
+                    } else if self.refcells.contains(&def_id) {
+                        let parent = self.get_hir_parent(hir_expr.hir_id);
+                        let binding = self.borrow_static(def_id, expr, is_mut);
+                        if matches!(parent, hir::Node::Expr(e)
+                            if matches!(e.kind, hir::ExprKind::Field(base, _) | hir::ExprKind::Index(base, ..)
+                                if base.hir_id == hir_expr.hir_id))
+                        {
+                            *expr = expr!("{binding}");
+                        } else {
+                            *expr = expr!("*{binding}");
+                        }
                     }
                 }
             }
@@ -188,51 +227,31 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     panic!("{hir_expr:?}");
                 };
                 if let Some(def_id) = get_static_from_hir_expr(hir_base)
-                    && let Some((_, is_mut)) = find_context(hir_expr, self.tcx)
+                    && self.cells.contains(&def_id)
+                    && let Some((_, false)) = find_context(hir_expr, self.tcx)
                 {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) && !is_mut {
-                        let idx = pprust::expr_to_string(idx);
-                        *expr = expr!("{x}.with(|__v| __v.as_array_of_cells()[{idx}].get())");
-                    } else if self.refcells.contains(&def_id) {
-                        *self.borrows.entry(x).or_default() |= is_mut;
-                        **base = expr!("{x}_ref");
-                    }
-                }
-            }
-            ExprKind::Field(e, _) => {
-                let hir::ExprKind::Field(hir_base, _) = &hir_expr.kind else {
-                    panic!("{hir_expr:?}");
-                };
-                if let Some(def_id) = get_static_from_hir_expr(hir_base)
-                    && self.refcells.contains(&def_id)
-                    && let Some((_, is_mut)) = find_context(hir_expr, self.tcx)
-                {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    *self.borrows.entry(x).or_default() |= is_mut;
-                    **e = expr!("{x}_ref");
+                    let path = pprust::expr_to_string(base);
+                    let idx = pprust::expr_to_string(idx);
+                    *expr = expr!("{path}.with(|__v| __v.as_array_of_cells()[{idx}].get())");
                 }
             }
             ExprKind::Assign(lhs, rhs, _) => {
                 let hir::ExprKind::Assign(hir_lhs, _, _) = &hir_expr.kind else {
                     panic!("{hir_expr:?}");
                 };
-                if let Some(def_id) = get_static_from_hir_expr(hir_lhs) {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) {
-                        let rhs = pprust::expr_to_string(rhs);
-                        *expr = expr!("{x}.set({rhs})");
-                    } else if self.refcells.contains(&def_id) {
-                        *self.borrows.entry(x).or_default() |= true;
-                        **lhs = expr!("*{x}_ref");
-                    }
+                if let Some(def_id) = get_static_from_hir_expr(hir_lhs)
+                    && self.cells.contains(&def_id)
+                {
+                    let x = pprust::expr_to_string(lhs);
+                    let rhs = pprust::expr_to_string(rhs);
+                    *expr = expr!("{x}.set({rhs})");
                 } else if let hir::ExprKind::Index(hir_base, _, _) = hir_lhs.kind
                     && let Some(def_id) = get_static_from_hir_expr(hir_base)
                     && self.cells.contains(&def_id)
                 {
-                    let x = self.tcx.item_name(def_id.to_def_id());
                     let rhs = pprust::expr_to_string(rhs);
-                    let ExprKind::Index(_, idx, _) = &lhs.kind else { panic!("{lhs:?}") };
+                    let ExprKind::Index(base, idx, _) = &lhs.kind else { panic!("{lhs:?}") };
+                    let x = pprust::expr_to_string(base);
                     let idx = pprust::expr_to_string(idx);
                     *expr = expr!("{x}.with(|__v| __v.as_array_of_cells()[{idx}].set({rhs}))");
                 }
@@ -253,22 +272,19 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     AssignOpKind::ShlAssign => "<<",
                     AssignOpKind::ShrAssign => ">>",
                 };
-                if let Some(def_id) = get_static_from_hir_expr(hir_lhs) {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    if self.cells.contains(&def_id) {
-                        let rhs = pprust::expr_to_string(rhs);
-                        *expr = expr!("{x}.set({x}.get() {op} ({rhs}))");
-                    } else if self.refcells.contains(&def_id) {
-                        *self.borrows.entry(x).or_default() |= true;
-                        **lhs = expr!("*{x}_ref");
-                    }
+                if let Some(def_id) = get_static_from_hir_expr(hir_lhs)
+                    && self.cells.contains(&def_id)
+                {
+                    let x = pprust::expr_to_string(lhs);
+                    let rhs = pprust::expr_to_string(rhs);
+                    *expr = expr!("{x}.set({x}.get() {op} ({rhs}))");
                 } else if let hir::ExprKind::Index(hir_base, _, _) = hir_lhs.kind
                     && let Some(def_id) = get_static_from_hir_expr(hir_base)
                     && self.cells.contains(&def_id)
                 {
-                    let x = self.tcx.item_name(def_id.to_def_id());
                     let rhs = pprust::expr_to_string(rhs);
-                    let ExprKind::Index(_, idx, _) = &lhs.kind else { panic!("{lhs:?}") };
+                    let ExprKind::Index(base, idx, _) = &lhs.kind else { panic!("{lhs:?}") };
+                    let x = pprust::expr_to_string(base);
                     let idx = pprust::expr_to_string(idx);
                     *expr = expr!(
                         "{x}.with(|__v| {{
@@ -283,34 +299,14 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     panic!("{hir_expr:?}");
                 };
                 if let Some(def_id) = get_static_from_hir_expr(hir_e)
-                    && self.refcells.contains(&def_id)
+                    && let Some(borrow) = self.borrows.get(&def_id)
                 {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    *self.borrows.entry(x).or_default() |= mutability.is_mut();
+                    let binding = &borrow.binding;
                     *expr = match (kind, mutability) {
-                        (BorrowKind::Ref, _) => expr!("{x}_ref"),
-                        (BorrowKind::Raw, Mutability::Not) => expr!("({x}_ref as *const _)"),
-                        (BorrowKind::Raw, Mutability::Mut) => expr!("({x}_ref as *mut _)"),
+                        (BorrowKind::Ref, _) => expr!("{binding}"),
+                        (BorrowKind::Raw, Mutability::Not) => expr!("({binding} as *const _)"),
+                        (BorrowKind::Raw, Mutability::Mut) => expr!("({binding} as *mut _)"),
                     };
-                }
-            }
-            ExprKind::MethodCall(call) => {
-                let hir::ExprKind::MethodCall(_, hir_receiver, _, _) = &hir_expr.kind else {
-                    panic!("{hir_expr:?}");
-                };
-                if let Some(def_id) = get_static_from_hir_expr(hir_receiver)
-                    && self.refcells.contains(&def_id)
-                    && let name = call.seg.ident.name.as_str()
-                    && (name == "as_mut_ptr"
-                        || name == "as_ptr"
-                        || name == "as_mut"
-                        || name == "take"
-                        || name == "copy_from_slice"
-                        || name == "fill")
-                {
-                    let x = self.tcx.item_name(def_id.to_def_id());
-                    *self.borrows.entry(x).or_default() |= true;
-                    *expr = expr!("{x}_ref.{name}()");
                 }
             }
             ExprKind::Call(box callee, args) => {
@@ -351,13 +347,24 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             _ => {}
         }
 
+        // A pending borrow from an earlier sibling must enclose both expressions.
+        if had_previous_borrows || self.borrows.is_empty() {
+            return;
+        }
         match self.get_hir_parent(hir_expr.hir_id) {
             hir::Node::Expr(e) => {
-                if self.has_only_new_shared_borrows(had_previous_borrows)
+                if self.borrows.values().all(|borrow| !borrow.mutable)
                     && match e.kind {
                         hir::ExprKind::Call(_, args) => {
+                            // A later mutable argument must share the borrow with earlier reads.
                             args.iter().any(|arg| arg.hir_id == hir_expr.hir_id)
+                                && !enclosing_calls(self.tcx, hir_expr.hir_id).any(|call| {
+                                    self.borrows
+                                        .keys()
+                                        .any(|&id| self.mutating_calls.contains(&(call, id)))
+                                })
                         }
+                        hir::ExprKind::Match(scrutinee, ..) => scrutinee.hir_id == hir_expr.hir_id,
                         _ => false,
                     }
                     && !self.hir_expr_type_contains_ref_or_raw_ptr(hir_expr)
@@ -418,6 +425,16 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
     }
 }
 
+fn enclosing_calls(tcx: TyCtxt<'_>, expr: HirId) -> impl Iterator<Item = HirId> {
+    tcx.hir_parent_iter(expr)
+        .map_while(|(_, node)| match node {
+            hir::Node::Expr(e) => Some(e),
+            _ => None,
+        })
+        .filter(|e| matches!(e.kind, hir::ExprKind::Call(..)))
+        .map(|e| e.hir_id)
+}
+
 fn ty_contains_ref_or_raw_ptr(ty: Ty<'_>) -> bool {
     match ty.kind() {
         ty::Ref(..) | ty::RawPtr(..) => true,
@@ -450,21 +467,25 @@ fn find_context<'a, 'tcx>(
                 hir::ExprKind::MethodCall(method, receiver, _, _) => {
                     if receiver.hir_id == expr.hir_id {
                         let method = method.ident.name.as_str();
+                        let owner = receiver.hir_id.owner;
+                        let typeck = tcx.typeck(owner);
+                        if typeck.expr_ty(receiver).is_raw_ptr()
+                            && typeck.expr_adjustments(receiver).is_empty()
+                        {
+                            break;
+                        }
                         match method {
-                            "as_ref" | "as_mut" | "as_mut_ptr" | "copy_from_slice" | "fill"
-                            | "take" => {
+                            "as_mut" | "as_mut_ptr" | "copy_from_slice" | "fill" | "take" => {
                                 expr = parent;
                                 mutated = true;
                             }
-                            "as_ptr" | "offset" => {
+                            "as_ptr" | "as_ref" => {
                                 expr = parent;
                             }
                             "is_null" | "is_none" | "is_some" | "unwrap" | "expect" => {}
                             _ if method.starts_with("wrapping_") => {}
                             _ => {
                                 // A method taking a copy by value only reads the static.
-                                let owner = receiver.hir_id.owner;
-                                let typeck = tcx.typeck(owner);
                                 if !typeck.expr_adjustments(receiver).is_empty()
                                     || !tcx.type_is_copy_modulo_regions(
                                         ty::TypingEnv::post_analysis(tcx, owner),
@@ -479,9 +500,10 @@ fn find_context<'a, 'tcx>(
                     break;
                 }
                 hir::ExprKind::DropTemps(..) => {}
-                hir::ExprKind::Field(..) | hir::ExprKind::Index(..) => {
+                hir::ExprKind::Field(..) => {
                     expr = parent;
                 }
+                hir::ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => expr = parent,
                 hir::ExprKind::AddrOf(_, mutability, _) => {
                     mutated |= mutability.is_mut();
                     expr = parent;
@@ -523,7 +545,10 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         if let Some(def_id) = get_static_from_hir_expr(expr)
             && let Some(uses) = self.statics.get_mut(&def_id)
         {
-            if let Some(context) = find_context(expr, self.tcx) {
+            if !self.tcx.hir_is_inside_const_context(expr.hir_id)
+                && let Some(context) = find_context(expr, self.tcx)
+                && !return_escape::borrow_stored_outside_statement(context.0, self.tcx)
+            {
                 uses.push(context);
             } else {
                 self.statics.remove(&def_id);
@@ -557,6 +582,231 @@ static mut X: u32 = 0;
 unsafe fn f() -> u32 { X }
 "#;
         run_test(code, &["static X"], &["static mut"]);
+    }
+
+    #[test]
+    fn test_only_sync_statics_become_immutable() {
+        let code = r#"
+struct Table(*const u8);
+unsafe impl Sync for Table {}
+static mut PTRS: [*const u8; 1] = [std::ptr::null()];
+static mut TABLE: Table = Table(std::ptr::null());
+unsafe fn f() -> bool { PTRS[0].is_null() && TABLE.0.is_null() }
+"#;
+        run_test(
+            code,
+            &["static mut PTRS:", "static TABLE:"],
+            &["thread_local!"],
+        );
+    }
+
+    #[test]
+    fn test_static_initializer_keeps_referenced_storage() {
+        let code = r#"
+static mut DATA: [u8; 4] = [0; 4];
+static mut BASE: *mut u8 = unsafe { DATA.as_mut_ptr() };
+unsafe fn f(i: usize) {
+    DATA[i] = 1;
+    BASE = DATA.as_mut_ptr();
+}
+"#;
+        run_test(
+            code,
+            &["static mut DATA:", "BASE.set("],
+            &["static mut BASE:"],
+        );
+    }
+
+    #[test]
+    fn test_stored_cursor_keeps_its_buffer_but_not_the_index() {
+        let code = r#"
+mod slice_cursor {
+    pub struct SliceCursorMut<'a>(pub &'a mut [u8]);
+    impl<'a> SliceCursorMut<'a> {
+        pub fn new(x: &'a mut [u8]) -> Self { Self(x) }
+    }
+}
+use slice_cursor::SliceCursorMut;
+static mut BUF: [u8; 8] = [0; 8];
+static mut POS: usize = 0;
+unsafe fn f(pos: usize) {
+    POS = pos;
+    let mut cursor = SliceCursorMut::new(&mut BUF);
+    cursor = SliceCursorMut::new(&mut (&mut BUF)[POS..]);
+    cursor.0[0] = 1;
+}
+"#;
+        run_test(
+            code,
+            &["static mut BUF:", "POS.get()"],
+            &["static mut POS:", "from_raw_parts"],
+        );
+    }
+
+    #[test]
+    fn test_stored_slice_keeps_its_source() {
+        let code = r#"
+static mut INPUT: *mut u8 = std::ptr::null_mut();
+unsafe fn f() -> usize {
+    let files: &mut [*mut u8];
+    files = std::slice::from_mut(&mut INPUT);
+    files.len()
+}
+"#;
+        run_test(code, &["static mut INPUT:"], &["with_borrow"]);
+    }
+
+    #[test]
+    fn test_existing_features_and_qualified_statics() {
+        let code = r#"
+#![feature(never_type, thread_local_internals, as_array_of_cells)]
+mod globals {
+    pub static mut ERR: i32 = 0;
+    pub(crate) static mut COUNT: i32 = 0;
+}
+use globals::ERR as FLAG;
+unsafe fn f() {
+    crate::globals::ERR = 1;
+    FLAG += 1;
+    touch(&mut globals::COUNT);
+    globals::COUNT = crate::globals::ERR;
+}
+fn touch(_: &mut i32) {}
+"#;
+        run_test(
+            code,
+            &[
+                "pub static ERR:",
+                "pub(crate) static COUNT:",
+                "crate::globals::ERR.set(",
+                "FLAG.set(",
+                "FLAG.get()",
+                "globals::COUNT.with_borrow_mut(",
+                "crate::globals::ERR.get()",
+            ],
+            &[
+                "static mut",
+                "#![feature(never_type)]",
+                "#![feature(thread_local_internals)]",
+                "#![feature(as_array_of_cells)]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_raw_pointer_methods_read_the_stored_pointer() {
+        let code = r#"
+static mut P: *mut u8 = std::ptr::null_mut();
+unsafe fn f(p: *mut u8) {
+    P = p;
+    P = P.offset(1);
+    let _x: Option<&u8> = P.as_ref();
+    let _y: Option<&mut u8> = P.as_mut();
+}
+"#;
+        run_test(
+            code,
+            &["P.get().offset(1)", "P.get().as_ref()", "P.get().as_mut()"],
+            &["static mut", "RefCell"],
+        );
+    }
+
+    #[test]
+    fn test_mutated_fields_use_borrowed_storage() {
+        let code = r#"
+struct User { uid: u32, gid: u32 }
+static mut USER: User = User { uid: 0, gid: 0 };
+unsafe fn f(uid: u32) -> u32 {
+    USER.uid = uid;
+    USER.gid = USER.uid;
+    USER.gid
+}
+"#;
+        run_test(
+            code,
+            &[
+                "RefCell<User>",
+                "USER_ref.uid = uid",
+                "USER_ref.gid = USER_ref.uid",
+            ],
+            &["static mut", "USER.get()"],
+        );
+    }
+
+    #[test]
+    fn test_call_shares_borrow_across_read_and_mutable_arguments() {
+        let code = r#"
+struct State { fd: i32, attr: i32 }
+static mut STATE: State = State { fd: 0, attr: 0 };
+unsafe fn f() {
+    update(STATE.fd, &raw mut STATE.attr);
+    update(i32::from(STATE.fd), &mut STATE.attr);
+}
+fn update(_: i32, _: *mut i32) {}
+"#;
+        run_test(
+            code,
+            &[
+                "STATE.with_borrow_mut(",
+                "update(STATE_ref.fd, &raw mut STATE_ref.attr)",
+                "update(i32::from(STATE_ref.fd), &mut STATE_ref.attr)",
+            ],
+            &["static mut", "STATE.with_borrow("],
+        );
+    }
+
+    #[test]
+    fn test_borrow_in_call_survives_sibling_block() {
+        let code = r#"
+static mut SIZE: i32 = 0;
+unsafe fn f() {
+    update(&raw mut SIZE, { let n = 42; n });
+}
+fn update(_: *mut i32, _: i32) {}
+"#;
+        run_test(
+            code,
+            &["SIZE.with_borrow_mut(", "update((SIZE_ref as *mut _)"],
+            &["static mut"],
+        );
+    }
+
+    #[test]
+    fn test_distinct_qualified_borrows_and_method_arguments() {
+        let code = r#"
+mod a { pub static mut BUF: [u8; 4] = [0; 4]; }
+mod b { pub static mut BUF: [u8; 4] = [0; 4]; }
+unsafe fn f() {
+    b::BUF.fill(42);
+    a::BUF.copy_from_slice(&b::BUF);
+}
+"#;
+        run_test(
+            code,
+            &[
+                "a::BUF.with_borrow_mut(",
+                "b::BUF.with_borrow(",
+                ".fill(42)",
+                ".copy_from_slice(",
+            ],
+            &["static mut"],
+        );
+    }
+
+    #[test]
+    fn test_borrow_does_not_leak_from_match_scrutinee_into_arm() {
+        let code = r#"
+static mut FLAG: i32 = 0;
+unsafe fn f() {
+    let _p = &raw mut FLAG;
+    match FLAG {
+        0 => { hit(); return; }
+        _ => {}
+    }
+}
+fn hit() {}
+"#;
+        run_test(code, &["match FLAG.with_borrow("], &["static mut"]);
     }
 
     #[test]

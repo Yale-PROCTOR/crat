@@ -1,5 +1,5 @@
 use rustc_hash::FxHashSet;
-use rustc_hir::def::DefKind;
+use rustc_hir::{self as hir, def::DefKind};
 use rustc_middle::{
     mir::{
         Const, ConstOperand, ConstValue, Operand, Place, RETURN_PLACE, Rvalue, Statement,
@@ -11,6 +11,39 @@ use rustc_middle::{
 use rustc_span::def_id::LocalDefId;
 
 type StaticSources = Vec<FxHashSet<LocalDefId>>;
+
+// A slice or cursor stored by a statement cannot borrow from a with_borrow
+// closure that ends at the statement. Follow only the base of a projection.
+pub(crate) fn borrow_stored_outside_statement<'tcx>(
+    mut expr: &hir::Expr<'tcx>,
+    tcx: TyCtxt<'tcx>,
+) -> bool {
+    use hir::ExprKind;
+    if !matches!(expr.kind, ExprKind::AddrOf(..) | ExprKind::MethodCall(..)) {
+        return false;
+    }
+    let typeck = tcx.typeck(expr.hir_id.owner);
+    let has_lifetime = |expr| {
+        typeck
+            .expr_ty_adjusted(expr)
+            .walk()
+            .any(|arg| arg.as_region().is_some())
+    };
+    for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
+        let hir::Node::Expr(parent) = node else {
+            return matches!(node, hir::Node::LetStmt(_)) && has_lifetime(expr);
+        };
+        match parent.kind {
+            ExprKind::Assign(_, rhs, _) if rhs.hir_id == expr.hir_id => return has_lifetime(expr),
+            ExprKind::AddrOf(..) | ExprKind::DropTemps(..) | ExprKind::Field(..) => {}
+            ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => {}
+            ExprKind::Call(..) | ExprKind::MethodCall(..) if has_lifetime(parent) => {}
+            _ => return false,
+        }
+        expr = parent;
+    }
+    false
+}
 
 pub(crate) fn statics_returned_by_non_raw_address(tcx: TyCtxt<'_>) -> FxHashSet<LocalDefId> {
     let mut result = FxHashSet::default();
