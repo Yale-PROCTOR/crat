@@ -829,11 +829,20 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 if self.rewrite_borrowed_raw_param_field_base(base, hir_base) {
                     return;
                 }
-                if matches!(
-                    self.expr_ctx(hir_expr),
-                    ExprCtx::ImmediatelyAddrTaken | ExprCtx::AddrTaken(_)
-                ) {
-                    return;
+                // A shared reborrow of the whole struct prevents a simultaneous
+                // mutable borrow of another field. Project first for &(*p).field.
+                match self.expr_ctx(hir_expr) {
+                    ExprCtx::ImmediatelyAddrTaken
+                        if matches!(
+                            parent_expr(self.tcx, hir_expr.hir_id).map(|e| e.kind),
+                            Some(hir::ExprKind::AddrOf(
+                                hir::BorrowKind::Ref,
+                                Mutability::Not,
+                                _
+                            ))
+                        ) => {}
+                    ExprCtx::ImmediatelyAddrTaken | ExprCtx::AddrTaken(_) => return,
+                    _ => {}
                 }
                 self.simplify_promoted_ref_field_base(base, hir_base);
             }
@@ -1069,26 +1078,37 @@ impl MutVisitor for TransformVisitor<'_, '_> {
 
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
 
-                // The box initializer already supplied an empty vector. A
-                // raw field write can now use ordinary assignment.
+                // A boxed allocation already has a default value. Initialize
+                // the whole object or one of its empty vectors by assignment.
                 if let [dst, value] = hargs
                     && let ty::FnDef(did, _) = typeck.expr_ty(func).kind()
                     && self
                         .tcx
                         .is_diagnostic_item(rustc_span::sym::ptr_write, *did)
-                    && let hir::ExprKind::AddrOf(_, _, field) = dst.kind
-                    && let hir::ExprKind::Field(base, _) = field.kind
-                    && let Some(owner) = hir_direct_raw_deref_local_id(base)
-                    && self.effective_ptr_kind(owner) == Some(PtrKind::Box)
-                    && let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(owner)
-                    && let Some(init) = local.init
-                    && hir_supports_scalar_box_allocator_root(self.tcx, typeck.expr_ty(base), init)
-                    && let ty::Adt(adt, _) = typeck.expr_ty(value).kind()
-                    && self.tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did())
-                    && let ExprKind::AddrOf(_, _, place) = &args[0].kind
                 {
-                    expr.kind = ExprKind::Assign(place.clone(), args[1].clone(), expr.span);
-                    return;
+                    let (owner, place) = if let hir::ExprKind::AddrOf(_, _, field) = dst.kind
+                        && let hir::ExprKind::Field(base, _) = field.kind
+                        && let ty::Adt(adt, _) = typeck.expr_ty(value).kind()
+                        && self.tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did())
+                        && let ExprKind::AddrOf(_, _, place) = &args[0].kind
+                    {
+                        (hir_direct_raw_deref_local_id(base), Some(place.clone()))
+                    } else {
+                        (hir_unwrapped_local_id(dst), None)
+                    };
+                    if let Some(owner) = owner
+                        && self.effective_ptr_kind(owner) == Some(PtrKind::Box)
+                        && let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(owner)
+                        && let Some(init) = local.init
+                        && let ty::RawPtr(inner, _) = typeck.node_type(owner).kind()
+                        && (place.is_some() || *inner == typeck.expr_ty(value))
+                        && hir_supports_scalar_box_allocator_root(self.tcx, *inner, init)
+                    {
+                        let place = place
+                            .unwrap_or_else(|| P(utils::expr!("*{}", self.tcx.hir_name(owner))));
+                        expr.kind = ExprKind::Assign(place, args[1].clone(), expr.span);
+                        return;
+                    }
                 }
                 if let Some(free_rewrite) = self.rewrite_direct_free_call(hir_expr, &args[..]) {
                     *expr = free_rewrite;
@@ -2276,10 +2296,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         for &did in &rust_program.functions {
             if !is_c_exposed_fn(visitor.tcx, did, &config.c_exposed_fns) {
                 visitor.infer_shared_receivers(did);
+                visitor.infer_field_slice_return(did);
             }
         }
         for &did in &rust_program.functions {
-            visitor.try_consuming_cleanup(did);
+            visitor.try_consuming_cleanup(did, &config.c_exposed_fns);
         }
         visitor.infer_byte_slice_arrays(rust_program);
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
@@ -3832,14 +3853,97 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
     }
 
-    // A cleanup function can take ownership when every caller hands off a
-    // fresh box after borrowing it. Keep the call and its side effects.
-    fn try_consuming_cleanup(&mut self, did: LocalDefId) -> Option<()> {
+    // Return the view of a borrowed field with the lifetime of the struct
+    // parameter, even if another argument also becomes a slice.
+    fn infer_field_slice_return(&mut self, did: LocalDefId) -> Option<()> {
         let tcx = self.tcx;
         let sig = self.sig_decs.data.get(&did)?;
-        if sig.signature_locked || !matches!(&sig.input_decs[..], [Some(PtrKind::Ref(true))]) {
+        if sig.signature_locked || sig.output_dec != Some(PtrKind::Raw(false)) {
             return None;
         }
+        let tail = last_fn_expr(tcx, did)?;
+        let result = match tail.kind {
+            hir::ExprKind::Ret(Some(e)) => e,
+            _ => tail,
+        };
+        let hir::ExprKind::MethodCall(method, slice, [], _) = result.kind else { return None };
+        let hir::ExprKind::Index(base, _, _) = slice.kind else { return None };
+        let typeck = tcx.typeck(did);
+        if method.ident.as_str() != "as_ptr" || !typeck.expr_ty(slice).is_slice() {
+            return None;
+        }
+        let field = if let Some(local) = hir_unwrapped_local_id(base) {
+            let hir::Node::LetStmt(binding) = tcx.parent_hir_node(local) else { return None };
+            let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, field) = binding.init?.kind else {
+                return None;
+            };
+            field
+        } else {
+            base
+        };
+        let hir::ExprKind::Field(owner, _) = field.kind else { return None };
+        let param = hir_direct_raw_deref_local_id(owner)?;
+        let (_, index) = param_index_for_binding(tcx, param)?;
+        if !matches!(sig.input_decs[index], Some(PtrKind::Ref(_))) {
+            return None;
+        }
+        struct Returns(usize);
+        impl<'tcx> Visitor<'tcx> for Returns {
+            fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+                self.0 += usize::from(matches!(e.kind, hir::ExprKind::Ret(_)));
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut returns = Returns(0);
+        returns.visit_body(tcx.hir_body_owned_by(did));
+        if returns.0 != usize::from(tail.hir_id != result.hir_id) {
+            return None;
+        }
+        for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
+            let call = parent_expr(tcx, path)?;
+            if hir_called_local_fn(tcx, call) != Some(did) {
+                return None;
+            }
+            match tcx.parent_hir_node(call.hir_id) {
+                hir::Node::Stmt(s) if matches!(s.kind, hir::StmtKind::Semi(_)) => {}
+                hir::Node::Expr(e)
+                    if matches!(e.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) => {}
+                _ => return None,
+            }
+        }
+        let sig = self.sig_decs.data.get_mut(&did)?;
+        let lifetime = *sig.input_lifetimes[index].get_or_insert_with(|| Symbol::intern("buffer"));
+        let before = sig.output_dec;
+        sig.set_output_dec(Some(PtrKind::Slice(false)));
+        sig.output_lifetime = Some(lifetime);
+        self.diagnostics.record(
+            DecisionSubject::Return { did },
+            DecisionStage::ReturnInference,
+            before,
+            sig.output_dec,
+            DecisionReason::ReturnBorrowLifetimePlan,
+            None,
+        );
+        Some(())
+    }
+
+    // A cleanup function can take ownership when every caller hands off a
+    // fresh box after borrowing it. Keep the call and its side effects.
+    fn try_consuming_cleanup(
+        &mut self,
+        did: LocalDefId,
+        exposed: &FxHashSet<String>,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let sig = self.sig_decs.data.get(&did)?;
+        if sig.signature_locked || is_c_exposed_fn(tcx, did, exposed) {
+            return None;
+        }
+        let param_kind = match &sig.input_decs[..] {
+            [Some(PtrKind::Ref(true))] => PtrKind::Box,
+            [Some(PtrKind::OptRef(true))] => PtrKind::OptBox,
+            _ => return None,
+        };
         let param = callee_input_param_binding(tcx, did, 0)?;
         let ty = tcx.typeck(did).node_type(param);
         if !ty.is_raw_ptr() || !raw_pointer_pointee_is_local_struct(tcx, ty) {
@@ -3854,18 +3958,59 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return None;
         }
 
-        let mut owners = FxHashMap::default();
+        let mut sources = FxHashMap::default();
+        let mut forwarded = FxHashSet::default();
         for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
             let call = parent_expr(tcx, path)?;
             let hir::ExprKind::Call(func, [arg]) = call.kind else { return None };
             let owner = hir_unwrapped_local_id(arg)?;
             let hir::Node::LetStmt(binding) = tcx.parent_hir_node(owner) else { return None };
             let init = binding.init?;
-            let kind = self.forced_local_callee_output_kind(init)?;
-            if func.hir_id != path
-                || tcx.typeck(owner.owner).expr_ty(init) != ty
-                || !matches!(kind, PtrKind::Box | PtrKind::OptBox)
-                || !self.owned_until_cleanup(owner, did, kind)
+            if func.hir_id != path || tcx.typeck(owner.owner).expr_ty(init) != ty {
+                return None;
+            }
+            sources.insert(owner, init);
+            // Constructors sometimes free an intermediate owner on an error
+            // path and hand it to the caller on success.
+            let caller = owner.owner.def_id;
+            if let Some(tail) = last_fn_expr(tcx, caller)
+                && let hir::ExprKind::Ret(Some(value)) = tail.kind
+                && hir_unwrapped_local_id(value) == Some(owner)
+                && tcx.typeck(caller).expr_ty(value) == ty
+                && !self.sig_decs.data.get(&caller)?.signature_locked
+                && !is_c_exposed_fn(tcx, caller, exposed)
+                && let Some(kind @ (PtrKind::Box | PtrKind::OptBox)) =
+                    self.forced_local_callee_output_kind(init)
+                && let ty::RawPtr(inner, _) = ty.kind()
+            {
+                let mut kinds = self.ptr_kinds.clone();
+                kinds.insert(owner, kind);
+                if !fn_tail_returns_unsupported_box_binding(
+                    tcx,
+                    &self.sig_decs,
+                    &kinds,
+                    caller,
+                    PtrKind::OptBox,
+                    *inner,
+                ) {
+                    forwarded.insert(caller);
+                }
+            }
+        }
+        let mut owners = FxHashMap::default();
+        for (owner, init) in sources {
+            let kind = if forwarded.contains(&hir_called_local_fn(tcx, init)?) {
+                PtrKind::OptBox
+            } else {
+                self.forced_local_callee_output_kind(init)?
+            };
+            if !matches!(kind, PtrKind::Box | PtrKind::OptBox)
+                || !self.owned_until_cleanup(
+                    owner,
+                    did,
+                    kind,
+                    forwarded.contains(&owner.owner.def_id),
+                )
             {
                 return None;
             }
@@ -3874,11 +4019,24 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         if owners.is_empty() {
             return None;
         }
+        for caller in forwarded {
+            let sig = self.sig_decs.data.get_mut(&caller)?;
+            let before = sig.output_dec;
+            sig.set_output_dec(Some(PtrKind::OptBox));
+            self.diagnostics.record(
+                DecisionSubject::Return { did: caller },
+                DecisionStage::ReturnInference,
+                before,
+                sig.output_dec,
+                DecisionReason::ConsumingCleanup,
+                None,
+            );
+        }
         self.sig_decs
             .data
             .get_mut(&did)?
-            .set_input_dec(0, Some(PtrKind::Box));
-        owners.insert(param, PtrKind::Box);
+            .set_input_dec(0, Some(param_kind));
+        owners.insert(param, param_kind);
         for (local, kind) in owners {
             self.raw_bridge_bindings.remove(&local);
             self.set_ownership_binding(local, kind, DecisionReason::ConsumingCleanup);
@@ -3921,7 +4079,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
     // A cleanup ends the current allocation's lifetime, even when other
     // objects are cleaned up later or this binding is initialized again.
-    fn owned_until_cleanup(&self, owner: HirId, cleanup: LocalDefId, kind: PtrKind) -> bool {
+    fn owned_until_cleanup(
+        &self,
+        owner: HirId,
+        cleanup: LocalDefId,
+        kind: PtrKind,
+        forwards: bool,
+    ) -> bool {
         let tcx = self.tcx;
         let body = tcx.hir_body_owned_by(owner.owner.def_id);
         let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
@@ -3931,6 +4095,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let cleanup_call = hir_called_local_fn(tcx, expr) == Some(cleanup);
             if live && !cleanup_call && self.borrow_only_use(path) {
                 continue;
+            }
+            if live && forwards {
+                if cleanup_call && cleanup_returns_null(tcx, expr) {
+                    continue;
+                }
+                if matches!(expr.kind, hir::ExprKind::Ret(Some(_)))
+                    && last_fn_expr(tcx, owner.owner.def_id)
+                        .is_some_and(|tail| tail.hir_id == expr.hir_id)
+                {
+                    live = false;
+                    continue;
+                }
             }
             if !block.stmts.iter().any(|stmt| {
                 matches!(stmt.kind,
@@ -9724,6 +9900,15 @@ fn normalize_forced_raw_bindings(
             *kind = PtrKind::Raw(raw_mut);
         }
     }
+}
+
+fn cleanup_returns_null(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call.hir_id) else { return false };
+    let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return false };
+    let Some([cleanup, ret]) = block.stmts.last_chunk() else { return false };
+    cleanup.hir_id == stmt.hir_id
+        && matches!(ret.kind, hir::StmtKind::Semi(e)
+            if matches!(e.kind, hir::ExprKind::Ret(Some(value)) if hir_is_null_like_ptr_arg(tcx, value)))
 }
 
 fn last_fn_expr(tcx: TyCtxt<'_>, owner: LocalDefId) -> Option<&hir::Expr<'_>> {

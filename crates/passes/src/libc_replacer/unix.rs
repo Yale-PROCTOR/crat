@@ -88,7 +88,7 @@ impl TransformVisitor<'_> {
             return None;
         }
         let ws = self.tcx.hir_name(binding);
-        self.rustix = true;
+        self.rustix_features.insert("termios");
         Some(expr!(
             r#"match ::rustix::termios::tcgetwinsize({file}) {{
                     Ok(___size) => {{

@@ -99,6 +99,7 @@ dependencies = [
  "c2rust-bitfields",
  "dns-lookup",
  "f128",
+ "fastrand",
  "lexopt",
  "nix",
  "num-traits",

@@ -55,7 +55,7 @@ unsafe fn copy(file: &std::fs::File, n: usize) -> isize {
         ],
         &["file.as_raw_fd()", "from_raw_parts"],
     );
-    assert!(result.rustix);
+    assert_eq!(result.rustix_features, ["termios"]);
 }
 
 #[test]
@@ -84,7 +84,29 @@ unsafe fn copy(fd: i32, file: &std::fs::File, ptr: *mut u8) {
         ],
         &["Read::read", "IsTerminal", "tcgetwinsize"],
     );
-    assert!(!result.rustix);
+    assert!(result.rustix_features.is_empty());
+}
+
+#[test]
+fn process_cpu_clock_and_seeded_random_numbers() {
+    let result = run_test(
+        r#"
+extern "C" { fn clock() -> i64; fn rand() -> i32; fn srand(seed: u32); }
+pub unsafe fn sample(seed: u32) -> (i64, i32) {
+    srand(seed);
+    (clock(), rand())
+}
+"#,
+        &[
+            "ClockId::ProcessCPUTime",
+            "1_000_000",
+            "fastrand::seed",
+            "fastrand::i32(0..=i32::MAX)",
+        ],
+        &["srand(seed)", "clock(), rand()"],
+    );
+    assert!(result.fastrand);
+    assert_eq!(result.rustix_features, ["time"]);
 }
 
 #[test]
@@ -102,6 +124,20 @@ pub unsafe fn fail(code: i32) -> ! {
             "::std::process::exit(",
         ],
         &["last_os_error", "errx(code,", "os error "],
+    );
+}
+
+#[test]
+fn memcpy_reborrows_the_destination_through_a_mutable_reference() {
+    run_test(
+        r#"
+extern "C" { fn memcpy(dst: *mut u8, src: *const u8, len: usize); }
+pub unsafe fn copy(output: &mut Vec<u8>, input: &[u8]) {
+    memcpy(output.as_mut_ptr(), input.as_ptr(), input.len());
+}
+"#,
+        &["copy_from_slice", "&mut *(output)"],
+        &["memcpy(output."],
     );
 }
 
@@ -1057,6 +1093,23 @@ pub unsafe fn fail(code: i32, arg: &[i8], format: *const i8) -> ! {
         ],
         &["err(code, b", "from_ptr("],
     );
+}
+
+#[test]
+fn errno_reads_and_writes_around_a_fallible_operation() {
+    let result = run_test(
+        r#"
+extern "C" { fn __errno_location() -> *mut i32; fn read_value() -> i32; }
+pub unsafe fn read() -> bool {
+    *__errno_location() = 0;
+    let rc = read_value();
+    rc > 0 && *__errno_location() == 0
+}
+"#,
+        &["Errno::set_raw(0)", "Errno::last_raw() == 0"],
+        &["*__errno_location()"],
+    );
+    assert!(result.nix);
 }
 
 #[test]

@@ -39,7 +39,8 @@ pub struct TransformationResult {
     pub proctor_libc: bool,
     pub xj_scanf: bool,
     pub nix: bool,
-    pub rustix: bool,
+    pub rustix_features: Vec<&'static str>,
+    pub fastrand: bool,
     pub socket2: bool,
 }
 
@@ -81,7 +82,8 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
         nix: false,
-        rustix: false,
+        rustix_features: Default::default(),
+        fastrand: false,
         errno_calls,
         source_nums,
         bytemuck: false,
@@ -108,7 +110,8 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
-        rustix: visitor.rustix,
+        rustix_features: visitor.rustix_features.into_iter().collect(),
+        fastrand: visitor.fastrand,
         socket2: !visitor.sockets.is_empty(),
     }
 }
@@ -126,7 +129,8 @@ struct TransformVisitor<'tcx> {
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
-    rustix: bool,
+    rustix_features: std::collections::BTreeSet<&'static str>,
+    fastrand: bool,
     errno_calls: errno::ErrnoCalls,
     source_nums: FxHashMap<HirId, usize>,
     bytemuck: bool,
@@ -182,8 +186,7 @@ impl MutVisitor for TransformVisitor<'_> {
             if let StmtKind::Semi(expr) = &stmt.kind
                 && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
             {
-                !self.errno_calls.assigns.contains(hir_id)
-                    && !self.unused_socket_stores.contains(hir_id)
+                !self.unused_socket_stores.contains(hir_id)
             } else {
                 true
             }
@@ -271,6 +274,26 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             *expr = expr!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()");
             return;
+        }
+
+        // Preserve explicit errno resets and reads where a conversion does
+        // not already provide a local error value.
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id) {
+            if let ExprKind::Assign(_, value, _) = &expr.kind
+                && self.errno_calls.assigns.contains(id)
+            {
+                self.nix = true;
+                *expr = expr!(
+                    "::nix::errno::Errno::set_raw({})",
+                    pprust::expr_to_string(value)
+                );
+                return;
+            }
+            if self.errno_calls.reads.contains(id) {
+                self.nix = true;
+                *expr = expr!("::nix::errno::Errno::last_raw()");
+                return;
+            }
         }
 
         if let ExprKind::Unary(UnOp::Deref, _) = &expr.kind
@@ -652,6 +675,23 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            "clock" if args.is_empty() => {
+                self.rustix_features.insert("time");
+                // POSIX clock_t counts microseconds of process CPU time.
+                return Some(expr!("{{ let t = ::rustix::time::clock_gettime(::rustix::time::ClockId::ProcessCPUTime);
+                    t.tv_sec * 1_000_000 + t.tv_nsec as i64 / 1_000 }}"));
+            }
+            "rand" if args.is_empty() => {
+                self.fastrand = true;
+                return Some(expr!("::fastrand::i32(0..=i32::MAX)"));
+            }
+            "srand" if args.len() == 1 => {
+                self.fastrand = true;
+                return Some(expr!(
+                    "::fastrand::seed(({}) as u64)",
+                    pprust::expr_to_string(&args[0])
+                ));
+            }
             "isatty" | "read" | "write" | "ioctl" => return self.descriptor_call(name, args),
             "strtod" | "strtol" | "strtoul" => {
                 let num = self

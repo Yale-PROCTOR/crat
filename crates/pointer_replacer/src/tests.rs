@@ -6242,6 +6242,89 @@ pub unsafe fn compare_allocations(val: i32) -> i32 {
 }
 
 #[test]
+fn borrowing_a_field_keeps_other_fields_available_for_mutation() {
+    run_test(
+        r#"
+pub struct Model { pub a: Vec<f64>, pub b: Vec<f64> }
+pub unsafe fn copy(m: *mut Model) {
+    let source = &(*m).a;
+    let target = &mut (*m).b;
+    target[0] = source[0];
+}
+"#,
+        &["&m.a", "&mut (*m).b"],
+        &["&*(m)"],
+    );
+}
+
+#[test]
+fn returns_suffix_of_a_borrowed_vector_field() {
+    run_test(
+        r#"
+pub struct Model { pub values: Vec<f64> }
+pub unsafe fn run(m: *mut Model, data: *const f64) -> *const f64 {
+    let out = &mut (*m).values;
+    out[1] = *data.offset(1);
+    return out[1..].as_ptr();
+}
+pub unsafe fn use_value(m: *mut Model, x: *const f64) -> f64 {
+    *run(m, x)
+}
+"#,
+        &["-> &'buffer [f64]", "[0]"],
+        &[".as_ptr()", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn nullable_owner_is_cleaned_up_on_error_and_returned_on_success() {
+    let code = STRUCT_CLEANUP
+        .replace(
+            "(*p).value = 42;",
+            "if p.is_null() { return 0 as *mut State; } (*p).value = 42;",
+        )
+        .replace("(*p).value = 0;", "if !p.is_null() { (*p).value = 0; }");
+    let code = format!(
+        "{code} {}",
+        r#"
+unsafe fn read(bad: bool) -> *mut State {
+    let p = make();
+    if bad { cleanup(p); return 0 as *mut State; }
+    return p;
+}
+pub unsafe fn test_read() { let x = read(false); cleanup(x); }
+"#
+    );
+    run_test(
+        &code,
+        &[
+            "-> Option<Box<crate::State>>",
+            "cleanup(mut p: Option<Box<crate::State>>",
+        ],
+        &["Box::from_raw", "Box::into_raw"],
+    );
+}
+
+#[test]
+fn boxed_clone_replaces_the_default_instance() {
+    run_test(
+        r#"
+#[derive(Clone)]
+pub struct Record { pub values: Vec<f64> }
+extern "C" { fn malloc(n: usize) -> *mut core::ffi::c_void; }
+pub unsafe fn copy(p: *const Record) -> *mut Record {
+    let result = malloc(std::mem::size_of::<Record>()) as *mut Record;
+    if result.is_null() { return 0 as *mut Record; }
+    std::ptr::write(result, (*p).clone());
+    return result;
+}
+"#,
+        &["*result =", ".clone()"],
+        &["ptr::write", "into_raw"],
+    );
+}
+
+#[test]
 fn initialized_box_supports_vector_fields_and_native_element_borrows() {
     run_test(
         r#"

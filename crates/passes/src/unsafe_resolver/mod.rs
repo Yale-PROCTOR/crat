@@ -20,6 +20,9 @@ use serde::Deserialize;
 use smallvec::smallvec;
 use utils::{path, unsafety};
 
+mod callbacks;
+use callbacks::Callbacks;
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -46,6 +49,7 @@ pub fn resolve_unsafe(config: &Config, tcx: TyCtxt<'_>) -> String {
         used_locals: FxHashSet::default(),
         item_mods: FxHashMap::default(),
         extern_c_fn_ptrs: FxHashSet::default(),
+        callbacks: Callbacks::default(),
         used_attr_items: vec![],
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
@@ -159,12 +163,14 @@ pub fn resolve_unsafe(config: &Config, tcx: TyCtxt<'_>) -> String {
         })
         .collect();
 
-    let unsafe_fns = find_unsafe_fns(tcx);
+    let unsafe_fns = find_unsafe_fns(tcx, &visitor.callbacks);
+    let safe_callbacks = visitor.callbacks.safe_signatures(&unsafe_fns);
 
     let mut visitor = AstVisitor {
         tcx,
         ast_to_hir,
         unsafe_fns,
+        safe_callbacks,
         used_items,
         used_locals: visitor.used_locals,
         removable_uses,
@@ -180,6 +186,7 @@ struct AstVisitor<'tcx, 'a> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     unsafe_fns: FxHashSet<LocalDefId>,
+    safe_callbacks: FxHashSet<callbacks::Signature>,
     used_items: FxHashSet<LocalDefId>,
     used_locals: FxHashSet<HirId>,
     removable_uses: FxHashSet<LocalDefId>,
@@ -202,6 +209,18 @@ impl AstVisitor<'_, '_> {
 }
 
 impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
+    fn visit_ty(&mut self, ty: &mut ast::Ty) {
+        if let ast::TyKind::BareFn(bare) = &mut ty.kind
+            && !self.safe_callbacks.is_empty()
+            && let Some(hir_ty) = self.ast_to_hir.get_ty(ty.id, self.tcx)
+            && let Some(sig) = callbacks::signature(self.tcx, hir_ty)
+            && self.safe_callbacks.contains(&sig)
+        {
+            bare.safety = ast::Safety::Default;
+        }
+        mut_visit::walk_ty(self, ty);
+    }
+
     fn flat_map_foreign_item(
         &mut self,
         item: P<ast::ForeignItem>,
@@ -411,6 +430,7 @@ struct HirVisitor<'tcx> {
     item_mods: FxHashMap<LocalDefId, LocalModDefId>,
     extern_c_fn_ptrs: FxHashSet<LocalDefId>,
     used_attr_items: Vec<LocalDefId>,
+    callbacks: Callbacks,
 }
 
 impl HirVisitor<'_> {
@@ -429,6 +449,10 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
 
     fn visit_foreign_item(&mut self, item: &'tcx hir::ForeignItem<'tcx>) {
         self.add_item_mod(item.owner_id.def_id);
+        if matches!(item.kind, hir::ForeignItemKind::Fn(..)) {
+            self.callbacks
+                .exclude_signature(self.tcx, item.owner_id.def_id);
+        }
         intravisit::walk_foreign_item(self, item);
     }
 
@@ -436,6 +460,8 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         self.add_item_mod(item.owner_id.def_id);
         match item.kind {
             hir::ItemKind::Fn { ident, .. } => {
+                self.callbacks
+                    .exclude_signature(self.tcx, item.owner_id.def_id);
                 self.fns.push(item.owner_id.def_id);
                 if ident.name == sym::main {
                     self.mains.push(item.owner_id.def_id);
@@ -588,6 +614,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
     }
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        self.callbacks.observe(self.tcx, expr);
         if let hir::ExprKind::Cast(inner, ty) = expr.kind
             && let hir::TyKind::BareFn(bare_fn_ty) = ty.kind
             && !bare_fn_ty.abi.is_rustic_abi()
@@ -667,11 +694,16 @@ impl<'thir, 'tcx> thir::visit::Visitor<'thir, 'tcx> for ThirVisitor<'thir, 'tcx>
 #[derive(Default)]
 struct UnsafetyHandler {
     callees: FxHashSet<LocalDefId>,
+    indirect: Vec<Span>,
     is_unsafe: bool,
 }
 
 impl unsafety::UnsafetyHandler for UnsafetyHandler {
-    fn handle_unsafety(&mut self, kind: unsafety::UnsafeOpKind, _: Span, tcx: TyCtxt<'_>) {
+    fn handle_unsafety(&mut self, kind: unsafety::UnsafeOpKind, span: Span, tcx: TyCtxt<'_>) {
+        if let unsafety::UnsafeOpKind::CallToUnsafeFunction(None) = kind {
+            self.indirect.push(span);
+            return;
+        }
         if let unsafety::UnsafeOpKind::CallToUnsafeFunction(Some(def_id)) = kind
             && let Some(def_id) = def_id.as_local()
             && let hir::Node::Item(item) = tcx.hir_node_by_def_id(def_id)
@@ -684,7 +716,7 @@ impl unsafety::UnsafetyHandler for UnsafetyHandler {
     }
 }
 
-fn find_unsafe_fns(tcx: TyCtxt<'_>) -> FxHashSet<LocalDefId> {
+fn find_unsafe_fns(tcx: TyCtxt<'_>, callbacks: &Callbacks) -> FxHashSet<LocalDefId> {
     let mut call_graph = FxHashMap::default();
     let mut self_unsafe_fns = FxHashSet::default();
     for item_id in tcx.hir_free_items() {
@@ -693,6 +725,13 @@ fn find_unsafe_fns(tcx: TyCtxt<'_>) -> FxHashSet<LocalDefId> {
         let hir::ItemKind::Fn { sig, .. } = item.kind else { continue };
         let mut handler = UnsafetyHandler::default();
         unsafety::check_unsafety(def_id, &mut handler, tcx);
+        for span in handler.indirect {
+            if let Some(targets) = callbacks.targets(span) {
+                handler.callees.extend(targets);
+            } else {
+                handler.is_unsafe = true;
+            }
+        }
         call_graph.insert(def_id, handler.callees);
         if handler.is_unsafe || sig.decl.c_variadic {
             self_unsafe_fns.insert(def_id);

@@ -601,12 +601,20 @@ fn main() {
                     )
                     .unwrap();
                 }
-                if res.rustix {
+                if !res.rustix_features.is_empty() {
                     utils::dependency::ensure_crates_io_dependency_with_features(
                         &dir.join("Cargo.toml"),
                         "rustix",
                         "1",
-                        &["termios"],
+                        &res.rustix_features,
+                    )
+                    .unwrap();
+                }
+                if res.fastrand {
+                    utils::dependency::ensure_crates_io_dependency(
+                        &dir.join("Cargo.toml"),
+                        "fastrand",
+                        "2",
                     )
                     .unwrap();
                 }

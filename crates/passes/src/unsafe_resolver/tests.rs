@@ -535,7 +535,7 @@ fn main() {
 
 fn run_test(code: &str, unsafe_fns: &[&str]) {
     utils::compilation::run_compiler_on_str(code, |tcx| {
-        let res: Vec<_> = super::find_unsafe_fns(tcx)
+        let res: Vec<_> = super::find_unsafe_fns(tcx, &super::Callbacks::default())
             .into_iter()
             .map(|def_id| utils::ir::def_id_to_symbol(def_id, tcx).unwrap())
             .collect();
@@ -879,6 +879,61 @@ fn main() {
         ],
         &["extern \"C\" fn direct"],
     );
+}
+
+#[test]
+fn scalar_callbacks_follow_local_targets_and_their_call_graph() {
+    let code = r#"
+type Callback = Option<unsafe extern "C" fn(f64) -> f64>;
+struct Model { callback: Callback }
+unsafe fn helper(x: f64) -> f64 { x + 1.0 }
+unsafe extern "C" fn first(x: f64) -> f64 { helper(x) }
+extern "C" fn second(x: f64) -> f64 { x }
+unsafe fn run(m: &Model) -> f64 { m.callback.unwrap()(1.0) }
+unsafe fn caller(flag: bool) -> f64 {
+    let mut m = Model { callback: Some(first as unsafe extern "C" fn(f64) -> f64) };
+    if flag { m.callback = Some(second); }
+    run(&m)
+}
+"#;
+    run_extern_c_test(
+        code,
+        &[
+            "Option<extern \"C\" fn(f64) -> f64>",
+            "extern \"C\" fn first",
+            "extern \"C\" fn second",
+        ],
+        &["unsafe"],
+    );
+}
+
+#[test]
+fn scalar_callbacks_require_every_target_to_be_safe_and_local() {
+    let code = r#"
+type Callback = Option<unsafe extern "C" fn(i32) -> i32>;
+extern "C" fn identity(x: i32) -> i32 { x }
+unsafe fn invoke() -> i32 {
+    let f: Callback = Some(identity as unsafe extern "C" fn(i32) -> i32);
+    f.unwrap()(1)
+}
+"#;
+    for other in [
+        r#"extern "C" { fn external(x: i32) -> i32; }
+           fn other() { let _f: Callback = Some(external); }"#,
+        r#"extern "C" { fn external(x: i32) -> i32; }
+           unsafe extern "C" fn uses_ffi(x: i32) -> i32 { external(x) }
+           fn other() { let _f: Callback = Some(uses_ffi); }"#,
+        r#"fn other(f: Callback) { let _ = f; }"#,
+    ] {
+        run_extern_c_test(
+            &format!("{code}\n{other}"),
+            &[
+                "Option<unsafe extern \"C\" fn(i32) -> i32>",
+                "unsafe fn invoke",
+            ],
+            &[],
+        );
+    }
 }
 
 #[test]

@@ -285,9 +285,15 @@ impl<'tcx> super::TransformVisitor<'tcx> {
 
     fn array_of_ptr_or_offset<'e>(&self, expr: &'e Expr) -> Option<ArrayPtr<'e, 'tcx>> {
         if let Some((array, ty)) = utils::ir::array_of_as_ptr(expr, &self.ast_to_hir, self.tcx) {
+            let hir = self.ast_to_hir.get_expr(array.id, self.tcx)?;
             return Some(ArrayPtr {
                 array,
                 ty,
+                reborrow: self
+                    .tcx
+                    .typeck(hir.hir_id.owner)
+                    .expr_ty(hir)
+                    .is_mutable_ptr(),
                 offset: None,
             });
         }
@@ -301,6 +307,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             Some(ArrayPtr {
                 array,
                 ty,
+                reborrow: false,
                 offset: Some(&call.args[0]),
             })
         } else {
@@ -322,6 +329,7 @@ fn addr_of_pointee(expr: &Expr) -> Option<&Expr> {
 struct ArrayPtr<'e, 'tcx> {
     array: &'e Expr,
     ty: ty::Ty<'tcx>,
+    reborrow: bool,
     offset: Option<&'e Expr>,
 }
 
@@ -332,6 +340,8 @@ impl ArrayPtr<'_, '_> {
         if let Some(offset) = self.offset {
             let offset = pprust::expr_to_string(offset);
             format!("({borrow} ({array})[({offset}) as usize..])")
+        } else if mutable && self.reborrow {
+            format!("(&mut *({array}))")
         } else {
             format!("({borrow} ({array}))")
         }

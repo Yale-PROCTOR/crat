@@ -13,6 +13,7 @@ use crate::rustc_hir::intravisit::Visitor as _;
 pub struct ErrnoCalls {
     pub checks: FxHashMap<HirId, ErrnoCheck>,
     pub strto_reads: FxHashMap<HirId, HirId>,
+    pub reads: FxHashSet<HirId>,
     pub assigns: FxHashSet<HirId>,
 }
 
@@ -21,6 +22,7 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
 
     let mut checks = FxHashMap::default();
     let mut strto_reads = FxHashMap::default();
+    let mut reads = FxHashSet::default();
     let mut assigns = FxHashSet::default();
     for def_id in tcx.hir_body_owners() {
         if tcx.def_kind(def_id) != DefKind::Fn {
@@ -69,6 +71,8 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
                 && matches!(call.name.as_str(), "strtod" | "strtol" | "strtoul")
             {
                 strto_reads.insert(read, call.hir_id);
+            } else {
+                reads.insert(read);
             }
         }
         for cmp in &visitor.ctx.errno_comparisons {
@@ -91,6 +95,7 @@ pub fn find_errno_calls(tcx: TyCtxt<'_>) -> ErrnoCalls {
     ErrnoCalls {
         checks,
         strto_reads,
+        reads,
         assigns,
     }
 }
