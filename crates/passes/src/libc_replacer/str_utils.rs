@@ -12,29 +12,22 @@ use rustc_middle::ty;
 
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn c_byte_slice(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, false, false, &[])
+        self.byte_slice(s, false, false)
     }
 
     pub(super) fn c_char_slice(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, true, false, &[])
+        self.byte_slice(s, true, false)
     }
 
     pub(super) fn c_byte_slice_mut(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, false, true, &[])
+        self.byte_slice(s, false, true)
     }
 
-    pub(super) fn byte_slice(
-        &mut self,
-        s: &Expr,
-        signed: bool,
-        mutable: bool,
-        reject_methods: &[&str],
-    ) -> Option<String> {
+    fn byte_slice(&mut self, s: &Expr, signed: bool, mutable: bool) -> Option<String> {
         let (slice, ty) = if let Some((array, ty)) =
             utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx)
         {
             if expr_has_with_borrow_call(array)
-                || expr_has_method_call(array, reject_methods)
                 || (mutable && expr_is_static_path(array, &self.ast_to_hir, self.tcx))
             {
                 return None;
@@ -44,7 +37,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             let deref = if self.expr_is_ref(array) { "*" } else { "" };
             let borrow = format!("{borrow}{deref}({code})");
             (borrow, ty)
-        } else if let Some(cursor) = self.slice_cursor_of_as_ptr(s, mutable, reject_methods) {
+        } else if let Some(cursor) = self.slice_cursor_of_as_ptr(s, mutable) {
             cursor
         } else if !mutable
             && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind
@@ -94,12 +87,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             })
     }
 
-    fn slice_cursor_of_as_ptr(
-        &self,
-        s: &Expr,
-        mutable: bool,
-        method_names: &[&str],
-    ) -> Option<(String, ty::Ty<'tcx>)> {
+    fn slice_cursor_of_as_ptr(&self, s: &Expr, mutable: bool) -> Option<(String, ty::Ty<'tcx>)> {
         let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind else {
             return None;
         };
@@ -112,7 +100,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             return None;
         }
         let receiver = &call.receiver;
-        if expr_has_with_borrow_call(receiver) || expr_has_method_call(receiver, method_names) {
+        if expr_has_with_borrow_call(receiver) {
             return None;
         }
         let (elem_ty, is_mut_cursor) = self.slice_cursor_elem_ty(receiver)?;
@@ -189,7 +177,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 if same_ptr_receiver_root(first, second) {
                     return None;
                 }
-                let dst = self.byte_slice(first, true, true, &[])?;
+                let dst = self.byte_slice(first, true, true)?;
                 let src = self.c_char_slice(second)?;
                 if let Some(n) = n {
                     Some(utils::expr!(
@@ -225,14 +213,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         if let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(e).kind
             && call.seg.ident.as_str() == "as_mut_ptr"
         {
-            Some((
-                self.byte_slice(e, signed, true, &[])?,
-                "_mut",
-                "s.as_mut_ptr()",
-            ))
+            Some((self.byte_slice(e, signed, true)?, "_mut", "s.as_mut_ptr()"))
         } else {
             Some((
-                self.byte_slice(e, signed, false, &[])?,
+                self.byte_slice(e, signed, false)?,
                 "",
                 "s.as_ptr().cast_mut()",
             ))
@@ -302,39 +286,26 @@ fn is_offset_by_call(e: &Expr) -> bool {
 }
 
 fn expr_has_with_borrow_call(expr: &Expr) -> bool {
-    expr_has_method_call(expr, &["with_borrow", "with_borrow_mut"])
-}
+    struct Finder(bool);
 
-fn expr_has_method_call(expr: &Expr, names: &[&str]) -> bool {
-    struct Finder<'a> {
-        names: &'a [&'a str],
-        found: bool,
-    }
-
-    impl<'ast> Visitor<'ast> for Finder<'_> {
+    impl<'ast> Visitor<'ast> for Finder {
         fn visit_expr(&mut self, expr: &'ast Expr) {
-            if self.found {
+            if self.0 {
                 return;
             }
             if let ExprKind::MethodCall(call) = &expr.kind
-                && self
-                    .names
-                    .iter()
-                    .any(|name| call.seg.ident.name.as_str() == *name)
+                && matches!(call.seg.ident.as_str(), "with_borrow" | "with_borrow_mut")
             {
-                self.found = true;
+                self.0 = true;
                 return;
             }
             visit::walk_expr(self, expr);
         }
     }
 
-    let mut finder = Finder {
-        names,
-        found: false,
-    };
+    let mut finder = Finder(false);
     finder.visit_expr(expr);
-    finder.found
+    finder.0
 }
 
 fn same_ptr_receiver_root(s1: &Expr, s2: &Expr) -> bool {

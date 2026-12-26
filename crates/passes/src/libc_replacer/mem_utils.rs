@@ -235,7 +235,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    fn size_matches_type(
+    pub(super) fn size_matches_type(
         &self,
         size_expr: &Expr,
         ty: rustc_middle::ty::Ty<'tcx>,

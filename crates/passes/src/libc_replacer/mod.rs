@@ -22,6 +22,7 @@ use crate::libc_replacer::errno::ErrorCode;
 
 mod errno;
 mod mem_utils;
+mod socket;
 mod stdio_string;
 mod str_utils;
 mod strto;
@@ -37,6 +38,7 @@ pub struct TransformationResult {
     pub proctor_libc: bool,
     pub xj_scanf: bool,
     pub nix: bool,
+    pub socket2: bool,
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -68,6 +70,8 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         tcx,
         ast_to_hir,
         uses: uses.0,
+        sockets: FxHashSet::default(),
+        unused_socket_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
         end_bytes: FxHashSet::default(),
         command_envs: FxHashMap::default(),
@@ -82,6 +86,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         xj_scanf: false,
         current_fn_has_raw_deref: false,
     };
+    visitor.collect_sockets(&krate);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -98,6 +103,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
+        socket2: !visitor.sockets.is_empty(),
     }
 }
 
@@ -105,6 +111,8 @@ struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     uses: FxHashMap<HirId, Vec<HirId>>,
+    sockets: FxHashSet<HirId>,
+    unused_socket_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
     end_bytes: FxHashSet<HirId>,
     command_envs: FxHashMap<HirId, String>,
@@ -127,6 +135,9 @@ impl MutVisitor for TransformVisitor<'_> {
             && let Some(uses) = self.uses.remove(&binding)
         {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
+            if self.sockets.contains(&binding) {
+                local.ty = Some(P(utils::ty!("Option<::socket2::Socket>")));
+            }
             if let TyKind::RawPtr(inner, _) = ty.kind()
                 && *inner == self.tcx.types.i8
                 && self.collect_end_byte(stmt, &uses)
@@ -162,6 +173,7 @@ impl MutVisitor for TransformVisitor<'_> {
                 && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
             {
                 !self.errno_calls.assigns.contains(hir_id)
+                    && !self.unused_socket_stores.contains(hir_id)
             } else {
                 true
             }
@@ -626,6 +638,7 @@ impl TransformVisitor<'_> {
             "memchr" => self.transform_memchr(&args[0], &args[1], &args[2])?,
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
+            "perror" => return self.transform_perror(args.first()?),
             "err" => self.transform_err(id, args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;

@@ -1027,6 +1027,138 @@ pub unsafe fn f(b: &mut [i8], n: usize) -> i32 {
 }
 
 #[test]
+fn test_socket_listener_and_clients_change_ownership_together() {
+    let server = r#"
+use std::ffi::c_void;
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, key: i32, val: *const c_void, len: u32) -> i32;
+    fn bind(fd: i32, addr: *const c_void, len: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    fn accept(fd: i32, addr: *mut c_void, len: *mut u32) -> i32;
+    fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
+    fn close(fd: i32) -> i32;
+}
+const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_BUSY_POLL: i32 = 46;
+const IPPROTO_TCP: u32 = 6;
+const TCP_NODELAY: i32 = 1;
+pub unsafe fn run(addr: socket2::SockAddr, data: &[i8], count: usize) {
+    let mut listener = -1;
+    let mut peer = [0u8; 128];
+    let mut len = 0;
+    let val = 1i32;
+    listener = socket(addr.family() as i32, 1, 0);
+    if listener == -1 { return; }
+    if setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &raw const val as *const c_void,
+        std::mem::size_of::<i32>() as u32) == -1 { return; }
+    if setsockopt(listener, SOL_SOCKET, SO_BUSY_POLL, &raw const val as *const c_void,
+        std::mem::size_of::<i32>() as u32) == -1 { return; }
+    if setsockopt(listener, IPPROTO_TCP as i32, TCP_NODELAY, &raw const val as *const c_void,
+        std::mem::size_of::<i32>() as u32) == -1 { return; }
+    if bind(listener, addr.as_ptr() as *const c_void, addr.len()) != -1 {
+        if listen(listener, 7) == -1 { return; }
+        len = std::mem::size_of::<[u8; 128]>() as u32;
+        let client = accept(listener, &raw mut peer as *mut c_void, &raw mut len);
+        if client != -1 {
+            if send(client, data.as_ptr() as *const c_void, count, 0) == -1 { return; }
+            close(client);
+        }
+    }
+    close(listener);
+}
+"#;
+    let result = run_test(
+        server,
+        &[
+            "Option<::socket2::Socket>",
+            "Socket::new_raw",
+            "listener.is_none()",
+            "set_reuse_address",
+            "set_busy_poll",
+            "set_tcp_nodelay",
+            ".bind(&addr).is_ok()",
+            ".listen(7).is_err()",
+            ".accept_raw()",
+            "client.is_some()",
+            ".send_with_flags(",
+            "[..count]",
+            "drop(client)",
+            "drop(listener.take())",
+        ],
+        &[
+            "socket(addr",
+            "accept(listener",
+            "send(client",
+            "close(listener",
+            "len = std::mem::size_of",
+        ],
+    );
+    assert!(result.socket2 && result.bytemuck);
+    for (original, replace) in [
+        ("close(client);", "let other = client; close(other);"),
+        ("close(client);", "if close(client) != 0 { return; }"),
+        ("if client != -1", "if peer[0] != 0 && client != -1"),
+        ("if client != -1", "if len != 0 && client != -1"),
+        ("addr.len()", "4"),
+        ("SOL_SOCKET, SO_REUSEADDR", "SOL_SOCKET, TCP_NODELAY"),
+        ("size_of::<i32>", "size_of::<u8>"),
+        ("data.as_ptr()", "std::ptr::null::<i8>()"),
+    ] {
+        let fallback = run_test(
+            &server.replace(original, replace),
+            &[
+                "socket(addr",
+                "accept(listener",
+                "send(client",
+                "close(listener",
+            ],
+            &["Socket::new_raw", ".accept_raw()", "send_with_flags"],
+        );
+        assert!(!fallback.socket2 && !fallback.bytemuck);
+    }
+}
+
+#[test]
+fn test_sprintf_constant_byte_array_into_optional_buffer() {
+    run_test(
+        r#"
+extern "C" {
+    fn sprintf(out: *mut i8, fmt: *const i8, ...) -> i32;
+}
+const FMT: [i8; 4] = [b'%' as i8, b'l' as i8, b'd' as i8, 0];
+pub unsafe fn write(mut out: Option<Box<[i8]>>, n: i64) -> i32 {
+    sprintf(out.as_deref_mut().unwrap_or(&mut []).as_mut_ptr(), FMT.as_ptr(), n)
+}
+"#,
+        &[
+            "::proctor_libc::fprintf",
+            "Argument::Long",
+            "copy_from_slice",
+            "FMT",
+        ],
+        &["sprintf(out."],
+    );
+}
+
+#[test]
+fn test_perror_constant_prefix() {
+    run_test(
+        r#"
+extern "C" { fn perror(prefix: *const i8); }
+pub unsafe fn report(dynamic: *const i8) {
+    perror(b"open\0unused".as_ptr() as *const i8);
+    perror(b"\0" as *const u8 as *const i8);
+    perror(dynamic);
+}
+"#,
+        &["last_os_error()", "\"open: \"", "\"\"", "perror(dynamic)"],
+        &["unused", "proctor_libc"],
+    );
+}
+
+#[test]
 fn test_libc_string_stdio_native_fallbacks() {
     run_test(
         r#"

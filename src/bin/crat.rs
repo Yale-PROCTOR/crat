@@ -601,6 +601,15 @@ fn main() {
                     )
                     .unwrap();
                 }
+                if res.socket2 {
+                    utils::dependency::ensure_crates_io_dependency_with_features(
+                        &dir.join("Cargo.toml"),
+                        "socket2",
+                        "0.6.3",
+                        &["all"],
+                    )
+                    .unwrap();
+                }
                 std::fs::write(&file, res.code).unwrap();
                 if res.bytemuck_derive {
                     utils::bytemuck::ensure_bytemuck_with_derive(&dir);

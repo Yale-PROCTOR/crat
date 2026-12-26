@@ -1,5 +1,10 @@
 use rustc_ast::{Expr, ExprKind, NodeId, ptr::P, token};
 use rustc_ast_pretty::pprust;
+use rustc_hir::{
+    self as hir,
+    def::{DefKind, Res},
+};
+use rustc_middle::ty;
 use utils::{
     ast::unwrap_cast_and_paren,
     expr,
@@ -10,25 +15,47 @@ use utils::{
 };
 
 impl super::TransformVisitor<'_> {
-    fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
-        let mut fmt = unwrap_cast_and_paren(fmt);
-        if let ExprKind::MethodCall(call) = &fmt.kind
+    fn constant_c_string(&self, arg: &Expr) -> Option<Vec<u8>> {
+        let mut value = unwrap_cast_and_paren(arg);
+        if let ExprKind::MethodCall(call) = &value.kind
             && call.seg.ident.as_str() == "as_ptr"
         {
-            fmt = unwrap_cast_and_paren(&call.receiver);
+            value = unwrap_cast_and_paren(&call.receiver);
         }
-        let ExprKind::Lit(lit) = &fmt.kind else { return None };
-        if lit.kind != token::LitKind::ByteStr {
-            return None;
-        }
-        let bytes = utils::unescape_byte_str(lit.symbol.as_str());
-        let format = &bytes[..bytes.iter().position(|&b| b == 0)?];
+        let mut bytes = if let ExprKind::Lit(lit) = &value.kind
+            && lit.kind == token::LitKind::ByteStr
+        {
+            utils::unescape_byte_str(lit.symbol.as_str())
+        } else {
+            // C2Rust also emits string constants as signed byte arrays.
+            let tcx = self.tcx;
+            let expr = self.ast_to_hir.get_expr(value.id, tcx)?;
+            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind else { return None };
+            let Res::Def(DefKind::Const, def) = path.res else { return None };
+            let ty::Array(elem, _) = tcx.typeck(expr.hir_id.owner).expr_ty(expr).kind() else {
+                return None;
+            };
+            if *elem != tcx.types.i8 && *elem != tcx.types.u8 {
+                return None;
+            }
+            let alloc = tcx.const_eval_poly_to_alloc(def).ok()?;
+            let data = tcx.global_alloc(alloc.alloc_id).unwrap_memory().inner();
+            data.get_bytes_strip_provenance(&tcx, (rustc_abi::Size::ZERO..data.size()).into())
+                .ok()?
+                .to_vec()
+        };
+        bytes.truncate(bytes.iter().position(|&b| b == 0)?);
+        Some(bytes)
+    }
+
+    fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
+        let format = self.constant_c_string(fmt)?;
         if format.contains(&b'$') {
             return None;
         }
         let mut args = args.iter();
         let mut values = Vec::new();
-        for spec in parse_specs(format) {
+        for spec in parse_specs(&format) {
             if spec.flags.contains(&FlagChar::Apostrophe)
                 || spec.length == Some(LengthMod::LongDouble)
             {
@@ -70,6 +97,19 @@ impl super::TransformVisitor<'_> {
         Some((self.c_char_slice(fmt)?, values.join(", ")))
     }
 
+    pub(super) fn transform_perror(&self, arg: &Expr) -> Option<Expr> {
+        let mut prefix = String::from_utf8(self.constant_c_string(arg)?).ok()?;
+        if !prefix.is_empty() {
+            prefix.push_str(": ");
+        }
+        Some(expr!(
+            r#"{{
+                let ___error = ::std::io::Error::last_os_error().to_string();
+                eprintln!("{{}}{{}}", {prefix:?}, ___error.split(" (os error ").next().unwrap());
+            }}"#
+        ))
+    }
+
     pub(super) fn transform_err(&mut self, id: NodeId, args: &[P<Expr>]) -> Option<Expr> {
         let [status, fmt, args @ ..] = args else { return None };
         let status = pprust::expr_to_string(status);
@@ -98,7 +138,7 @@ impl super::TransformVisitor<'_> {
             ("snprintf", [dst, size, fmt, args @ ..]) => (dst, Some(size), fmt, args),
             _ => return None,
         };
-        let dst = self.byte_slice(dst, false, true, &["unwrap_or"])?;
+        let dst = self.c_byte_slice_mut(dst)?;
         let (fmt, values) = self.print_arguments(fmt, args)?;
         let copy = if let Some(size) = size {
             let size = pprust::expr_to_string(size);
