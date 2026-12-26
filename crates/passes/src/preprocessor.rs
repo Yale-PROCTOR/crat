@@ -419,6 +419,11 @@ pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> St
         executable,
         searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
+        c_locale_calls: if executable && !visitor.ctx.changes_locale {
+            visitor.ctx.locale_calls
+        } else {
+            FxHashSet::default()
+        },
         literal_fields: visitor.ctx.literal_fields.finish(),
         tcx,
         ast_to_hir,
@@ -516,6 +521,7 @@ fn replace_inline_extern_fns(items: &mut ThinVec<P<Item>>) {
 
 struct AstVisitor<'tcx> {
     executable: bool,
+    c_locale_calls: FxHashSet<HirId>,
     searches: FxHashMap<HirId, LocalDefId>,
     literal_fields: LiteralFields,
     thread_workers: FxHashMap<HirId, LocalDefId>,
@@ -729,6 +735,27 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        // In the startup C locale gettext returns the original message. Expose
+        // literal formats before pointer inference and I/O rewriting.
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && self.c_locale_calls.contains(id)
+            && let ExprKind::Call(_, args) = &expr.kind
+            && let ty::RawPtr(t, Mutability::Mut) = self.tcx.typeck(id.owner).node_type(*id).kind()
+            && *t == self.tcx.types.i8
+        {
+            match &args[..] {
+                [msg] => {
+                    let text = pprust::expr_to_string(unwrap_cast_and_paren(msg));
+                    *expr = expr!("{text} as *const u8 as *mut i8");
+                    return;
+                }
+                [category, _] if !has_side_effects(category) => {
+                    *expr = expr!(r#"b"C\0" as *const u8 as *mut i8"#);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && self.literal_fields.inits.contains_key(id)
             && let ExprKind::Lit(lit) = &unwrap_cast_and_paren(expr).kind
@@ -1578,6 +1605,8 @@ impl LiteralFields {
 #[derive(Default)]
 struct HirCtx {
     literal_fields: LiteralFields,
+    locale_calls: FxHashSet<HirId>,
+    changes_locale: bool,
     searches: Vec<HirId>,
     thread_creates: Vec<HirId>,
     function_uses: FxHashMap<LocalDefId, usize>,
@@ -1742,6 +1771,9 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                     && self.tcx.is_foreign_item(def_id)
                 {
                     match self.tcx.item_name(def_id).as_str() {
+                        "gettext" if matches!(args, [msg] if is_byte_string_init(msg)) => {
+                            self.ctx.locale_calls.insert(expr.hir_id);
+                        }
                         "pthread_create" => self.ctx.thread_creates.push(expr.hir_id),
                         "bsearch" => self.ctx.searches.push(expr.hir_id),
                         _ => {}
@@ -1771,6 +1803,26 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 self.ctx.call_to_args.insert(expr.hir_id, args);
             }
             hir::ExprKind::Path(QPath::Resolved(_, path)) => {
+                // Only a direct setlocale(category, NULL) is a known query.
+                // A reference to a setter can also escape through a callback.
+                if let Res::Def(DefKind::Fn, def) = path.res
+                    && self.tcx.is_foreign_item(def)
+                    && let name = self.tcx.item_name(def)
+                    && matches!(name.as_str(), "setlocale" | "uselocale")
+                {
+                    if name.as_str() == "setlocale"
+                        && let hir::Node::Expr(call) = self.tcx.parent_hir_node(expr.hir_id)
+                        && let hir::ExprKind::Call(callee, [_, locale]) = call.kind
+                        && callee.hir_id == expr.hir_id
+                        && let hir::ExprKind::Cast(value, _) = locale.kind
+                        && let hir::ExprKind::Lit(lit) = value.kind
+                        && matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)
+                    {
+                        self.ctx.locale_calls.insert(call.hir_id);
+                    } else {
+                        self.ctx.changes_locale = true;
+                    }
+                }
                 if let Res::Def(DefKind::Fn, def) = path.res
                     && let Some(id) = def.as_local()
                 {
@@ -2211,6 +2263,41 @@ pub unsafe extern "C" fn f() {
             ],
             &["EMPTY."],
         );
+    }
+
+    #[test]
+    fn exposes_literal_messages_only_in_executables_using_the_c_locale() {
+        let code = r#"
+            extern "C" {
+                fn gettext(msg: *const i8) -> *mut i8;
+                fn setlocale(category: i32, locale: *const i8) -> *mut i8;
+            }
+            pub unsafe fn report(msg: *const i8) {
+                setlocale(5, 0 as *const i8);
+                gettext(b"usage\0" as *const u8 as *const i8);
+                gettext(msg);
+            }
+        "#;
+        let transform = |code: &str| {
+            let result = utils::compilation::run_compiler_on_str(code, |tcx| {
+                super::preprocess_with_executable_scope(tcx, true)
+            })
+            .unwrap();
+            utils::compilation::run_compiler_on_str(&result, utils::type_check).expect(&result);
+            result
+        };
+        let output = transform(code);
+        assert!(
+            output.contains(r#"b"C\0""#) && output.contains("gettext(msg)"),
+            "{output}"
+        );
+        assert!(!output.contains(r#"gettext(b"usage"#), "{output}");
+        let changed =
+            transform(&code.replace("setlocale(5, 0", r#"setlocale(5, b"\0" as *const u8"#));
+        assert!(changed.contains(r#"gettext(b"usage"#), "{changed}");
+        let indirect = transform(&code.replace("gettext(msg);", "let f = setlocale; f(5, msg);"));
+        assert!(indirect.contains(r#"gettext(b"usage"#), "{indirect}");
+        run_test(code, &[r#"gettext(b"usage"#], &[]);
     }
 
     #[test]
