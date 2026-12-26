@@ -856,6 +856,15 @@ impl<'a, 'tcx> Ctx<'a, 'tcx> {
             let targets = self.find_switch_int_by_span(span).unwrap_or_else(|| {
                 self.mapping_error("missing MIR SwitchInt for if-let pattern", span)
             });
+            // Slice patterns branch on a boolean length comparison. Zero
+            // means a failed match even when it is the first switch target.
+            let mut pattern = &**pat;
+            while let PatKind::Deref { subpattern } = &pattern.kind {
+                pattern = subpattern;
+            }
+            if matches!(pattern.kind, PatKind::Slice { .. }) {
+                return (targets.target_for_value(1), targets.target_for_value(0));
+            }
             return (targets.iter().next().unwrap().1, targets.otherwise());
         }
         let locs = self

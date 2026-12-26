@@ -111,23 +111,38 @@ impl TransformVisitor<'_> {
         Some(format!("&({receiver}) as &::{expected}"))
     }
 
-    pub(super) fn descriptor_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
-        let [fd, rest @ ..] = args else { return None };
-        if name == "isatty" && rest.is_empty() {
-            let fd_expr = self.ast_to_hir.get_expr(unwrap_paren(fd).id, self.tcx)?;
-            let stream = match errno::eval_to_int(fd_expr, self.tcx) {
-                Some(0) => "&::std::io::stdin()".to_owned(),
-                Some(1) => "&::std::io::stdout()".to_owned(),
-                Some(2) => "&::std::io::stderr()".to_owned(),
-                _ => self.descriptor_borrow(fd, "std::fs::File")?,
-            };
-            return Some(expr!(
-                "(::std::io::IsTerminal::is_terminal({stream}) as i32)"
-            ));
+    fn constant_int(&self, arg: &Expr) -> Option<i32> {
+        let e = self.ast_to_hir.get_expr(unwrap_paren(arg).id, self.tcx)?;
+        errno::eval_to_int(e, self.tcx)
+    }
+
+    fn descriptor(&self, fd: &Expr) -> Option<String> {
+        match self.constant_int(fd) {
+            Some(0) => Some("&::std::io::stdin()".to_owned()),
+            Some(1) => Some("&::std::io::stdout()".to_owned()),
+            Some(2) => Some("&::std::io::stderr()".to_owned()),
+            _ => self
+                .descriptor_borrow(fd, "std::fs::File")
+                .or_else(|| self.descriptor_borrow(fd, "std::os::fd::BorrowedFd")),
         }
-        let file = self.descriptor_borrow(fd, "std::fs::File")?;
-        if let ("ioctl", [request, dst]) = (name, rest) {
-            return self.window_size(&file, request, dst);
+    }
+
+    pub(super) fn descriptor_call(
+        &mut self,
+        name: &str,
+        args: &[P<Expr>],
+        ty: rustc_middle::ty::Ty<'_>,
+    ) -> Option<Expr> {
+        let [fd, rest @ ..] = args else { return None };
+        let file = self.descriptor(fd)?;
+        if matches!(name, "read" | "write" | "copy_file_range") && !ty.is_signed() {
+            return None;
+        }
+        if name == "isatty" && rest.is_empty() {
+            return Some(expr!("(::std::io::IsTerminal::is_terminal({file}) as i32)"));
+        }
+        if !matches!(name, "read" | "write") {
+            return self.descriptor_control(&file, name, rest, ty);
         }
         let [buf, count] = rest else { return None };
         let len = pprust::expr_to_string(count);
@@ -142,12 +157,158 @@ impl TransformVisitor<'_> {
             ),
             _ => return None,
         };
+        if self.descriptor_borrow(fd, "std::fs::File").is_none() {
+            // Borrowed descriptors need unbuffered I/O even for stdin and stdout.
+            self.nix = true;
+            return Some(expr!(
+                "{{
+                    let ___len = ({len}) as usize;
+                    ::nix::unistd::{name}({file}, {bytes}).map_or(-1{ty}, |n| n as {ty})
+                }}"
+            ));
+        }
         Some(expr!(
             r#"{{
                 let mut ___file = {file};
                 let ___len = ({len}) as usize;
-                ::std::io::{op}(&mut ___file, {bytes}).map_or(-1isize, |n| n as isize)
+                ::std::io::{op}(&mut ___file, {bytes}).map_or(-1{ty}, |n| n as {ty})
             }}"#
+        ))
+    }
+
+    fn descriptor_control(
+        &mut self,
+        file: &str,
+        op: &str,
+        args: &[P<Expr>],
+        ty: rustc_middle::ty::Ty<'_>,
+    ) -> Option<Expr> {
+        // Linux ioctl and fcntl request numbers.
+        const FIONREAD: i32 = 0x541b;
+        const F_GETFL: i32 = 3;
+        let result = match (op, args) {
+            ("ioctl", [request, dst]) => {
+                if self.constant_int(request) != Some(FIONREAD) {
+                    return self.window_size(file, request, dst);
+                }
+                let output = self
+                    .ast_to_hir
+                    .get_expr(utils::ast::unwrap_cast_and_paren(dst).id, self.tcx)?;
+                let hir::ExprKind::AddrOf(_, Mutability::Mut, place) = output.kind else {
+                    return None;
+                };
+                let binding = local_id(place)?;
+                if self.tcx.typeck(binding.owner).node_type(binding) != self.tcx.types.i32 {
+                    return None;
+                }
+                let dst = self.tcx.hir_name(binding);
+                self.rustix_features.insert("fs");
+                self.nix = true;
+                return Some(expr!(
+                    "::rustix::io::ioctl_fionread({file}).map_or_else(
+                        |e| {{ ::nix::errno::Errno::set_raw(e.raw_os_error()); -1 }},
+                        |___count| {{ {dst} = ___count as i32; 0 }})"
+                ));
+            }
+            ("copy_file_range", [off_in, dst, off_out, len, flags])
+                if self.null_offset(off_in)
+                    && self.null_offset(off_out)
+                    && self.constant_int(flags) == Some(0) =>
+            {
+                let dst = self.descriptor(dst)?;
+                let len = pprust::expr_to_string(len);
+                self.rustix_features.insert("fs");
+                self.nix = true;
+                return Some(expr!(
+                    "::rustix::fs::copy_file_range({file}, None, {dst}, None, {len})
+                        .map_or_else(|e| {{ ::nix::errno::Errno::set_raw(e.raw_os_error()); -1 }},
+                                     |n| n as {ty})"
+                ));
+            }
+            ("lseek", _) => self.file_operation(file, op, args)?,
+            ("fstat", [dst]) => {
+                let (binding, fields) = self.metadata_fields(dst)?;
+                let name = self.tcx.hir_name(binding);
+                let stores = fields
+                    .into_iter()
+                    .map(|(field, _)| format!("{name}.{field} = ___stat.{field} as _;"))
+                    .collect::<String>();
+                expr!("::nix::sys::stat::fstat({file}).map_or(-1, |___stat| {{ {stores} 0 }})")
+            }
+            ("fcntl", [action]) if self.constant_int(action) == Some(F_GETFL) => {
+                expr!("::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::F_GETFL).unwrap_or(-1)")
+            }
+            ("posix_fadvise", [offset, len, advice]) => {
+                let advice = match self.constant_int(advice)? {
+                    0 => "NORMAL",
+                    1 => "RANDOM",
+                    2 => "SEQUENTIAL",
+                    3 => "WILLNEED",
+                    4 => "DONTNEED",
+                    5 => "NOREUSE",
+                    _ => return None,
+                };
+                let offset = pprust::expr_to_string(offset);
+                let len = pprust::expr_to_string(len);
+                expr!(
+                    "::nix::fcntl::posix_fadvise({file}, {offset}, {len},
+                    ::nix::fcntl::PosixFadviseAdvice::POSIX_FADV_{advice})
+                    .map_or_else(|e| e as i32, |_| 0)"
+                )
+            }
+            _ => return None,
+        };
+        self.nix_fs = true;
+        Some(result)
+    }
+
+    fn null_offset(&self, offset: &Expr) -> bool {
+        let Some(e) = self
+            .ast_to_hir
+            .get_expr(utils::ast::unwrap_cast_and_paren(offset).id, self.tcx)
+        else {
+            return false;
+        };
+        if let hir::ExprKind::Call(f, []) = e.kind
+            && let TyKind::FnDef(def, _) = self.tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
+        {
+            return !def.is_local() && self.tcx.item_name(*def).as_str() == "null_mut";
+        }
+        matches!(e.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
+    }
+
+    pub(super) fn system_name(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+        let [arg] = args else { return None };
+        let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, self.tcx)?;
+        let hir::ExprKind::AddrOf(_, Mutability::Mut, dst) = expr.kind else { return None };
+        let binding = local_id(dst)?;
+        let name = self.tcx.hir_name(binding);
+        let mut fields = std::collections::BTreeSet::new();
+        for &id in self.uses.get(&binding)? {
+            if id == dst.hir_id {
+                continue;
+            }
+            let read = parent_expr(self.tcx, id)?;
+            let hir::ExprKind::Field(_, field) = read.kind else { return None };
+            let ty = self.tcx.typeck(binding.owner).expr_ty(read);
+            if !matches!(ty.kind(), TyKind::Array(elem, _) if *elem == self.tcx.types.i8 || *elem == self.tcx.types.u8)
+                || !matches!(
+                    field.as_str(),
+                    "sysname" | "nodename" | "release" | "version" | "machine" | "domainname"
+                )
+            {
+                return None;
+            }
+            fields.insert(field.to_string());
+        }
+        let copies = fields.into_iter().map(|field| format!(
+            "for (dst, &src) in {name}.{field}.iter_mut().zip(___uname.{field}().to_bytes_with_nul()) {{
+                *dst = src as _;
+            }}"
+        )).collect::<String>();
+        self.rustix_features.insert("system");
+        Some(expr!(
+            "{{ let ___uname = ::rustix::system::uname(); {copies} 0i32 }}"
         ))
     }
 
@@ -245,7 +406,13 @@ impl TransformVisitor<'_> {
 
     // Copy only fields read from this local record, including reads through
     // a direct helper that borrows the record without letting it escape.
-    pub(super) fn metadata_output(&self, dst: &Expr, source: &str) -> Option<Expr> {
+    fn metadata_fields(
+        &self,
+        dst: &Expr,
+    ) -> Option<(
+        HirId,
+        std::collections::BTreeSet<(&'static str, &'static str)>,
+    )> {
         let dst = self.ast_to_hir.get_expr(unwrap_paren(dst).id, self.tcx)?;
         let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
         let binding = local_id(record)?;
@@ -297,6 +464,11 @@ impl TransformVisitor<'_> {
                 fields.insert(metadata_field(parent)?);
             }
         }
+        Some((binding, fields))
+    }
+
+    pub(super) fn metadata_output(&self, dst: &Expr, source: &str) -> Option<Expr> {
+        let (binding, fields) = self.metadata_fields(dst)?;
         let name = self.tcx.hir_name(binding);
         let stores = fields.into_iter().map(|(field, method)| {
             format!("{name}.{field} = ::std::os::unix::fs::MetadataExt::{method}(&___metadata) as _;")
@@ -324,6 +496,8 @@ impl TransformVisitor<'_> {
 fn metadata_field(e: &hir::Expr<'_>) -> Option<(&'static str, &'static str)> {
     let hir::ExprKind::Field(_, field) = e.kind else { return None };
     match field.as_str() {
+        "st_dev" => Some(("st_dev", "dev")),
+        "st_ino" => Some(("st_ino", "ino")),
         "st_mode" => Some(("st_mode", "mode")),
         "st_size" => Some(("st_size", "size")),
         "st_blksize" => Some(("st_blksize", "blksize")),

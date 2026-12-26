@@ -244,6 +244,119 @@ unsafe fn copy(file: &std::fs::File, n: usize) -> isize {
 }
 
 #[test]
+fn borrowed_descriptors_keep_unbuffered_io_and_metadata() {
+    let result = run_test(
+        r#"
+use std::os::fd::{AsRawFd, BorrowedFd};
+struct Info { st_dev: u64, st_ino: u64 }
+extern "C" {
+    fn fstat(fd: i32, info: *mut Info) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
+    fn ioctl(fd: i32, cmd: u64, ...) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> i64;
+}
+const FIONREAD: i32 = 0x541b;
+unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8]) -> i64 {
+    let mut info = Info { st_dev: 0, st_ino: 0 };
+    fstat(fd.as_raw_fd(), &raw mut info);
+    if info.st_dev == info.st_ino { return -1; }
+    fcntl(1, 3);
+    lseek(fd.as_raw_fd(), 0, 1);
+    posix_fadvise(fd.as_raw_fd(), 0, 0, 2);
+    let mut n = 0;
+    if ioctl(fd.as_raw_fd(), FIONREAD as u64, &mut n as *mut i32) < 0 { return -1; }
+    let count = read(fd.as_raw_fd(), buf.as_mut_ptr(), (n as usize).min(buf.len()));
+    if count < 0 { return count as i64; }
+    write(1, buf.as_ptr(), count as usize)
+}
+"#,
+        &[
+            "info.st_dev =",
+            "info.st_ino =",
+            "FcntlArg::F_GETFL",
+            "Whence::SeekCur",
+            "POSIX_FADV_SEQUENTIAL",
+            "ioctl_fionread",
+            "n = ___count as i32",
+            "Errno::set_raw",
+            "::nix::unistd::read(",
+            "::nix::unistd::write(",
+        ],
+        &["fd.as_raw_fd()", "from_raw_fd", "from_raw_parts"],
+    );
+    assert!(result.nix_fs);
+    assert_eq!(result.rustix_features, ["fs"]);
+}
+
+#[test]
+fn range_copy_requires_known_descriptors_implicit_offsets_and_zero_flags() {
+    let code = r#"
+use std::os::fd::{AsRawFd, BorrowedFd};
+extern "C" {
+    fn copy_file_range(src: i32, p: *mut i64, dst: i32, q: *mut i64, n: usize, flags: u32) -> i64;
+}
+unsafe fn copy(fd: BorrowedFd<'_>, offset: *mut i64, n: usize, flags: u32) -> i64 {
+    copy_file_range(fd.as_raw_fd(), std::ptr::null_mut(), 1, 0 as *mut i64, n, 0)
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "::rustix::fs::copy_file_range(",
+            "::std::io::stdout()",
+            "Errno::set_raw(",
+        ],
+        &["fd.as_raw_fd()"],
+    );
+    assert!(result.nix);
+    assert_eq!(result.rustix_features, ["fs"]);
+    for unsupported in [
+        code.replace("std::ptr::null_mut()", "offset"),
+        code.replace("0 as *mut i64", "offset"),
+        code.replace(", 1, 0 as", ", 8, 0 as"),
+        code.replace("n, 0)", "n, flags)"),
+    ] {
+        let result = run_test(
+            &unsupported,
+            &["copy_file_range(fd.as_raw_fd()"],
+            &["::rustix"],
+        );
+        assert!(!result.nix && result.rustix_features.is_empty());
+    }
+}
+
+#[test]
+fn uname_copies_observed_fields_including_the_terminator() {
+    let code = r#"
+struct utsname { release: [i8; 65], machine: [u8; 65], version: [i8; 65] }
+extern "C" { fn uname(info: *mut utsname) -> i32; }
+unsafe fn version() -> i8 {
+    let mut u = utsname { release: [0; 65], machine: [0; 65], version: [0; 65] };
+    uname(&mut u);
+    u.release[0] + u.machine[0] as i8
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "::rustix::system::uname()",
+            ".release().to_bytes_with_nul()",
+            ".machine().to_bytes_with_nul()",
+        ],
+        &[".version().to_bytes_with_nul()", "uname(&mut u)"],
+    );
+    assert_eq!(result.rustix_features, ["system"]);
+    run_test(
+        &code.replace("uname(&mut u);", "uname(&mut u); let borrowed = &u;"),
+        &["uname(&mut u)"],
+        &["::rustix::system::uname()"],
+    );
+}
+
+#[test]
 fn raw_descriptors_and_unknown_requests_stay_native() {
     let result = run_test(
         r#"

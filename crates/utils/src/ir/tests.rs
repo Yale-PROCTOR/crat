@@ -600,6 +600,37 @@ fn test_thir_to_mir_repeated_assertions() {
 }
 
 #[test]
+fn slice_pattern_success_follows_the_true_length_test() {
+    for pattern in ["[x]", "[x, ..]"] {
+        let code = format!(
+            "fn f(items: &[i32]) -> i32 {{
+                if let {pattern} = items {{ x.abs() }} else {{ items.len() as i32 }}
+            }}"
+        );
+        compilation::run_compiler_on_str(&code, |tcx| {
+            let def_id = tcx
+                .hir_body_owners()
+                .find(|id| tcx.item_name(id.to_def_id()).as_str() == "f")
+                .unwrap();
+            let mapping = map_thir_to_mir(def_id, false, tcx);
+            let branch = mapping.if_to_bbs.values().next().unwrap();
+            assert!(branch.true_blocks.is_disjoint(&branch.false_blocks));
+            let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
+            let rustc_middle::mir::TerminatorKind::SwitchInt { targets, .. } = &body.basic_blocks
+                [rustc_middle::mir::START_BLOCK]
+                .terminator()
+                .kind
+            else {
+                panic!("expected a length test")
+            };
+            assert_eq!(branch.true_entry, targets.target_for_value(1));
+            assert_eq!(branch.false_entry, targets.target_for_value(0));
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn test_thir_to_mir_repeated_macro_branches() {
     for code in [
         r#"

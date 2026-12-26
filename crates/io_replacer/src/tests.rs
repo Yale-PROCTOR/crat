@@ -37,6 +37,25 @@ fn local_constructor_keeps_its_rewritten_io_argument() {
 }
 
 #[test]
+fn rust_stream_bindings_keep_their_original_owner() {
+    run_test(
+        r#"
+mod local {
+    use std::os::fd::AsFd;
+    pub fn borrow() {
+        let stdin = std::io::stdin();
+        let fd = stdin.as_fd();
+        let _ = fd;
+    }
+    pub fn add(stdout: i32, stderr: i32) -> i32 { stdout + stderr }
+}
+"#,
+        &["stdin.as_fd()", "stdout + stderr"],
+        &["std::io::stdin().as_fd()"],
+    );
+}
+
+#[test]
 fn test_stdin() {
     run_test(
         "unsafe fn f() { fgetc(stdin); }",

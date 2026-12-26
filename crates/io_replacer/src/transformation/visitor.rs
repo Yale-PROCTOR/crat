@@ -1655,9 +1655,13 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
             ExprKind::Path(None, path) => {
                 if let [seg] = &path.segments[..] {
                     let name = seg.ident.name.as_str();
-                    if (name == "stdin" && !self.is_stdin_unsupported)
+                    if ((name == "stdin" && !self.is_stdin_unsupported)
                         || name == "stdout"
-                        || name == "stderr"
+                        || name == "stderr")
+                        && let Some(original) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+                        && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = original.kind
+                        && let Res::Def(hir::def::DefKind::Static { .. }, id) = path.res
+                        && self.tcx.is_foreign_item(id)
                     {
                         let new_expr = expr!("std::io::{}()", name);
                         self.replace_expr(expr, new_expr);

@@ -720,7 +720,13 @@ impl TransformVisitor<'_> {
                     pprust::expr_to_string(&args[0])
                 ));
             }
-            "isatty" | "read" | "write" | "ioctl" => return self.descriptor_call(name, args),
+            "uname" => return self.system_name(args),
+            "isatty" | "read" | "write" | "ioctl" | "lseek" | "fstat" | "fcntl"
+            | "posix_fadvise" | "copy_file_range" => {
+                let call = self.ast_to_hir.get_expr(id, self.tcx)?;
+                let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
+                return self.descriptor_call(name, args, ty);
+            }
             "send" | "recv" => {
                 let stream = self.descriptor_borrow(args.first()?, "std::net::TcpStream")?;
                 let call = self.ast_to_hir.get_expr(id, self.tcx)?;

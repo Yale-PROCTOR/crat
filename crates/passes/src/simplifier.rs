@@ -87,9 +87,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 && self.tcx.typeck(e.hir_id.owner).type_dependent_def_id(e.hir_id).is_none()
                 && let Some(loc) = self.hir_expr_to_loc(e)
             {
-                !self
-                    .dead_assignments
-                    .contains(&(e.hir_id.owner.def_id, loc))
+                !self.dead_assignments.contains(&loc)
             } else {
                 true
             }
@@ -107,9 +105,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             && let hir::PatKind::Binding(_, hir_id, _, _) = hir_let_stmt.pat.kind
             && let Some(init) = hir_let_stmt.init
             && let Some(loc) = self.hir_expr_to_loc(init)
-            && self
-                .dead_assignments
-                .contains(&(hir_let_stmt.hir_id.owner.def_id, loc))
+            && self.dead_assignments.contains(&loc)
         {
             let typeck = self.tcx.typeck(hir_let_stmt.hir_id.owner);
             let ty = typeck.node_type(hir_id);
@@ -259,19 +255,17 @@ impl<'tcx> AstVisitor<'tcx> {
         self.tcx.parent(variant_def_id).as_local()
     }
 
-    fn hir_expr_to_loc(&self, expr: &hir::Expr<'tcx>) -> Option<Location> {
+    fn hir_expr_to_loc(&self, expr: &hir::Expr<'tcx>) -> Option<(LocalDefId, Location)> {
         let expr = utils::hir::unwrap_drop_temps(expr);
-        let (thir, _) = self.tcx.thir_body(expr.hir_id.owner).unwrap();
+        // A closure shares its enclosing item's HIR owner but has its own
+        // THIR expression indices and MIR locations.
+        let owner = self.tcx.hir_enclosing_body_owner(expr.hir_id);
+        let thir_to_mir = self.thir_to_mir.get(&owner)?;
+        let (thir, _) = self.tcx.thir_body(owner).unwrap();
         let thir = thir.borrow();
-        if let Some(expr_id) = self.hir_to_thir.exprs.get(&expr.hir_id)
-            && let expr_id = thir_unwrap_use(*expr_id, &thir)
-            && let Some(thir_to_mir) = self.thir_to_mir.get(&expr.hir_id.owner.def_id)
-            && let Some(locs) = thir_to_mir.expr_to_locs.get(&expr_id)
-        {
-            locs.first().copied()
-        } else {
-            None
-        }
+        let expr_id = thir_unwrap_use(*self.hir_to_thir.exprs.get(&expr.hir_id)?, &thir);
+        let loc = *thir_to_mir.expr_to_locs.get(&expr_id)?.first()?;
+        Some((owner, loc))
     }
 
     fn visit_post(&self, expr: &mut Expr) {
@@ -776,6 +770,25 @@ mod tests {
                 "Expected not to find `{exclude}` in:\n{s}"
             );
         }
+    }
+
+    #[test]
+    fn closure_stores_do_not_share_liveness_with_the_enclosing_function() {
+        run_test(
+            r#"
+fn fill(pair: Option<(u64, u64)>) -> (u64, u64) {
+    let mut dead = 0;
+    dead = 1; dead = 2; dead = 3; dead = 4;
+    let mut result = (0, 0);
+    pair.map(|src| {
+        result.0 = src.0;
+        result.1 = src.1;
+    });
+    result
+}"#,
+            &["result.0 = src.0;", "result.1 = src.1;"],
+            &["dead = 4;"],
+        );
     }
 
     #[test]

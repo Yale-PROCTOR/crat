@@ -5959,7 +5959,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     }
                     return PtrKind::Slice(m);
                 }
-                PtrCtx::Deref(_) => panic!(),
+                // Dereferencing a byte string itself copies the entire array.
+                PtrCtx::Deref(_) if lhs_ty.is_ref() => return PtrKind::Ref(false),
+                PtrCtx::Deref(m) => return PtrKind::Raw(m),
             }
         }
 

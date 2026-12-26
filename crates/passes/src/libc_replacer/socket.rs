@@ -343,7 +343,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         Some(())
     }
 
-    fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
         match (op, args) {
             ("fstat", [dst]) => self.metadata_output(dst, &format!("{file}.metadata()")),
             ("ftruncate", [len]) => {

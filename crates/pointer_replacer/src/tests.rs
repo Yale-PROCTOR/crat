@@ -4707,6 +4707,22 @@ pub unsafe fn get(i: usize) -> usize {
 }
 
 #[test]
+fn dereferencing_a_byte_literal_preserves_the_array() {
+    run_test(
+        r#"
+struct Header { tag: [u8; 4] }
+pub fn load() -> u8 {
+    let mut h = Header { tag: *b"abcd" };
+    h.tag[1] += 1;
+    h.tag[1]
+}
+"#,
+        &[r#"*b"abcd""#],
+        &["bytemuck::cast_slice"],
+    );
+}
+
+#[test]
 fn static_signed_byte_slice_preserves_bytes_and_nul() {
     run_test(
         r#"
