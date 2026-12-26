@@ -157,7 +157,7 @@ pub fn libc_call<'tcx>(
         ),
         "sscanf" => {
             mark_args_bottom(
-                &args[..1.min(args.len())],
+                &args[..2.min(args.len())],
                 local_decls,
                 locals,
                 struct_fields,

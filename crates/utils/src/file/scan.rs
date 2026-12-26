@@ -1,16 +1,24 @@
 use rustc_ast::{Expr, ExprKind, LitKind, Mutability, ptr::P};
 use rustc_ast_pretty::pprust;
 use rustc_hash::FxHashSet;
-use rustc_hir::{self as hir, def::Res};
+use rustc_hir::{
+    self as hir,
+    def::{DefKind, Res},
+};
 use rustc_middle::ty::{IntTy, Ty, TyCtxt, TyKind, UintTy};
 use rustc_span::sym;
 use xj_scanf_core::{DataModel, Format, IntKind, Slot, c_bytes};
 
-use crate::{ast::unwrap_cast_and_paren, expr};
+use crate::{
+    ast::unwrap_cast_and_paren,
+    expr,
+    ir::{buffer_element, path_uses},
+};
 
 #[derive(Debug)]
 pub struct Scan {
     format: String,
+    cast_format: bool,
     targets: Vec<Target>,
 }
 
@@ -42,6 +50,65 @@ fn scalar_slot(ty: Ty<'_>) -> Option<Slot> {
     })
 }
 
+// A private helper may forward a format parameter. Use one literal for
+// target inference only if all callers agree on the conversion requirements.
+fn forwarded_format<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    receiver: &hir::Expr<'_>,
+) -> Option<(&'tcx [u8], String, bool)> {
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = receiver.kind else { return None };
+    let Res::Local(id) = path.res else { return None };
+    let owner = id.owner.def_id;
+    if tcx.def_kind(owner) != DefKind::Fn || tcx.visibility(owner).is_public() {
+        return None;
+    }
+    let params = tcx.hir_body_owned_by(owner).params;
+    let index = params.iter().position(|p| p.pat.hir_id == id)?;
+    let hir::PatKind::Binding(hir::BindingMode::NONE, _, ident, None) = params[index].pat.kind
+    else {
+        return None;
+    };
+    let ty = tcx.typeck(owner).node_type(id);
+    let TyKind::Slice(elem) = ty.peel_refs().kind() else { return None };
+    let signed = *elem == tcx.types.i8;
+    if !signed && *elem != tcx.types.u8 {
+        return None;
+    }
+    let mut sample: Option<&[u8]> = None;
+    for use_id in path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id())) {
+        let hir::Node::Expr(call) = tcx.parent_hir_node(use_id) else { return None };
+        let hir::ExprKind::Call(callee, args) = call.kind else { return None };
+        if callee.hir_id != use_id {
+            return None;
+        }
+        let mut arg = args.get(index)?;
+        if let hir::ExprKind::Call(func, [bytes]) = arg.kind {
+            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
+            let Res::Def(DefKind::Fn, def) = path.res else { return None };
+            if tcx.crate_name(def.krate).as_str() != "bytemuck"
+                || tcx.item_name(def).as_str() != "cast_slice"
+            {
+                return None;
+            }
+            arg = bytes;
+        }
+        let hir::ExprKind::Lit(lit) = arg.kind else { return None };
+        let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+        if let Some(previous) = sample
+            && !Format::requirements(previous).eq(Format::requirements(bytes))
+        {
+            return None;
+        }
+        sample = Some(bytes);
+    }
+    let code = if signed {
+        format!("bytemuck::cast_slice::<i8, u8>({ident})")
+    } else {
+        ident.to_string()
+    };
+    Some((sample?, code, signed))
+}
+
 impl Scan {
     pub fn new<'tcx>(tcx: TyCtxt<'tcx>, name: &str, args: &[hir::Expr<'tcx>]) -> Option<Self> {
         let (fmt, args) = match (name, args) {
@@ -54,9 +121,16 @@ impl Scan {
         {
             literal = receiver;
         }
-        let hir::ExprKind::Lit(lit) = literal.kind else { return None };
-        let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
-        let bytes = c_bytes(bytes);
+        let (bytes, format, cast_format) = if let hir::ExprKind::Lit(lit) = literal.kind
+            && let LitKind::ByteStr(bytes, _) = &lit.node
+        {
+            let bytes = c_bytes(bytes);
+            (bytes, format!("b\"{}\"", bytes.escape_ascii()), false)
+        } else if name == "sscanf" {
+            forwarded_format(tcx, literal)?
+        } else {
+            return None;
+        };
         let mut requirements = Format::requirements(bytes);
         let typeck = tcx.typeck(fmt.hir_id.owner);
         let mut targets = Vec::with_capacity(args.len());
@@ -73,13 +147,12 @@ impl Scan {
             let (target, place) = if requirement.accepts(Slot::Bytes, &DataModel::HOST)
                 && let hir::ExprKind::MethodCall(method, receiver, [], _) = inner.kind
                 && method.ident.name.as_str() == "as_mut_ptr"
-                && let TyKind::Array(elem, _) | TyKind::Slice(elem) =
-                    typeck.expr_ty(receiver).peel_refs().kind()
-                && (*elem == tcx.types.i8 || *elem == tcx.types.u8)
+                && let Some(elem) = buffer_element(tcx, typeck.expr_ty(receiver))
+                && (elem == tcx.types.i8 || elem == tcx.types.u8)
             {
                 (
                     Target::Bytes {
-                        signed: *elem == tcx.types.i8,
+                        signed: elem == tcx.types.i8,
                     },
                     receiver,
                 )
@@ -93,9 +166,7 @@ impl Scan {
                     (Target::Scalar, place)
                 } else if let hir::ExprKind::MethodCall(method, receiver, [], _) = inner.kind
                     && method.ident.name.as_str() == "as_mut_ptr"
-                    && let TyKind::Array(elem, _) | TyKind::Slice(elem) =
-                        typeck.expr_ty(receiver).peel_refs().kind()
-                    && elem == pointee
+                    && buffer_element(tcx, typeck.expr_ty(receiver)) == Some(*pointee)
                 {
                     (Target::First, receiver)
                 } else {
@@ -127,14 +198,15 @@ impl Scan {
             return None;
         }
         Some(Self {
-            format: format!("b\"{}\"", bytes.escape_ascii()),
+            format,
+            cast_format,
             targets,
         })
     }
 
     pub fn call(&self, name: &str, input: String, args: &[P<Expr>]) -> (Expr, bool) {
         let mut targets = Vec::new();
-        let mut bytemuck = false;
+        let mut bytemuck = self.cast_format;
         for (target, arg) in self.targets.iter().zip(args) {
             let target = match target {
                 Target::Scalar => {

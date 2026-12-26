@@ -404,6 +404,35 @@ unsafe fn f(p: *mut *mut u8) -> i32 {
 }
 
 #[test]
+fn sscanf_accepts_compatible_forwarded_formats_and_bounded_vectors() {
+    let code = r#"
+unsafe fn part(input: &[i8], fmt: &[i8]) -> i32 {
+    let mut out = Vec::from([0i8; 32]);
+    sscanf(input.as_ptr(), fmt.as_ptr(), out.as_mut_ptr())
+}
+unsafe fn parse(input: &[i8]) -> i32 {
+    part(input, bytemuck::cast_slice(b"%[^,]\0")) +
+        part(input, bytemuck::cast_slice(b":%s\0"))
+}"#;
+    run_test(
+        code,
+        &[
+            "::xj_scanf::sscanf(",
+            "bytemuck::cast_slice::<i8, u8>(fmt)",
+            "cast_slice_mut::<i8, u8>",
+        ],
+        &["sscanf(input.as_ptr()"],
+    );
+    for other in [r#"bytemuck::cast_slice(b"%hhd\0")"#, "input"] {
+        run_test(
+            &code.replace(r#"bytemuck::cast_slice(b":%s\0")"#, other),
+            &["sscanf(input.as_ptr()"],
+            &["::xj_scanf::sscanf("],
+        );
+    }
+}
+
+#[test]
 fn test_sscanf_rejects_unbounded_or_invalid_targets() {
     run_test(
         r#"

@@ -24,7 +24,7 @@ use utils::{
     bytemuck::{
         BytemuckDerivePlan, BytemuckDeriveVisitor, BytemuckRequirement, BytemuckTypeClassifier,
     },
-    ir::{AstToHir, is_option, mir_ty_to_string},
+    ir::{AstToHir, is_option, mir_ty_to_string, path_uses},
 };
 
 use super::{
@@ -771,6 +771,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
 
             if let LocalKind::Init(box rhs) | LocalKind::InitElse(box rhs, _) = &mut local.kind {
                 let hir_rhs = let_stmt.init.unwrap();
+                if self.byte_slice_arrays.reads.contains(&hir_rhs.hir_id) {
+                    return;
+                }
                 if !self.try_bridge_raw_root(rhs, hir_rhs, lhs_kind, lhs_inner_ty, Some(hir_id)) {
                     self.transform_rhs(rhs, hir_rhs, lhs_kind);
                 }
@@ -1360,10 +1363,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         }
                         _ => (&**e, "0".to_owned()),
                     };
-                    *expr = utils::expr!(
-                        "({})[({index}) as usize].as_ptr()",
-                        pprust::expr_to_string(base)
-                    );
+                    let element = format!("({})[({index}) as usize]", pprust::expr_to_string(base));
+                    *expr = if matches!(
+                        self.tcx.parent_hir_node(hir_expr.hir_id),
+                        hir::Node::LetStmt(_)
+                    ) {
+                        utils::expr!("{element}")
+                    } else {
+                        utils::expr!("{element}.as_ptr()")
+                    };
                     return;
                 }
                 let hir::ExprKind::Unary(UnOp::Deref, hir_e) = hir_expr.kind else {
@@ -1708,29 +1716,6 @@ fn borrowed_raw_param_facts(expr: &hir::Expr<'_>, target: HirId) -> BorrowedRawP
     };
     visitor.visit_expr(expr);
     visitor.facts
-}
-
-fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
-    struct Uses(Res, Vec<HirId>);
-    impl<'tcx> Visitor<'tcx> for Uses {
-        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
-                && path.res == self.0
-            {
-                self.1.push(expr.hir_id);
-            }
-            intravisit::walk_expr(self, expr);
-        }
-    }
-    let mut uses = Uses(target, vec![]);
-    if let Res::Local(binding) = target {
-        uses.visit_body(tcx.hir_body_owned_by(binding.owner.def_id));
-    } else {
-        for owner in tcx.hir_body_owners() {
-            uses.visit_body(tcx.hir_body_owned_by(owner));
-        }
-    }
-    uses.1
 }
 
 fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {

@@ -1399,6 +1399,42 @@ fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
 }
 
 #[test]
+fn sscanf_format_is_a_string_even_when_forwarded() {
+    run_test(
+        r#"
+extern "C" { fn sscanf(input: *const i8, fmt: *const i8, ...) -> i32; }
+pub unsafe fn read(input: *const i8, fmt: *const i8) -> i32 {
+    let mut buf = [0i8; 20];
+    sscanf(input, fmt, buf.as_mut_ptr())
+}"#,
+        &["input: &[i8]", "fmt: &[i8]", "(fmt).as_ptr()"],
+        &["fmt: Option"],
+    );
+}
+
+#[test]
+fn argument_array_supports_a_borrowed_local_and_usage_message() {
+    let code = argument_array_program(
+        r#"
+        extern "C" { fn fprintf(file: *mut i8, fmt: *const i8, ...) -> i32; }
+        fprintf(std::ptr::null_mut(), b"%s\0" as *const u8 as *const i8, *words.offset(0));
+        let input: *mut i8 = *words.offset(1);
+        atoi(input.offset(1))
+    "#,
+    );
+    run_test(
+        &code,
+        &["words: &[&[i8]]", "input: &[i8]"],
+        &[".into_raw()", "from_raw_parts"],
+    );
+    run_test(
+        &code.replace("atoi(input", "*input.offset(1) = 0; atoi(input"),
+        &[".into_raw()"],
+        &["&[&[i8]]"],
+    );
+}
+
+#[test]
 fn unused_argument_array_can_borrow_the_callers_buffers() {
     let code = argument_array_program("0").replace("*mut *mut i8", "*mut *const i8");
     run_test(

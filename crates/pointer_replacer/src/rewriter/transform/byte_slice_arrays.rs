@@ -45,7 +45,9 @@ fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
     // formats whose conversions all read narrow strings.
     let fmt = if hir_call_matches_foreign_name(tcx, call, "printf") {
         args.first()?
-    } else if hir_call_matches_foreign_name(tcx, call, "err") {
+    } else if hir_call_matches_foreign_name(tcx, call, "err")
+        || hir_call_matches_foreign_name(tcx, call, "fprintf")
+    {
         args.get(1)?
     } else {
         return None;
@@ -157,8 +159,21 @@ impl ByteSliceArrays {
         Some(())
     }
 
-    fn record_use(&mut self, tcx: TyCtxt<'_>, param: HirId, path: HirId) -> Option<()> {
+    fn record_use(
+        &mut self,
+        visitor: &TransformVisitor<'_, '_>,
+        param: HirId,
+        path: HirId,
+    ) -> Option<()> {
+        let tcx = visitor.tcx;
         let read = element(tcx, path)?;
+        if let hir::Node::LetStmt(local) = tcx.parent_hir_node(read.hir_id)
+            && let hir::PatKind::Binding(_, id, _, _) = local.pat.kind
+            && matches!(visitor.effective_ptr_kind(id), Some(PtrKind::Slice(false)))
+        {
+            self.reads.insert(read.hir_id);
+            return Some(());
+        }
         if string_read(tcx, read.hir_id).is_some() {
             self.reads.insert(read.hir_id);
             return Some(());
@@ -279,7 +294,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let mut pending = ByteSliceArrays::default();
         for path in paths {
-            pending.record_use(tcx, param, path)?;
+            pending.record_use(self, param, path)?;
         }
         if !pending.executions.is_empty() {
             if !terminated {

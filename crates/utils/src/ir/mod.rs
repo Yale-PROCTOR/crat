@@ -1,7 +1,12 @@
 //! utils for working with HIR and MIR
 
 use rustc_ast as ast;
-use rustc_hir::definitions::DefPathData;
+use rustc_hir::{
+    self as hir, HirId,
+    def::Res,
+    definitions::DefPathData,
+    intravisit::{self, Visitor},
+};
 use rustc_middle::{
     mir::{Body, TerminatorKind},
     query::IntoQueryParam,
@@ -40,6 +45,37 @@ pub fn ty_size<'tcx>(
     layout.size.bytes()
 }
 
+pub fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
+    struct Uses(Res, Vec<HirId>);
+    impl<'tcx> Visitor<'tcx> for Uses {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
+                && path.res == self.0
+            {
+                self.1.push(expr.hir_id);
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses(target, vec![]);
+    if let Res::Local(binding) = target {
+        uses.visit_body(tcx.hir_body_owned_by(binding.owner.def_id));
+    } else {
+        for owner in tcx.hir_body_owners() {
+            uses.visit_body(tcx.hir_body_owned_by(owner));
+        }
+    }
+    uses.1
+}
+
+pub(crate) fn buffer_element<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+    match ty.peel_refs().kind() {
+        ty::Array(elem, _) | ty::Slice(elem) => Some(*elem),
+        ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did()) => Some(args.type_at(0)),
+        _ => None,
+    }
+}
+
 pub fn array_of_as_ptr<'e, 'tcx>(
     e: &'e ast::Expr,
     ast_to_hir: &AstToHir,
@@ -51,15 +87,7 @@ pub fn array_of_as_ptr<'e, 'tcx>(
         && let Some(hir_e) = ast_to_hir.get_expr(call.receiver.id, tcx)
     {
         let typeck = tcx.typeck(hir_e.hir_id.owner);
-        let ty = typeck.expr_ty(hir_e).peel_refs();
-        let ty = match ty.kind() {
-            ty::TyKind::Array(ty, _) | ty::TyKind::Slice(ty) => *ty,
-            ty::TyKind::Adt(adt_def, gargs) if tcx.item_name(adt_def.did()) == sym::Vec => {
-                let ty::GenericArgKind::Type(ty) = gargs[0].kind() else { panic!() };
-                ty
-            }
-            _ => return None,
-        };
+        let ty = buffer_element(tcx, typeck.expr_ty(hir_e))?;
         Some((&call.receiver, ty))
     } else {
         None

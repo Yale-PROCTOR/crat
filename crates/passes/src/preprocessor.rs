@@ -560,7 +560,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             }
         }
 
-        // Replace [*const i8; N] array string literal statics with [&[i8]; N]
+        // Store read-only literal tables as slices, even for C char * entries.
         if let ItemKind::Static(box ref mut static_item) = item.kind
             && let Some(def_id) = self.ast_to_hir.global_map.get(&item.id)
             && self.array_string_literal_statics.contains(def_id)
@@ -1550,7 +1550,7 @@ struct HirCtx {
     /// static def_ids whose type is *const i8 and initializer is a byte string literal
     string_literal_statics: FxHashSet<LocalDefId>,
     string_literal_static_excludes: FxHashSet<LocalDefId>,
-    /// static def_ids whose type is [*const i8; N] with all byte string literal elements,
+    /// static def_ids for character pointer tables with all byte string literal elements,
     /// where every use is an index expression
     array_string_literal_statics: FxHashSet<LocalDefId>,
     array_string_literal_static_excludes: FxHashSet<LocalDefId>,
@@ -1600,7 +1600,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 }
             }
             if let ty::TyKind::Array(elem_ty, _) = mir_ty.kind()
-                && let ty::TyKind::RawPtr(inner, ty::Mutability::Not) = elem_ty.kind()
+                && let ty::TyKind::RawPtr(inner, _) = elem_ty.kind()
                 && (*inner == self.tcx.types.i8)
             {
                 let body = self.tcx.hir_body(body_id);
@@ -1789,7 +1789,13 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         },
                     ) = parent
                     {
-                        if is_lhs_or_addr_of(parent_expr, self.tcx) {
+                        let types = self.tcx.typeck(expr.hir_id.owner);
+                        if is_lhs_or_addr_of(parent_expr, self.tcx)
+                            || !matches!(
+                                types.expr_ty_adjusted(parent_expr).kind(),
+                                ty::RawPtr(_, Mutability::Not)
+                            )
+                        {
                             self.ctx
                                 .array_string_literal_static_excludes
                                 .insert(local_def_id);
@@ -2809,6 +2815,26 @@ pub unsafe extern "C" fn foo() {
             "#,
             &["[&[i8]; 2]", "as_ptr()"],
             &["[*const core::ffi::c_char; 2]"],
+        );
+    }
+
+    #[test]
+    fn literal_table_with_mutable_pointers_requires_const_uses() {
+        let table = r#"
+extern "C" { fn read(p: *const i8); fn write(p: *mut i8); }
+static mut TABLE: [*mut i8; 1] = [b"text\0" as *const u8 as *mut i8];
+pub unsafe fn call() { read(TABLE[0]); }
+"#;
+        run_test(table, &["[&[i8]; 1]", "TABLE[0].as_ptr()"], &[]);
+        run_test(
+            &table.replace("read(TABLE", "write(TABLE"),
+            &["[*mut i8; 1]"],
+            &[".as_ptr()"],
+        );
+        run_test(
+            &table.replace("read(TABLE[0]);", "TABLE[0] = std::ptr::null_mut();"),
+            &["[*mut i8; 1]"],
+            &[".as_ptr()"],
         );
     }
 
