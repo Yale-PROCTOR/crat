@@ -686,6 +686,12 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            "log" | "logf" => {
+                let [arg] = args else { return None };
+                let float = if name == "logf" { "f32" } else { "f64" };
+                let arg = pprust::expr_to_string(arg);
+                return Some(expr!("{float}::ln({arg})"));
+            }
             "exit" => {
                 let [arg] = args else { return None };
                 let arg = pprust::expr_to_string(arg);

@@ -514,6 +514,32 @@ pub unsafe fn fail(code: i32) -> ! {
 }
 
 #[test]
+fn memcpy_uses_the_current_part_of_each_slice_cursor() {
+    run_test(
+        r#"
+extern "C" {
+    fn memcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize);
+}
+pub struct SliceCursorMut<'a, T>(&'a mut [T]);
+impl<T> SliceCursorMut<'_, T> {
+    pub fn as_mut_ptr(&mut self) -> *mut T { self.0.as_mut_ptr() }
+    pub fn as_slice_mut(&mut self) -> &mut [T] { self.0 }
+}
+pub struct SliceCursor<'a, T>(&'a [T]);
+impl<T> SliceCursor<'_, T> {
+    pub fn as_ptr(&self) -> *const T { self.0.as_ptr() }
+    pub fn as_slice(&self) -> &[T] { self.0 }
+}
+pub unsafe fn update(mut dst: SliceCursorMut<'_, u32>, src: SliceCursor<'_, u32>) {
+    memcpy(dst.as_mut_ptr() as *mut _, src.as_ptr() as *const _, core::mem::size_of::<[u32; 4]>());
+}
+"#,
+        &["as_slice_mut()", "as_slice()", "copy_from_slice"],
+        &["memcpy(dst."],
+    );
+}
+
+#[test]
 fn memcpy_reborrows_the_destination_through_a_mutable_reference() {
     run_test(
         r#"
@@ -1184,6 +1210,21 @@ pub unsafe fn foo(mut c: core::ffi::c_char) -> core::ffi::c_int {
             ".is_whitespace()",
             ".is_ascii_whitespace()",
         ],
+    );
+}
+
+#[test]
+fn foreign_logarithms_keep_their_precision() {
+    run_test(
+        r#"
+extern "C" { fn log(x: f64) -> f64; fn logf(x: f32) -> f32; }
+unsafe fn entropy(n: usize) -> (f64, f32) {
+    (log(n as f64), logf(1.0))
+}
+fn report(log: fn(i32)) { log(1) }
+"#,
+        &["f64::ln(n as f64)", "f32::ln(1.0)", "log(1)"],
+        &["log(n as f64)", "logf(1.0)"],
     );
 }
 

@@ -79,6 +79,21 @@ fn element_index(read: &hir::Expr<'_>) -> Option<u128> {
     Some(n.0)
 }
 
+fn argument_index(tcx: TyCtxt<'_>, read: &hir::Expr<'_>) -> Option<String> {
+    if let Some(index) = element_index(read) {
+        return Some(index.to_string());
+    }
+    let hir::ExprKind::Unary(_, ptr) = read.kind else { return None };
+    let hir::ExprKind::MethodCall(_, _, [index], _) = ptr.kind else { return None };
+    let index = match index.kind {
+        hir::ExprKind::Cast(inner, _) => inner,
+        _ => index,
+    };
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = index.kind else { return None };
+    let Res::Local(binding) = path.res else { return None };
+    Some(format!("{} as usize", tcx.hir_name(binding)))
+}
+
 impl ByteSliceArrays {
     // A saved string needs its own storage since it outlives the argument borrow.
     fn save_string(&mut self, tcx: TyCtxt<'_>, dst: &hir::Expr<'_>) -> Option<()> {
@@ -234,7 +249,7 @@ impl ByteSliceArrays {
             if !matches!(visitor.expr_ctx(byte), ExprCtx::Rvalue) {
                 return None;
             }
-            let i = element_index(read)?;
+            let i = argument_index(tcx, read)?;
             let j = element_index(byte)?;
             self.replacements
                 .insert(byte.hir_id, utils::expr!("{array}[{i}][{j}]"));
@@ -271,7 +286,7 @@ impl ByteSliceArrays {
         let hir::ExprKind::Path(hir::QPath::Resolved(_, dest)) = lhs.kind else { return None };
         let [segment] = dest.segments else { return None };
         let name = segment.ident;
-        let index = element_index(read)?;
+        let index = argument_index(tcx, read)?;
         let assignment = if suffix {
             self.command_suffix(tcx, lhs)?;
             utils::expr!("{name} = &{array}[{index}..]")
@@ -279,8 +294,15 @@ impl ByteSliceArrays {
             if rhs.hir_id != read.hir_id {
                 return None;
             }
-            self.save_string(tcx, lhs)?;
-            utils::expr!("{name} = {array}[{index}].to_vec()")
+            if let Res::Local(id) = dest.res {
+                if visitor.effective_ptr_kind(id) != Some(PtrKind::Slice(false)) {
+                    return None;
+                }
+                utils::expr!("{name} = {array}[{index}]")
+            } else {
+                self.save_string(tcx, lhs)?;
+                utils::expr!("{name} = {array}[{index}].to_vec()")
+            }
         };
         self.replacements.insert(parent.hir_id, assignment);
         Some(())

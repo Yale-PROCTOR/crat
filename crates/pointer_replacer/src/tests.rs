@@ -1609,6 +1609,30 @@ fn argument_array_supports_a_borrowed_local_and_usage_message() {
 }
 
 #[test]
+fn argument_array_supports_indexed_byte_tests_and_local_assignments() {
+    let code = argument_array_program(
+        r#"
+        let mut name: *const i8 = 0 as *const i8;
+        for i in 1..count {
+            if *(*words.offset(i as isize)).offset(0) != 45 {
+                name = *words.offset(i as isize);
+            }
+        }
+        if name.is_null() { 0 } else { atoi(name) }
+    "#,
+    );
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "words[i as usize][0]",
+            "name = words[i as usize]",
+        ],
+        &[".into_raw()", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn unused_argument_array_can_borrow_the_callers_buffers() {
     let code = argument_array_program("0").replace("*mut *mut i8", "*mut *const i8");
     run_test(
@@ -2852,6 +2876,32 @@ pub unsafe fn caller(state: *mut State) -> i32 {
         "#,
         &["pub unsafe fn caller(mut state: *mut crate::State) -> i32"],
         &["pub unsafe fn caller(mut state: &mut crate::State) -> i32"],
+    );
+}
+
+#[test]
+fn disjoint_shared_and_mutable_array_fields_can_borrow_a_non_null_parameter() {
+    run_test(
+        r#"
+pub struct State {
+    pub counts: [usize; 4],
+    pub weights: [f64; 4],
+}
+pub unsafe fn convert(src: *const usize, dst: *mut f64) {
+    for i in 0..4 {
+        *dst.offset(i) = *src.offset(i) as f64;
+    }
+}
+unsafe fn update(s: *mut State) {
+    convert((*s).counts.as_ptr(), (*s).weights.as_mut_ptr());
+}
+pub unsafe fn run() {
+    let mut s = State { counts: [0; 4], weights: [0.0; 4] };
+    update(&mut s);
+}
+"#,
+        &["fn update(mut s: &mut crate::State)", ".counts", ".weights"],
+        &["__crat_borrowed_", "s.as_mut().unwrap()"],
     );
 }
 
@@ -5558,6 +5608,24 @@ pub unsafe fn mark_if_linked(node: *mut Node) -> i32 {
             "(node.next).is_none()",
         ],
         &["pub next: *mut Node", "(*node).next", "(*&*(node)).next"],
+    );
+}
+
+#[test]
+fn numeric_field_address_survives_base_promotion() {
+    run_test(
+        r#"
+pub struct Settings { flag: i32 }
+unsafe fn read(p: *const i32) -> i32 {
+    if p.is_null() { 0 } else { *p }
+}
+pub unsafe fn get(s: *const Settings) -> i32 {
+    read(&(*s).flag)
+}
+pub unsafe fn run() -> i32 { get(&Settings { flag: 7 }) }
+"#,
+        &["fn get(s: &crate::Settings)", "read(Some(&", ".flag)"],
+        &["&raw const", "as *const i32"],
     );
 }
 

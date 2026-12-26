@@ -24,7 +24,7 @@ use rustc_middle::{
         Location, Operand, Place, PlaceElem, ProjectionElem, Rvalue, Terminator, TerminatorKind,
         visit::{PlaceContext, Visitor as MVisitor},
     },
-    ty::{List, Ty, TyCtxt, TyKind, TypeckResults},
+    ty::{Ty, TyCtxt, TyKind, TypeckResults},
 };
 use rustc_span::{BytePos, Span, Symbol, def_id::LocalDefId, source_map::Spanned};
 use serde::Deserialize;
@@ -183,7 +183,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
             let adt_def = tcx.adt_def(local_def_id);
             let variant = adt_def.variant(VariantIdx::from_u32(0));
             for (i, field) in variant.fields.iter_enumerated() {
-                let ty = field.ty(tcx, List::empty());
+                let ty = tcx.type_of(field.did).instantiate_identity();
                 let (ty, mut v) = some_or!(ty_to_proj(ty), continue);
                 if local_tys.contains(&ty) {
                     v.push(AccElem::Field(i));
@@ -209,7 +209,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
             .fields
             .iter_enumerated()
             .filter(|(i, f)| {
-                let ty = f.ty(tcx, List::empty());
+                let ty = tcx.type_of(f.did).instantiate_identity();
                 (ty.is_integral() || ty.is_bool())
                     && non_tag_fields.is_none_or(|fields| !fields.contains(i))
             })
@@ -223,7 +223,9 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         }
         let mut struct_unions = vec![];
         for (i, f) in variant.fields.iter_enumerated() {
-            let TyKind::Adt(adt_def, _) = f.ty(tcx, List::empty()).kind() else { continue };
+            let TyKind::Adt(adt_def, _) = tcx.type_of(f.did).instantiate_identity().kind() else {
+                continue;
+            };
             if !adt_def.is_union() {
                 continue;
             }
@@ -2327,7 +2329,7 @@ fn make_aggregate<'tcx>(
         let mut field_values = FxHashMap::default();
         for (mfd, hfd) in variant.fields.iter().zip(vd.fields()) {
             let field_name = hfd.ident.name.to_ident_string();
-            let ty = mfd.ty(tcx, List::empty());
+            let ty = tcx.type_of(mfd.did).instantiate_identity();
             let ty = if let TyKind::Adt(adt_def, _) = ty.kind() {
                 adt_def.did().as_local()
             } else {

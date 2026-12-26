@@ -23,3 +23,14 @@ mod ty_finder;
 mod util;
 
 pub use tag_analysis::Config;
+
+#[test]
+fn union_search_accepts_structs_with_borrowed_fields() {
+    let code = "pub struct View<'a> { pub data: &'a [u8], pub start: usize }";
+    let stats = utils::compilation::run_compiler_on_str(code, |tcx| {
+        tag_analysis::analyze(&Config::default(), false, tcx)
+    })
+    .unwrap();
+    assert_eq!(stats.structs, 1);
+    assert_eq!(stats.candidates, 0);
+}

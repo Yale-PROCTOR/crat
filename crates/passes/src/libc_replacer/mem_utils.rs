@@ -7,8 +7,8 @@ use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
 
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub fn transform_memcpy(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
-        let ptr1 = self.array_of_ptr_or_offset(s1)?;
-        if let Some(ptr2) = self.array_of_ptr_or_offset(s2) {
+        let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
+        if let Some(ptr2) = self.array_of_ptr_or_offset(s2, false) {
             let hir_n = self.ast_to_hir.get_expr(n.id, self.tcx)?;
             if ptr1.ty == ptr2.ty
                 && let Some(len_expr) =
@@ -70,8 +70,8 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             return None;
         }
 
-        let ptr1 = self.array_of_ptr_or_offset(s1)?;
-        let ptr2 = self.array_of_ptr_or_offset(s2)?;
+        let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
+        let ptr2 = self.array_of_ptr_or_offset(s2, false)?;
         let hir_n = self.ast_to_hir.get_expr(n.id, self.tcx)?;
         if ptr1.ty == ptr2.ty
             && ptr1.ty.is_numeric()
@@ -127,7 +127,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 pprust::expr_to_string(c)
             ));
         }
-        let ptr = self.array_of_ptr_or_offset(s)?;
+        let ptr = self.array_of_ptr_or_offset(s, true)?;
         if self.current_fn_has_raw_deref
             && (!ptr.is_plain() || (!ptr.ty.is_numeric() && !is_i8_or_u8(ptr.ty, self.tcx)))
         {
@@ -305,12 +305,17 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         }
     }
 
-    fn array_of_ptr_or_offset<'e>(&self, expr: &'e Expr) -> Option<ArrayPtr<'e, 'tcx>> {
+    fn array_of_ptr_or_offset<'e>(
+        &self,
+        expr: &'e Expr,
+        mutable: bool,
+    ) -> Option<ArrayPtr<'e, 'tcx>> {
         if let Some((array, ty)) = utils::ir::array_of_as_ptr(expr, &self.ast_to_hir, self.tcx) {
             let hir = self.ast_to_hir.get_expr(array.id, self.tcx)?;
             return Some(ArrayPtr {
                 array,
                 ty,
+                cursor_slice: None,
                 reborrow: self
                     .tcx
                     .typeck(hir.hir_id.owner)
@@ -320,8 +325,17 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             });
         }
 
-        if let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(expr).kind
-            && call.seg.ident.name == sym::offset
+        let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(expr).kind else { return None };
+        if let Some((slice, ty)) = self.slice_cursor_of_as_ptr(expr, mutable) {
+            return Some(ArrayPtr {
+                array: &call.receiver,
+                ty,
+                cursor_slice: Some(slice),
+                reborrow: false,
+                offset: None,
+            });
+        }
+        if call.seg.ident.name == sym::offset
             && call.args.len() == 1
             && let Some((array, ty)) =
                 utils::ir::array_of_as_ptr(&call.receiver, &self.ast_to_hir, self.tcx)
@@ -329,6 +343,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             Some(ArrayPtr {
                 array,
                 ty,
+                cursor_slice: None,
                 reborrow: false,
                 offset: Some(&call.args[0]),
             })
@@ -351,12 +366,16 @@ fn addr_of_pointee(expr: &Expr) -> Option<&Expr> {
 struct ArrayPtr<'e, 'tcx> {
     array: &'e Expr,
     ty: ty::Ty<'tcx>,
+    cursor_slice: Option<String>,
     reborrow: bool,
     offset: Option<&'e Expr>,
 }
 
 impl ArrayPtr<'_, '_> {
     fn slice(&self, mutable: bool) -> String {
+        if let Some(slice) = &self.cursor_slice {
+            return slice.clone();
+        }
         let array = pprust::expr_to_string(self.array);
         let borrow = if mutable { "&mut" } else { "&" };
         if let Some(offset) = self.offset {
@@ -384,7 +403,7 @@ impl ArrayPtr<'_, '_> {
     }
 
     fn is_plain(&self) -> bool {
-        self.offset.is_none()
+        self.offset.is_none() && self.cursor_slice.is_none()
     }
 }
 

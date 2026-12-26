@@ -81,7 +81,11 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             })
     }
 
-    fn slice_cursor_of_as_ptr(&self, s: &Expr, mutable: bool) -> Option<(String, ty::Ty<'tcx>)> {
+    pub(super) fn slice_cursor_of_as_ptr(
+        &self,
+        s: &Expr,
+        mutable: bool,
+    ) -> Option<(String, ty::Ty<'tcx>)> {
         let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind else {
             return None;
         };

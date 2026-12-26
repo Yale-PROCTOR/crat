@@ -889,8 +889,18 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     return;
                 }
                 // A shared reborrow of the whole struct prevents a simultaneous
-                // mutable borrow of another field. Project first for &(*p).field.
+                // mutable borrow of another field. Project first for &(*p).field
+                // and (*p).field.as_ptr().
                 match self.expr_ctx(hir_expr) {
+                    ExprCtx::AddrTaken(false)
+                        if hir_direct_raw_deref_local_id(hir_base)
+                            .and_then(|id| self.effective_ptr_kind(id))
+                            == Some(PtrKind::Ref(true))
+                            && matches!(
+                                parent_expr(self.tcx, hir_expr.hir_id).map(|e| e.kind),
+                                Some(hir::ExprKind::MethodCall(method, _, _, _))
+                                    if method.ident.as_str() == "as_ptr"
+                            ) => {}
                     ExprCtx::ImmediatelyAddrTaken
                         if matches!(
                             parent_expr(self.tcx, hir_expr.hir_id).map(|e| e.kind),
@@ -4929,7 +4939,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let e = unwrap_addr_of(e);
             // if rhs is `&mut x` and `x`'s type has been updated, we need a cast
             let e_inner = unwrap_subscript(e);
-            let ty_updated = if matches!(e_inner.kind, ExprKind::Path(_, _))
+            // A promoted struct pointer changes the base of a field access,
+            // but the address of a numeric field still borrows that field.
+            let ty_updated = if matches!(pe.hir_base.kind, hir::ExprKind::Field(..))
+                && rhs_inner_ty.is_numeric()
+            {
+                false
+            } else if matches!(e_inner.kind, ExprKind::Path(_, _))
                 && let Some(hir_e) = self.ast_to_hir.get_expr(e_inner.id, self.tcx)
                 && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = hir_e.kind
                 && let Res::Local(hir_id) = path.res
@@ -8260,7 +8276,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 base_ty,
                 PtrExprBaseKind::Other,
             )),
-            ExprKind::Call(_, _) => Some(PtrExpr::new(
+            ExprKind::Call(_, _) | ExprKind::Struct(_) => Some(PtrExpr::new(
                 expr,
                 hir_expr,
                 base_ty,
@@ -10630,6 +10646,7 @@ fn downgrade_conflicting_local_struct_call_bindings<'tcx>(
                         && !call_uses_root_only_through_disjoint_field_args(
                             call,
                             root,
+                            kind,
                             callee_sig_dec,
                         )
                     {
@@ -11046,6 +11063,7 @@ fn call_other_root_uses_are_field_pointer_args(
 fn call_uses_root_only_through_disjoint_field_args(
     call: &LocalStructCallFact,
     root: HirId,
+    root_kind: PtrKind,
     callee_sig_dec: Option<&SigDecision>,
 ) -> bool {
     let mut fields = FxHashSet::default();
@@ -11082,7 +11100,11 @@ fn call_uses_root_only_through_disjoint_field_args(
         }
         found = true;
     }
-    found && !(has_mutable_borrow_like_arg && has_shared_borrow_like_arg)
+    // Rust can borrow distinct fields directly through &mut. Access via
+    // Option::as_mut, for example, still borrows the whole option.
+    found
+        && (root_kind == PtrKind::Ref(true)
+            || !(has_mutable_borrow_like_arg && has_shared_borrow_like_arg))
 }
 
 fn callee_input_param_binding(tcx: TyCtxt<'_>, did: LocalDefId, idx: usize) -> Option<HirId> {
