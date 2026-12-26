@@ -259,12 +259,13 @@ extern "C" {
     fn write(fd: i32, buf: *const u8, n: usize) -> i64;
 }
 const FIONREAD: i32 = 0x541b;
-unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8]) -> i64 {
+unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8], mode: i32) -> i64 {
     let mut info = Info { st_dev: 0, st_ino: 0 };
     fstat(fd.as_raw_fd(), &raw mut info);
     if info.st_dev == info.st_ino { return -1; }
     fcntl(1, 3);
     lseek(fd.as_raw_fd(), 0, 1);
+    lseek(fd.as_raw_fd(), -7, mode);
     posix_fadvise(fd.as_raw_fd(), 0, 0, 2);
     let mut n = 0;
     if ioctl(fd.as_raw_fd(), FIONREAD as u64, &mut n as *mut i32) < 0 { return -1; }
@@ -278,6 +279,9 @@ unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8]) -> i64 {
             "info.st_ino =",
             "FcntlArg::F_GETFL",
             "Whence::SeekCur",
+            "match mode",
+            "Whence::SeekSet",
+            "Errno::EINVAL.set()",
             "POSIX_FADV_SEQUENTIAL",
             "ioctl_fionread",
             "n = ___count as i32",
@@ -1027,6 +1031,38 @@ pub unsafe fn foo(mut input: &[i8], mut consumed: i32, mut n: i32) -> i32 {
 }
 
 #[test]
+fn reverse_and_sentinel_searches_use_existing_byte_views() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn memrchr(s: *const c_void, byte: i32, n: usize) -> *mut c_void;
+    fn rawmemchr(s: *const c_void, byte: i32) -> *mut c_void;
+}
+unsafe fn find(s: &[i8], dst: &mut [u8], n: usize, raw: *const c_void) {
+    let _a = memrchr(s.as_ptr() as *const _, -1, n);
+    let _b = memrchr(dst.as_mut_ptr() as *const _, 0, dst.len());
+    let _c = rawmemchr(s.as_ptr() as *const _, 10);
+    let _d = rawmemchr(raw, 10);
+}
+"#,
+        &[
+            ".rposition(",
+            "[..___n]",
+            ".wrapping_add(i)",
+            "::proctor_libc::memchr(",
+            "rawmemchr(raw, 10)",
+        ],
+        &[
+            "memrchr(s.as_ptr()",
+            "memrchr(dst.as_mut_ptr()",
+            "rawmemchr(s.as_ptr()",
+            "from_raw_parts",
+        ],
+    );
+}
+
+#[test]
 fn test_string_and_memory_searches_use_safe_replacements() {
     run_test(
         r#"
@@ -1209,6 +1245,27 @@ pub unsafe fn foo(mut x: core::ffi::c_int) {
         "#,
         &["assert!(x != 0);", "x += 1;"],
         &["b\"x\\0\""],
+    );
+}
+
+#[test]
+fn standalone_false_assertions_preserve_the_diverging_arm() {
+    run_test(
+        r#"
+extern "C" {
+    fn __assert_fail(e: *const i8, file: *const i8, line: u32, func: *const i8) -> !;
+}
+const FUNC: [i8; 2] = [102, 0];
+unsafe fn f(code: i32) -> i32 {
+    match code {
+        1 => 42,
+        _ => __assert_fail(b"0\0" as *const u8 as *const i8,
+                           b"x.c\0" as *const u8 as *const i8, 12, FUNC.as_ptr()),
+    }
+}
+"#,
+        &["unreachable!()"],
+        &["__assert_fail(b"],
     );
 }
 

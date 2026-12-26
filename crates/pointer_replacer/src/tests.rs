@@ -4803,6 +4803,45 @@ pub unsafe fn find(h: &[i8], n: &[i8]) -> isize {
 }
 
 #[test]
+fn unlocked_binary_io_treats_the_first_argument_as_a_buffer() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn fwrite_unlocked(p: *const c_void, width: usize, n: usize, f: *mut c_void) -> usize;
+    fn fread_unlocked(p: *mut c_void, width: usize, n: usize, f: *mut c_void) -> usize;
+}
+pub unsafe fn put(bytes: *const i8, n: usize) -> usize {
+    fwrite_unlocked(bytes as *const _, 1, n, std::ptr::null_mut())
+}
+pub unsafe fn get(buf: *mut u8, n: usize) -> usize {
+    fread_unlocked(buf as *mut _, 1, n, std::ptr::null_mut())
+}
+"#,
+        &["bytes: &[i8]", "buf: &mut [u8]"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn assigned_search_distance_only_needs_addresses() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn memrchr(s: *const c_void, ch: i32, n: usize) -> *mut c_void; }
+pub unsafe fn find(h: &[i8], n: usize) -> isize {
+    let mut found: *const i8 = 0 as *const i8;
+    found = memrchr(h.as_ptr() as *const c_void, 10, n) as *const i8;
+    if found.is_null() { return -1; }
+    found.offset_from(h.as_ptr())
+}
+"#,
+        &["found.is_null()", ".addr().wrapping_sub("],
+        &["from_raw_parts", "offset_from("],
+    );
+}
+
+#[test]
 fn borrowed_method_slices_keep_their_lengths_and_shared_receivers() {
     run_test(
         r#"

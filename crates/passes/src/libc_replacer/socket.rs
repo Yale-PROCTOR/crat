@@ -353,16 +353,41 @@ impl<'tcx> TransformVisitor<'tcx> {
                 ))
             }
             ("lseek", [offset, whence]) => {
-                let whence = self
+                let mode = self
                     .ast_to_hir
                     .get_expr(unwrap_paren(whence).id, self.tcx)?;
-                let whence = match errno::eval_to_int(whence, self.tcx)? {
-                    0 => "SeekSet",
-                    1 => "SeekCur",
-                    2 => "SeekEnd",
-                    _ => return None,
-                };
                 let offset = pprust::expr_to_string(offset);
+                let whence = match errno::eval_to_int(mode, self.tcx) {
+                    Some(0) => "SeekSet",
+                    Some(1) => "SeekCur",
+                    Some(2) => "SeekEnd",
+                    Some(3) => "SeekData",
+                    Some(4) => "SeekHole",
+                    _ => {
+                        let mode = pprust::expr_to_string(whence);
+                        return Some(expr!(
+                            "{{
+                                use ::nix::unistd::Whence;
+                                let ___file = {file};
+                                let ___offset = {offset};
+                                let ___whence = match {mode} {{
+                                    0 => Some(Whence::SeekSet),
+                                    1 => Some(Whence::SeekCur),
+                                    2 => Some(Whence::SeekEnd),
+                                    3 => Some(Whence::SeekData),
+                                    4 => Some(Whence::SeekHole),
+                                    _ => None,
+                                }};
+                                if let Some(w) = ___whence {{
+                                    ::nix::unistd::lseek(___file, ___offset, w).unwrap_or(-1)
+                                }} else {{
+                                    ::nix::errno::Errno::EINVAL.set();
+                                    -1i64
+                                }}
+                            }}"
+                        ));
+                    }
+                };
                 Some(expr!(
                     "::nix::unistd::lseek({file}, {offset}, ::nix::unistd::Whence::{whence}).unwrap_or(-1)"
                 ))

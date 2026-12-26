@@ -18,8 +18,9 @@ pub fn libc_call<'tcx>(
 ) {
     match callee.as_str() {
         // _1 flows to _0
-        "strchr" | "strrchr" | "strstr" | "memchr" | "strtod" | "strtof" | "strtold" | "strtol"
-        | "strtoll" | "strtoul" | "strtoull" | "strtoimax" | "strtoumax" => {
+        "strchr" | "strrchr" | "strstr" | "memchr" | "memrchr" | "rawmemchr" | "strtod"
+        | "strtof" | "strtold" | "strtol" | "strtoll" | "strtoul" | "strtoull" | "strtoimax"
+        | "strtoumax" => {
             call_strchr(
                 destination,
                 args,

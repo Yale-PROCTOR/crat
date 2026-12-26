@@ -4205,21 +4205,43 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     fn search_result_address(&self, id: HirId) -> bool {
         let tcx = self.tcx;
         let hir::Node::LetStmt(binding) = tcx.parent_hir_node(id) else { return false };
-        let Some(init) = binding.init else { return false };
-        if !["strstr", "strchr", "strrchr", "memchr"]
-            .iter()
-            .any(|name| hir_call_matches_foreign_name(tcx, init, name))
-            || !matches!(tcx.typeck(id.owner).node_type(id).kind(),
-                ty::RawPtr(inner, _) if ty_is_byte_sized_raw_inner(*inner))
+        if !matches!(tcx.typeck(id.owner).node_type(id).kind(),
+            ty::RawPtr(inner, _) if ty_is_byte_sized_raw_inner(*inner))
         {
             return false;
         }
-        path_uses(tcx, Res::Local(id)).into_iter().all(|path| {
-            matches!(parent_expr(tcx, path).map(|e| e.kind),
+        let search = |e| {
+            [
+                "strstr",
+                "strchr",
+                "strrchr",
+                "memchr",
+                "memrchr",
+                "rawmemchr",
+            ]
+            .iter()
+            .any(|name| hir_call_matches_foreign_name(tcx, e, name))
+        };
+        let mut found = binding.init.is_some_and(search);
+        if !found
+            && binding
+                .init
+                .is_some_and(|e| !hir_is_null_like_ptr_arg(tcx, e))
+        {
+            return false;
+        }
+        for path in path_uses(tcx, Res::Local(id)) {
+            match parent_expr(tcx, path).map(|e| e.kind) {
+                Some(hir::ExprKind::Assign(lhs, rhs, _)) if lhs.hir_id == path && search(rhs) => {
+                    found = true;
+                }
                 Some(hir::ExprKind::MethodCall(seg, receiver, _, _))
                     if receiver.hir_id == path
-                        && matches!(seg.ident.as_str(), "is_null" | "offset_from"))
-        })
+                        && matches!(seg.ident.as_str(), "is_null" | "offset_from") => {}
+                _ => return false,
+            }
+        }
+        found
     }
 
     // An offset used only to stop a traversal may point one past the last
@@ -12511,7 +12533,7 @@ fn hir_is_borrow_only_foreign_buffer_arg(
     };
     match name.as_str() {
         "memcpy" | "memmove" => arg_index < 2,
-        "memchr" => arg_index == 0,
+        "memchr" | "memrchr" | "rawmemchr" => arg_index == 0,
         "memset" => arg_index == 0,
         "strncpy" => arg_index < 2,
         _ => false,

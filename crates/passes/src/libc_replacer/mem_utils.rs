@@ -1,4 +1,4 @@
-use rustc_ast::*;
+use rustc_ast::{ptr::P, *};
 use rustc_ast_pretty::pprust;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::ty;
@@ -159,15 +159,37 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    pub fn transform_memchr(&mut self, s: &Expr, c: &Expr, n: &Expr) -> Option<Expr> {
+    pub fn transform_memchr(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let [s, c, rest @ ..] = args else { return None };
         let (slice, suffix, ptr) = self.search_input(s, false)?;
         let c = pprust::expr_to_string(c);
-        let n = pprust::expr_to_string(n);
         let borrow = if suffix.is_empty() { "&" } else { "&mut " };
+        let (setup, input) = match rest {
+            [] if name == "rawmemchr" => (String::new(), slice),
+            [n] if name != "rawmemchr" => {
+                let n = pprust::expr_to_string(n);
+                (
+                    format!("let ___n = ({n}) as usize;"),
+                    format!("{borrow}({slice})[..___n]"),
+                )
+            }
+            _ => return None,
+        };
+        if name == "memrchr" {
+            return Some(utils::expr!(
+                "{{
+                    {setup}
+                    let ___needle = ({c}) as i32 as u8;
+                    let s = {input};
+                    s.iter().rposition(|&b| b == ___needle)
+                        .map_or(std::ptr::null_mut(), |i| {ptr}.wrapping_add(i).cast::<std::ffi::c_void>())
+                }}"
+            ));
+        }
         Some(utils::expr!(
             "{{
-                let ___n = ({n}) as usize;
-                ::proctor_libc::memchr{suffix}({borrow}({slice})[..___n], ({c}) as i32)
+                {setup}
+                ::proctor_libc::memchr{suffix}({input}, ({c}) as i32)
                     .map_or(std::ptr::null_mut(), |s| {ptr}.cast::<std::ffi::c_void>())
             }}"
         ))

@@ -44,7 +44,7 @@ pub fn libc_call<'tcx>(
             );
         }
         // dest is fat, first ptr arg is fat
-        "memset" | "realloc" | "strchr" | "strrchr" | "memchr" => {
+        "memset" | "realloc" | "strchr" | "strrchr" | "memchr" | "memrchr" | "rawmemchr" => {
             mark_dest_and_args_bottom(
                 destination,
                 &args[..1.min(args.len())],
@@ -70,7 +70,8 @@ pub fn libc_call<'tcx>(
         }
         // first ptr arg is fat, no dest effect
         "strlen" | "strdup" | "atoi" | "atof" | "fgets" | "fputs" | "puts" | "fread" | "fwrite"
-        | "getenv" | "remove" | "chmod" | "mkdir" | "rmdir" | "unlink" | "perror" | "stat" => {
+        | "fread_unlocked" | "fwrite_unlocked" | "getenv" | "remove" | "chmod" | "mkdir"
+        | "rmdir" | "unlink" | "perror" | "stat" => {
             mark_args_bottom(
                 &args[..1.min(args.len())],
                 local_decls,

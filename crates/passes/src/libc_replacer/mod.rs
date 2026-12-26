@@ -691,6 +691,17 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            // A standalone C assert(false) has no enclosing condition to recover.
+            "__assert_fail" => {
+                let [condition, file, line, function] = args else { return None };
+                return (matches!(
+                    self.constant_c_string(condition)?.as_slice(),
+                    b"0" | b"false"
+                ) && self.constant_c_string(file).is_some()
+                    && !utils::ast::has_side_effects(line)
+                    && self.constant_c_string(function).is_some())
+                .then(|| expr!("unreachable!()"));
+            }
             "getpid" if args.is_empty() => return Some(expr!("::std::process::id() as i32")),
             "getppid" if args.is_empty() => {
                 self.rustix_features.insert("process");
@@ -768,7 +779,8 @@ impl TransformVisitor<'_> {
             }
             "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcpy" | "strcat"
             | "strncat" | "strchr" | "strrchr" | "strstr" => self.transform_string(name, args)?,
-            "memchr" => self.transform_memchr(&args[0], &args[1], &args[2])?,
+            "memchr" | "rawmemchr" => self.transform_memchr(name, args)?,
+            "memrchr" => return self.transform_memchr(name, args),
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
             "perror" => return self.transform_perror(args.first()?),
