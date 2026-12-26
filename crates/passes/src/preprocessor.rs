@@ -336,6 +336,7 @@ use utils::{
     ty,
 };
 
+mod bsearch;
 mod thread;
 
 pub fn preprocess(tcx: TyCtxt<'_>) -> String {
@@ -411,7 +412,9 @@ pub fn preprocess(tcx: TyCtxt<'_>) -> String {
             .contains(def_id)
     });
     let mut visitor = AstVisitor {
+        searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
+        literal_fields: visitor.ctx.literal_fields.finish(),
         tcx,
         ast_to_hir,
         lets_to_remove,
@@ -507,6 +510,8 @@ fn replace_inline_extern_fns(items: &mut ThinVec<P<Item>>) {
 }
 
 struct AstVisitor<'tcx> {
+    searches: FxHashMap<HirId, LocalDefId>,
+    literal_fields: LiteralFields,
     thread_workers: FxHashMap<HirId, LocalDefId>,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: AstToHir,
@@ -530,9 +535,12 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
 
         if let ItemKind::Fn(func) = &mut item.kind
             && let Some(id) = self.ast_to_hir.global_map.get(&item.id)
-            && self.thread_workers.values().any(|worker| worker == id)
         {
-            thread::rewrite_worker(func);
+            if self.thread_workers.values().any(|worker| worker == id) {
+                thread::rewrite_worker(func);
+            } else if self.searches.values().any(|cmp| cmp == id) {
+                bsearch::rewrite_comparator(func);
+            }
         }
 
         // Replace *const i8 string literal statics with [i8; N] arrays
@@ -607,6 +615,16 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             if is_safe {
                 **expr = utils::ast::take_expr(e);
             }
+        }
+    }
+
+    fn visit_field_def(&mut self, field: &mut FieldDef) {
+        if let Some(def) = self.ast_to_hir.get_field_def(field.id, self.tcx)
+            && self.literal_fields.initialized.contains(&def.def_id)
+        {
+            field.ty = P(ty!("&'static [i8]"));
+        } else {
+            mut_visit::walk_field_def(self, field);
         }
     }
 
@@ -705,6 +723,14 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && self.literal_fields.inits.contains_key(id)
+            && let ExprKind::Lit(lit) = &unwrap_cast_and_paren(expr).kind
+        {
+            let bytes = transmute_expr(lit.symbol.as_str(), self.tcx.types.i8);
+            *expr = expr!("&{}", pprust::expr_to_string(&bytes));
+            return;
+        }
         match &mut expr.kind {
             ExprKind::Path(_, _) => {
                 if let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
@@ -781,6 +807,17 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         }
 
         mut_visit::walk_expr(self, expr);
+
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id) {
+            if self.searches.contains_key(id) {
+                *expr = bsearch::rewrite_call(expr);
+                return;
+            }
+            if self.literal_fields.reads.contains_key(id) {
+                *expr = expr!("({}).as_ptr()", pprust::expr_to_string(expr));
+                return;
+            }
+        }
 
         if let Some(replacement) = self.try_merge_pointer_offsets(expr) {
             *expr = replacement;
@@ -1127,6 +1164,12 @@ fn is_lit(e: &Expr) -> bool {
     matches!(unwrap_cast_and_paren(e).kind, ExprKind::Lit(_))
 }
 
+fn local(expr: &hir::Expr<'_>) -> Option<HirId> {
+    let hir::ExprKind::Path(QPath::Resolved(_, path)) = expr.kind else { return None };
+    let Res::Local(id) = path.res else { return None };
+    Some(id)
+}
+
 fn is_all_byte_string_array_init(expr: &hir::Expr<'_>) -> bool {
     if let hir::ExprKind::Array(elems) = &expr.kind {
         !elems.is_empty() && elems.iter().all(|e| is_byte_string_init(e))
@@ -1407,8 +1450,83 @@ struct LhsFreshLet {
     stmt_idx: usize,
 }
 
+// A record of string literals needs no lifetime parameter, even when
+// C2Rust spells the fields as mutable character pointers.
+#[derive(Default)]
+struct LiteralFields {
+    initialized: FxHashSet<LocalDefId>,
+    excluded: FxHashSet<LocalDefId>,
+    inits: FxHashMap<HirId, LocalDefId>,
+    reads: FxHashMap<HirId, LocalDefId>,
+}
+
+impl LiteralFields {
+    fn observe<'tcx>(&mut self, tcx: TyCtxt<'tcx>, expr: &'tcx hir::Expr<'tcx>) {
+        match expr.kind {
+            hir::ExprKind::Struct(_, fields, _) => {
+                let types = tcx.typeck(expr.hir_id.owner);
+                let ty::Adt(adt, args) = types.expr_ty(expr).kind() else { return };
+                if !adt.is_struct() || !adt.did().is_local() {
+                    return;
+                }
+                for field in fields {
+                    let def = &adt.non_enum_variant().fields[types.field_index(field.hir_id)];
+                    if !matches!(def.ty(tcx, args).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8) {
+                        continue;
+                    }
+                    let id = def.did.expect_local();
+                    if is_byte_string_init(field.expr) {
+                        self.inits.insert(field.expr.hir_id, id);
+                    } else {
+                        self.excluded.insert(id);
+                    }
+                }
+            }
+            hir::ExprKind::Field(base, _) => {
+                let types = tcx.typeck(expr.hir_id.owner);
+                if !matches!(types.expr_ty(expr).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8) {
+                    return;
+                }
+                let Some(adt) = types.expr_ty_adjusted(base).peel_refs().ty_adt_def() else {
+                    return;
+                };
+                if !adt.is_struct() || !adt.did().is_local() {
+                    return;
+                }
+                let id = adt.non_enum_variant().fields[types.field_index(expr.hir_id)]
+                    .did
+                    .expect_local();
+                if let hir::Node::Expr(parent) = tcx.parent_hir_node(expr.hir_id)
+                    && matches!(parent.kind, hir::ExprKind::Call(..))
+                    && matches!(types.expr_ty_adjusted(expr).kind(), ty::RawPtr(t, Mutability::Not) if *t == tcx.types.i8)
+                {
+                    self.reads.insert(expr.hir_id, id);
+                } else {
+                    self.excluded.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Self {
+        let read: FxHashSet<_> = self.reads.values().copied().collect();
+        self.initialized.extend(
+            self.inits
+                .values()
+                .filter(|id| read.contains(id) && !self.excluded.contains(id))
+                .copied(),
+        );
+        self.inits.retain(|_, id| self.initialized.contains(id));
+        self.reads.retain(|_, id| self.initialized.contains(id));
+        self
+    }
+}
+
 #[derive(Default)]
 struct HirCtx {
+    literal_fields: LiteralFields,
+    searches: Vec<HirId>,
     thread_creates: Vec<HirId>,
     function_uses: FxHashMap<LocalDefId, usize>,
     call_to_args: FxHashMap<HirId, Vec<(Span, Vec<BoundOccurrence>)>>,
@@ -1564,14 +1682,18 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
     }
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        self.ctx.literal_fields.observe(self.tcx, expr);
         match expr.kind {
             hir::ExprKind::Call(callee, args) => {
                 if let hir::ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
                     && let Res::Def(DefKind::Fn, def_id) = path.res
-                    && self.tcx.item_name(def_id).as_str() == "pthread_create"
                     && self.tcx.is_foreign_item(def_id)
                 {
-                    self.ctx.thread_creates.push(expr.hir_id);
+                    match self.tcx.item_name(def_id).as_str() {
+                        "pthread_create" => self.ctx.thread_creates.push(expr.hir_id),
+                        "bsearch" => self.ctx.searches.push(expr.hir_id),
+                        _ => {}
+                    }
                 }
                 if let hir::ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
                     && let Res::Def(DefKind::Fn, def_id) = path.res
@@ -1758,6 +1880,76 @@ mod tests {
                 !s.contains(exclude),
                 "Expected not to find `{exclude}` in:\n{s}"
             );
+        }
+    }
+
+    const SEARCH: &str = r#"
+        use core::ffi::c_void;
+        type Cmp = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+        extern "C" {
+            fn bsearch(key: *const c_void, base: *const c_void, n: usize, size: usize, cmp: Option<Cmp>) -> *mut c_void;
+            fn strcmp(a: *const i8, b: *const i8) -> i32;
+        }
+        struct Row { text: *mut i8 }
+        unsafe extern "C" fn compare(a: *const c_void, b: *const c_void) -> i32 {
+            let left: *mut Row = a as *mut Row;
+            let right: *mut Row = b as *mut Row;
+            strcmp((*left).text, (*right).text)
+        }
+        unsafe fn find() -> bool {
+            let mut rows = [Row { text: b"alpha\0" as *const u8 as *mut i8 }];
+            let key = Row { text: b"beta\0" as *const u8 as *mut i8 };
+            let result: *mut Row = bsearch(&key as *const Row as *const c_void,
+                rows.as_mut_ptr() as *const c_void, 1, core::mem::size_of::<Row>(),
+                Some(compare as Cmp)) as *mut Row;
+            !result.is_null()
+        }
+    "#;
+
+    #[test]
+    fn search_typed_array_by_key_first_comparator() {
+        run_test(
+            SEARCH,
+            &[
+                "text: &'static [i8]",
+                "fn compare(left: &Row",
+                "rows[..1].binary_search_by",
+                "compare(&key, ___row).cmp(&0).reverse()",
+                ".as_ptr()",
+            ],
+            &["bsearch(&key", "a as *mut Row"],
+        );
+    }
+
+    #[test]
+    fn keep_opaque_or_reused_search_callbacks() {
+        for (before, after) in [
+            ("size_of::<Row>", "size_of::<i8>"),
+            ("let result:", "let other = compare; let result:"),
+            ("strcmp((*left)", "let alias = a; strcmp((*left)"),
+            (
+                "strcmp((*left)",
+                "(*left).text = (*right).text; strcmp((*left)",
+            ),
+        ] {
+            run_test(
+                &SEARCH.replace(before, after),
+                &["bsearch(&key"],
+                &["binary_search_by"],
+            );
+        }
+    }
+
+    #[test]
+    fn literal_fields_require_read_only_uses_and_literal_initializers() {
+        for source in [
+            SEARCH.replace(
+                r#"b"beta\0" as *const u8 as *mut i8"#,
+                "core::ptr::null_mut()",
+            ),
+            SEARCH.replace("let result:", "rows[0].text = key.text; let result:"),
+        ] {
+            run_test(&source, &["text: *mut i8"], &["text: &'static [i8]"]);
         }
     }
 

@@ -8,12 +8,6 @@ pub(super) fn workers(tcx: TyCtxt<'_>, ctx: &HirCtx) -> FxHashMap<HirId, LocalDe
         .collect()
 }
 
-fn local(expr: &hir::Expr<'_>) -> Option<HirId> {
-    let hir::ExprKind::Path(QPath::Resolved(_, path)) = expr.kind else { return None };
-    let Res::Local(id) = path.res else { return None };
-    Some(id)
-}
-
 fn worker<'tcx>(
     tcx: TyCtxt<'tcx>,
     ctx: &HirCtx,

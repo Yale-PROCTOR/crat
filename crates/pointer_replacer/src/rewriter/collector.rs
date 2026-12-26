@@ -83,7 +83,11 @@ pub fn collect_diffs_with_diagnostics<'tcx>(
             let is_input = local.index() <= input_len;
             // Native Rust borrows, including iterator bindings, already
             // describe their lifetime and cannot be null.
-            if !is_input && decl.ty.is_ref() {
+            if decl.ty.is_ref()
+                && !sig_decs.data.get(did).is_some_and(|sig| {
+                    matches!(sig.input_lifetimes.get(local.index() - 1), Some(Some(_)))
+                })
+            {
                 continue;
             }
             let sig_input_dec = local

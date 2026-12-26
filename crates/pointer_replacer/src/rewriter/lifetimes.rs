@@ -64,6 +64,53 @@ fn existing_lifetime_params(generics: &Generics) -> FxHashSet<Symbol> {
         .collect()
 }
 
+// An originally unambiguous output borrow becomes ambiguous when another
+// argument changes from a raw pointer to a reference or slice.
+pub(super) fn preserve_elided_output(func: &mut rustc_ast::Fn) {
+    use rustc_ast::{
+        FnRetTy, Lifetime, Ty, TyKind,
+        mut_visit::{self, MutVisitor},
+    };
+    struct NameBorrow(Lifetime, bool);
+    impl MutVisitor for NameBorrow {
+        fn visit_ty(&mut self, ty: &mut Ty) {
+            match &mut ty.kind {
+                TyKind::Ref(lifetime @ None, _) => {
+                    *lifetime = Some(self.0);
+                    self.1 = true;
+                }
+                TyKind::Path(..) => mut_visit::walk_ty(self, ty),
+                _ => {}
+            }
+        }
+    }
+    let FnRetTy::Ty(output) = &mut func.sig.decl.output else { return };
+    let mut inputs = func
+        .sig
+        .decl
+        .inputs
+        .iter_mut()
+        .filter(|p| matches!(p.ty.kind, TyKind::Ref(..)));
+    let Some(input) = inputs.next() else { return };
+    if inputs.next().is_some() || !matches!(input.ty.kind, TyKind::Ref(None, _)) {
+        return;
+    }
+    let name =
+        LifetimeNameAllocator::with_existing(existing_lifetime_params(&func.generics)).next();
+    let mut borrow = NameBorrow(
+        Lifetime {
+            id: rustc_ast::DUMMY_NODE_ID,
+            ident: Ident::new(Symbol::intern(&format!("'{name}")), DUMMY_SP),
+        },
+        false,
+    );
+    borrow.visit_ty(output);
+    if borrow.1 {
+        borrow.visit_ty(&mut input.ty);
+        ensure_lifetime_params(&mut func.generics, &[name]);
+    }
+}
+
 pub(super) fn ensure_lifetime_params(generics: &mut Generics, lifetimes: &[Symbol]) {
     let mut existing = existing_lifetime_params(generics);
     let mut insert_at = generics

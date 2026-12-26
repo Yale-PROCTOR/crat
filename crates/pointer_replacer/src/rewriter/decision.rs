@@ -513,6 +513,12 @@ impl SigDecision {
 
     fn normalize_lifetimes(&mut self) {
         for idx in 0..self.input_decs.len() {
+            if matches!(self.input_decs[idx], Some(PtrKind::Slice(_)))
+                && matches!(self.output_dec, Some(PtrKind::OptRef(false)))
+                && self.input_lifetimes[idx] == self.output_lifetime
+            {
+                continue;
+            }
             if !decision_carries_lifetime(self.input_decs[idx])
                 && let Some(lifetime) = self.input_lifetimes.get_mut(idx)
             {
@@ -744,15 +750,31 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
         return;
     };
     let return_local = Local::from_u32(0);
-    let Some((_, output_mutability)) =
+    let Some((output_ty, output_mutability)) =
         super::transform::unwrap_ptr_from_mir_ty(body.local_decls[return_local].ty)
     else {
         return;
     };
 
+    let return_nullable =
+        return_place_may_receive_null_constructor(body, decision_maker.tcx, return_local);
+    let mut slice_element = false;
     let mut returned_inputs = Vec::new();
     for (idx, lifetime) in lifetime_plan.input_lifetimes.iter().enumerate() {
         if *lifetime != Some(output_lifetime) {
+            continue;
+        }
+        // A nullable lookup can borrow one record without changing
+        // the slice input to an optional reference.
+        if return_nullable
+            && matches!(sig_dec.output_dec, Some(PtrKind::Raw(false)))
+            && matches!(sig_dec.input_decs.get(idx), Some(Some(PtrKind::Slice(_))))
+            && matches!(output_ty.kind(), ty::Adt(def, _) if def.is_struct())
+            && lifetime_plan.input_lifetimes.iter().flatten().count() == 1
+            && let ty::RawPtr(elem, _) = body.local_decls[Local::from_usize(idx + 1)].ty.kind()
+            && *elem == output_ty
+        {
+            slice_element = true;
             continue;
         }
         if !matches!(
@@ -769,13 +791,13 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
         };
         returned_inputs.push((idx, input_mutability.is_mut()));
     }
-    if returned_inputs.is_empty() {
+    if returned_inputs.is_empty() && !slice_element {
         return;
     }
 
-    let return_nullable =
-        return_place_may_receive_null_constructor(body, decision_maker.tcx, return_local);
-    let return_kind = if return_nullable {
+    let return_kind = if slice_element {
+        PtrKind::OptRef(false)
+    } else if return_nullable {
         PtrKind::OptRef(output_mutability.is_mut())
     } else {
         PtrKind::Ref(output_mutability.is_mut())

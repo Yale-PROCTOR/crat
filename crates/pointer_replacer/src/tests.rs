@@ -5311,6 +5311,80 @@ pub unsafe fn wrap(y: *mut i32) -> *mut i32 {
 }
 
 #[test]
+fn preserve_native_return_borrow_when_adding_another_slice() {
+    run_test(
+        r#"
+pub struct Data { x: i32 }
+pub unsafe fn lookup(data: &mut Data, key: *const i8) -> Option<&mut i32> {
+    if *key.offset(1) == 0 { return None; }
+    Some(&mut data.x)
+}
+pub unsafe fn caller(data: &mut Data) -> bool {
+    lookup(data, b"ab\0" as *const u8 as *const i8).is_some()
+}
+"#,
+        &[
+            "lookup<'a>(data: &'a mut Data",
+            "key: &[i8]",
+            "Option<&'a mut i32>",
+            "lookup(data,",
+        ],
+        &["data.unwrap()", "lookup(Some("],
+    );
+}
+
+#[test]
+fn shared_field_and_copied_length_allow_shared_table_access() {
+    run_test(
+        r#"
+pub struct Data { entries: Vec<u8>, len: usize }
+pub unsafe fn read(data: *mut Data) -> u8 {
+    if (*data).len == 0 { return 0; }
+    (&(*data).entries)[0]
+}
+pub unsafe fn change(data: *mut Data) -> u8 {
+    (*data).len += 1;
+    (&(*data).entries)[0]
+}
+"#,
+        &["data: &crate::Data", "data: &mut crate::Data"],
+        &[],
+    );
+}
+
+#[test]
+fn nullable_element_borrows_from_the_input_slice() {
+    run_test(
+        r#"
+pub struct Row { pub value: i32 }
+pub unsafe fn find(rows: *mut Row, n: usize, k: *const i32) -> *mut Row {
+    let mut i = 0;
+    while i < n {
+        if (*rows.offset(i as isize)).value == *k {
+            return &mut *rows.offset(i as isize) as *mut Row;
+        }
+        i += 1;
+    }
+    return 0 as *mut Row;
+}
+pub unsafe fn read() -> i32 {
+    let mut rows = [Row { value: 17 }];
+    let mut key = 17;
+    let found: *mut Row = find(rows.as_mut_ptr(), 1, &mut key as *mut i32);
+    if found.is_null() { return -1; }
+    (*found).value
+}
+"#,
+        &[
+            "rows: &'a [crate::Row]",
+            "-> Option<&'a crate::Row>",
+            "found: Option<&crate::Row>",
+        ],
+        &["-> *const Row", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn test_rewriter_preserves_nullable_returned_borrow_lifetime() {
     run_test(
         r#"
@@ -5517,6 +5591,54 @@ pub unsafe fn multiple() {
         ],
         &["Box::into_raw", "Box::from_raw"],
     );
+}
+
+#[test]
+fn cleanup_after_null_check_and_identity_casts_consumes_box() {
+    let mut code = STRUCT_CLEANUP.replace(
+        "(*p).value = 42;",
+        "if p.is_null() { return 0 as *mut State; } (*p).value = 42;",
+    );
+    code.push_str(
+        r#"
+unsafe fn inc(state: &mut State) { state.value += 1; }
+pub unsafe fn work() {
+    let mut state = make();
+    if state.is_null() { return; }
+    inc(&mut *state);
+    update(state as *mut State);
+    cleanup(state as *mut State);
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "cleanup(mut p: Box<crate::State>)",
+            "state.is_none()",
+            "state).take()",
+            "as_deref_mut()",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn identity_cast_of_owner_keeps_raw_bridge_for_pointer_result() {
+    let mut code = STRUCT_CLEANUP.to_string();
+    code.push_str(
+        r#"
+extern "C" { fn fetch(value: i32) -> *mut i32; }
+unsafe fn query(p: *mut State) -> *mut i32 { fetch((*p).value) }
+pub unsafe fn work() -> *mut i32 {
+    let state = make();
+    let result = query(state as *mut State);
+    cleanup(state);
+    result
+}
+"#,
+    );
+    run_test(&code, &["fn query(mut p: *mut crate::State)"], &[]);
 }
 
 #[test]

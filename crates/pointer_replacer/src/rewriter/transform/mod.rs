@@ -228,6 +228,14 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let sig_dec = self.sig_decs.data.get(&def_id).unwrap();
 
                 if !sig_dec.signature_locked {
+                    if fn_item.sig.decl.inputs.iter().zip(&sig_dec.input_decs).any(
+                        |(param, kind)| {
+                            matches!(param.ty.kind, TyKind::Ptr(_))
+                                && kind.is_some_and(is_borrow_like_decision)
+                        },
+                    ) {
+                        super::lifetimes::preserve_elided_output(fn_item);
+                    }
                     let mut planned_lifetimes = Vec::new();
                     for lifetime in sig_dec
                         .input_lifetimes
@@ -1095,7 +1103,25 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         continue;
                     }
                     let ty = typeck.expr_ty_adjusted(harg);
-                    if ty.peel_refs().is_str() || (ty.is_ref() && sig_dec.is_none()) {
+                    if ty.peel_refs().is_str() {
+                        continue;
+                    }
+                    if let ty::Ref(_, _, m) = ty.kind()
+                        && !sig_dec
+                            .is_some_and(|sig| matches!(sig.input_lifetimes.get(i), Some(Some(_))))
+                    {
+                        // A native reference argument can reborrow a pointer
+                        // that is now an optional owner.
+                        let base = hir_unwrap_addr_of_deref(harg);
+                        if base.hir_id != harg.hir_id
+                            && let Some(id) = hir_unwrapped_local_id(base)
+                            && matches!(
+                                self.effective_ptr_kind(id),
+                                Some(PtrKind::OptBox | PtrKind::OptRef(_))
+                            )
+                        {
+                            self.transform_rhs(arg, harg, PtrKind::Ref(m.is_mut()));
+                        }
                         continue;
                     }
                     let param_kind = sig_dec
@@ -3770,13 +3796,44 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 continue;
             }
             let uses = path_uses(tcx, Res::Local(id));
-            if uses.is_empty() || !uses.iter().all(|&path| {
-                let Some(deref) = parent_expr(tcx, path) else { return false };
-                matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
-                    && matches!(parent_expr(tcx, deref.hir_id).map(|e| e.kind),
-                        Some(hir::ExprKind::MethodCall(_, receiver, _, _)) if receiver.hir_id == deref.hir_id)
-                    && matches!(typeck.expr_ty_adjusted(deref).kind(), ty::Ref(_, _, Mutability::Not))
-            }) {
+            let mut shared_field = false;
+            let mut copied_field = false;
+            if uses.is_empty()
+                || !uses.iter().all(|&path| {
+                    let Some(deref) = parent_expr(tcx, path) else { return false };
+                    if !matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) {
+                        return false;
+                    }
+                    let Some(access) = parent_expr(tcx, deref.hir_id) else { return false };
+                    match access.kind {
+                        hir::ExprKind::MethodCall(_, receiver, _, _)
+                            if receiver.hir_id == deref.hir_id =>
+                        {
+                            matches!(
+                                typeck.expr_ty_adjusted(deref).kind(),
+                                ty::Ref(_, _, Mutability::Not)
+                            )
+                        }
+                        hir::ExprKind::Field(_, _)
+                            if self.effective_ptr_kind(id) == Some(PtrKind::Ref(true)) =>
+                        {
+                            match parent_expr(tcx, access.hir_id).map(|e| e.kind) {
+                                Some(hir::ExprKind::AddrOf(_, Mutability::Not, _)) => {
+                                    shared_field = true;
+                                    true
+                                }
+                                Some(hir::ExprKind::Binary(..) | hir::ExprKind::MethodCall(..)) => {
+                                    copied_field = true;
+                                    typeck.expr_ty_adjusted(access).is_integral()
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                })
+                || (copied_field && !shared_field)
+            {
                 continue;
             }
             let kind = PtrKind::Ref(false);
@@ -3849,9 +3906,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         last == handoff && earlier.iter().all(|&path| self.borrow_only_use(path))
     }
 
+    fn skip_identity_casts(&self, mut path: HirId) -> HirId {
+        let types = self.tcx.typeck(path.owner);
+        while let Some(expr) = parent_expr(self.tcx, path)
+            && let hir::ExprKind::Cast(inner, _) = expr.kind
+            && types.expr_ty(expr) == types.expr_ty(inner)
+        {
+            path = expr.hir_id;
+        }
+        path
+    }
+
     fn borrow_only_use(&self, path: HirId) -> bool {
+        let path = self.skip_identity_casts(path);
         let Some(expr) = parent_expr(self.tcx, path) else { return false };
-        if matches!(expr.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) {
+        if matches!(expr.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
+            || matches!(expr.kind, hir::ExprKind::MethodCall(method, _, [], _) if method.ident.as_str() == "is_null")
+        {
             return true;
         }
         let hir::ExprKind::Call(_, args) = expr.kind else { return false };
@@ -3870,7 +3941,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
         let mut live = true;
         for path in path_uses(tcx, Res::Local(owner)) {
-            let Some(expr) = parent_expr(tcx, path) else { return false };
+            let Some(expr) = parent_expr(tcx, self.skip_identity_casts(path)) else { return false };
             let cleanup_call = hir_called_local_fn(tcx, expr) == Some(cleanup);
             if live && !cleanup_call && self.borrow_only_use(path) {
                 continue;
@@ -8078,20 +8149,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             PtrExprBaseKind::Path(_) | PtrExprBaseKind::Alloca | PtrExprBaseKind::Array => true,
             PtrExprBaseKind::Other => match self.behind_subscripts(pe.hir_base) {
                 PathOrDeref::Path => true,
-                PathOrDeref::Deref(hir_id) => {
-                    matches!(
-                        self.effective_ptr_kind(hir_id)
-                            .unwrap_or(self.ptr_kinds[&hir_id]),
-                        PtrKind::Ref(_)
-                            | PtrKind::OptRef(_)
-                            | PtrKind::Box
-                            | PtrKind::OptBox
-                            | PtrKind::BoxedSlice
-                            | PtrKind::OptBoxedSlice
-                            | PtrKind::Slice(_)
-                            | PtrKind::SliceCursor(_)
-                    )
-                }
+                PathOrDeref::Deref(hir_id) => self.effective_ptr_kind(hir_id).map_or_else(
+                    || self.tcx.typeck(hir_id.owner).node_type(hir_id).is_ref(),
+                    |kind| !matches!(kind, PtrKind::Raw(_)),
+                ),
                 PathOrDeref::Other => pe.base_ty.is_array(),
             },
             _ => false,
@@ -11531,10 +11592,15 @@ fn downgrade_raw_cast_call_inputs(
                 };
                 let input_dec = sig_dec.input_decs.get(idx).copied().flatten();
                 let source = self.ptr_kinds.get(&source_hir_id).copied();
-                // A cast preserving the element type can still borrow the
-                // boxed allocation as a slice or cursor of its actual length.
+                // Borrow through an identity cast for a single-owner call.
+                // Other arguments can alias the owner and a pointer result can escape.
                 if (input_dec.is_some_and(is_borrow_like_decision)
                     && source.is_some_and(is_borrow_bridgeable_source_decision))
+                    || (args.len() == 1
+                        && matches!(input_dec, Some(PtrKind::Ref(_)))
+                        && matches!(source, Some(PtrKind::Box | PtrKind::OptBox))
+                        && typeck.expr_ty(arg) == typeck.node_type(source_hir_id)
+                        && !typeck.expr_ty(expr).is_raw_ptr())
                     || matches!(
                         (input_dec, source),
                         (
