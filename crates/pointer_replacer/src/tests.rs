@@ -4532,6 +4532,67 @@ pub unsafe fn get() -> usize {
 }
 
 #[test]
+fn search_distance_only_needs_addresses() {
+    run_test(
+        r#"
+extern "C" { fn strstr(h: *const i8, n: *const i8) -> *mut i8; }
+pub unsafe fn find(h: &[i8], n: &[i8]) -> isize {
+    let sub: *mut i8 = strstr(h.as_ptr(), n.as_ptr());
+    if sub.is_null() { return -1; }
+    sub.offset_from(h.as_ptr())
+}
+"#,
+        &["sub.is_null()", ".addr().wrapping_sub("],
+        &["from_raw_parts", "offset_from("],
+    );
+}
+
+#[test]
+fn borrowed_method_slices_keep_their_lengths_and_shared_receivers() {
+    run_test(
+        r#"
+pub struct Storage { bytes: [i8; 8] }
+impl Storage {
+    fn view(&self) -> &[i8] { &self.bytes }
+    fn edit(&mut self) -> &mut [i8] { &mut self.bytes }
+}
+extern "C" { fn memmove(dst: *mut i8, src: *const i8, len: usize) -> *mut i8; }
+unsafe fn read(p: *mut i8) -> i8 { *p.offset(1) }
+unsafe fn same(a: *mut Storage, b: *mut Storage) -> bool {
+    read((*a).view().as_ptr() as *mut i8) == read((*b).view().as_ptr() as *mut i8)
+}
+pub unsafe fn shift(p: *mut Storage) {
+    memmove((*p).edit().as_mut_ptr().offset(1), (*p).view().as_ptr(), 5);
+}
+"#,
+        &[
+            "a: &crate::Storage",
+            "b: &crate::Storage",
+            "p: &mut crate::Storage",
+            "read(&",
+        ],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn dereference_respects_the_method_receiver_borrow() {
+    run_test(
+        r#"
+pub struct Storage { bytes: [i8; 8] }
+impl Storage {
+    fn bytes(&mut self) -> &mut [i8] { &mut self.bytes }
+}
+pub unsafe fn clear(p: *mut Storage) {
+    (*p).bytes()[0] = 0;
+}
+"#,
+        &["&mut crate::Storage", ".bytes()[0] = 0"],
+        &["*mut Storage", "*&*"],
+    );
+}
+
+#[test]
 fn callback_cast_uses_the_promoted_parameter_behind_a_pointer_alias() {
     run_test(
         r#"
@@ -5419,11 +5480,43 @@ fn cleanup_consumes_owned_struct_after_borrowing_it() {
 }
 
 #[test]
+fn cleanup_consumes_nullable_results_and_reinitialized_owners() {
+    let mut code = STRUCT_CLEANUP.replace(
+        "(*p).value = 42;",
+        "if p.is_null() { return 0 as *mut State; } (*p).value = 42;",
+    );
+    code.push_str(
+        r#"
+unsafe fn forward() -> *mut State { return make(); }
+pub unsafe fn multiple() {
+    let mut x = forward();
+    let y = make();
+    update(x);
+    cleanup(x);
+    x = forward();
+    cleanup(y);
+    cleanup(x);
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "fn forward() -> Option<Box<crate::State>>",
+            "cleanup(mut p: Box<crate::State>)",
+            "cleanup(((x).take()).unwrap())",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
+    );
+}
+
+#[test]
 fn cleanup_requires_an_exclusive_owner_at_every_call() {
     for other in [
         "pub unsafe fn other(h: *mut State) { cleanup(h); }",
         "pub unsafe fn other() { let mut y = make(); let alias = y; update(alias); cleanup(y); }",
         "pub unsafe fn other() { let mut y = make(); if (*y).value > 0 { cleanup(y); } }",
+        "pub unsafe fn other() { let mut y = make(); cleanup(y); update(y); }",
     ] {
         run_test(
             &format!("{STRUCT_CLEANUP} {other}"),

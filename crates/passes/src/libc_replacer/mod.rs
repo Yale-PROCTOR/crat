@@ -428,7 +428,7 @@ impl MutVisitor for TransformVisitor<'_> {
         } else if let ExprKind::Binary(op, lhs, rhs) = &expr.kind
             && op.node == BinOpKind::BitAnd
             && let ExprKind::Cast(lhs, _) = &lhs.kind
-            && let ExprKind::Unary(UnOp::Deref, box lhs) = &lhs.kind
+            && let ExprKind::Unary(UnOp::Deref, box lhs) = &unwrap_paren(lhs).kind
             && let ExprKind::MethodCall(box MethodCall {
                 seg,
                 receiver,

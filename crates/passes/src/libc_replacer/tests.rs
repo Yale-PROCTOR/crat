@@ -193,6 +193,9 @@ pub unsafe fn foo(mut src: &[u8], mut dst: &mut [u8]) {
     memmove(dst.as_mut_ptr().offset(1) as *mut _, dst.as_ptr() as *const _, 4);
     memset(dst.as_mut_ptr().offset(6) as *mut _, 0, 2);
 }
+pub unsafe fn copy_signed(src: &[i8], dst: &mut [i8]) {
+    memcpy(dst.as_mut_ptr().offset(2) as *mut _, src.as_ptr().offset(1) as *const _, 4);
+}
         "#,
         &[
             "copy_from_slice",
@@ -623,7 +626,7 @@ pub unsafe fn foo(mut c: core::ffi::c_char) -> core::ffi::c_int {
     {
         n += 1;
     }
-    if *(*__ctype_b_loc()).offset(c as core::ffi::c_int as isize) as core::ffi::c_int
+    if (*(*__ctype_b_loc()).offset(c as core::ffi::c_int as isize)) as core::ffi::c_int
         & _ISspace as core::ffi::c_int as core::ffi::c_ushort as core::ffi::c_int
         != 0
     {

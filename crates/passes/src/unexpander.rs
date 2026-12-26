@@ -330,14 +330,14 @@ impl MutVisitor for AstVisitor<'_> {
                 } else {
                     panic!("{func}");
                 }
-            } else if md == sym::fmt && func == sym::format {
-                let [arg] = &args[..] else { panic!() };
-                let arg = pprust::expr_to_string(arg);
-                let arg = arg
+            } else if md == sym::fmt
+                && func == sym::format
+                && let [arg] = &args[..]
+                && let arg = pprust::expr_to_string(unwrap_paren(arg))
+                && let Some(arg) = arg
                     .strip_prefix("format_args!(")
-                    .unwrap()
-                    .strip_suffix(')')
-                    .unwrap();
+                    .and_then(|s| s.strip_suffix(')'))
+            {
                 *expr = expr!("format!({arg})");
             }
         } else if let ExprKind::Match(scrutinee, arms, _) = &mut expr.kind
@@ -1611,6 +1611,15 @@ fn allocate(value: u32) -> Result<Box<u32>, std::alloc::AllocError> { Box::try_n
                 "Expected not to find `{exclude}` in:\n{s}"
             );
         }
+    }
+
+    #[test]
+    fn forwarded_format_arguments_are_preserved() {
+        run_test(
+            "pub fn render(args: std::fmt::Arguments<'_>) -> String { std::fmt::format(args) }",
+            &["std::fmt::format(args)"],
+            &["format!("],
+        );
     }
 
     #[test]
