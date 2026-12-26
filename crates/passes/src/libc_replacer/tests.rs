@@ -463,8 +463,9 @@ fn gnu_error_keeps_status_and_explicit_errno() {
     run_test(
         r#"
 extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
-unsafe fn report(path: &[i8], errno: i32, fmt: *const i8) {
+unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8) {
     error(0, 0, b"missing command\0" as *const u8 as *const i8);
+    error(1, 0, b"%s: %s\0" as *const u8 as *const i8, name.as_ptr(), path.as_ptr());
     error(1, errno, b"cannot run %s\0" as *const u8 as *const i8, path.as_ptr());
     error(0, errno, b"bad %s\0" as *const u8 as *const i8, std::ffi::CString::new("name").unwrap().as_ptr());
     error(0, errno, fmt);
@@ -473,6 +474,7 @@ unsafe fn report(path: &[i8], errno: i32, fmt: *const i8) {
         &[
             "let ___status = 0",
             "let ___errnum = errno",
+            "to_bytes_with_nul()",
             "as_bytes_with_nul()",
             "if ___errnum != 0",
             "from_raw_os_error",

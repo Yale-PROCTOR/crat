@@ -417,12 +417,13 @@ pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> St
     });
     let mut visitor = AstVisitor {
         executable,
+        byte_params: byte_parameters(tcx, &visitor.ctx),
         searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
         c_locale_calls: if executable && !visitor.ctx.changes_locale {
             visitor.ctx.locale_calls
         } else {
-            FxHashSet::default()
+            FxHashMap::default()
         },
         literal_fields: visitor.ctx.literal_fields.finish(),
         tcx,
@@ -519,9 +520,67 @@ fn replace_inline_extern_fns(items: &mut ThinVec<P<Item>>) {
     }
 }
 
+// Restore byte pointers erased by a helper's const void* parameter. Only
+// remove the round trip when every call and the one use agree on the type.
+fn byte_parameters(tcx: TyCtxt<'_>, ctx: &HirCtx) -> FxHashMap<HirId, &'static str> {
+    let mut changes = FxHashMap::default();
+    for (&def, uses) in &ctx.function_uses {
+        if tcx.is_foreign_item(def)
+            || tcx.visibility(def).is_public()
+            || !tcx
+                .fn_sig(def)
+                .instantiate_identity()
+                .skip_binder()
+                .abi
+                .is_rustic_abi()
+        {
+            continue;
+        }
+        let types = tcx.typeck(def);
+        'params: for (i, param) in tcx.hir_body_owned_by(def).params.iter().enumerate() {
+            let hir::PatKind::Binding(_, id, _, _) = param.pat.kind else { continue };
+            let Some([use_id]) = ctx.bound_occurrences.get(&id).map(Vec::as_slice) else {
+                continue;
+            };
+            if use_id.owner.def_id != def
+                || !matches!(types.node_type(id).kind(), ty::RawPtr(t, Mutability::Not) if t.is_c_void(tcx))
+            {
+                continue;
+            }
+            let hir::Node::Expr(cast) = tcx.parent_hir_node(*use_id) else { continue };
+            if !matches!(cast.kind, hir::ExprKind::Cast(..)) {
+                continue;
+            }
+            let ty::RawPtr(byte, Mutability::Not) = types.expr_ty(cast).kind() else { continue };
+            let name = match *byte {
+                t if t == tcx.types.i8 => "i8",
+                t if t == tcx.types.u8 => "u8",
+                _ => continue,
+            };
+            let mut casts = vec![cast.hir_id];
+            for &site in uses {
+                let hir::Node::Expr(call) = tcx.parent_hir_node(site) else { continue 'params };
+                let hir::ExprKind::Call(callee, args) = call.kind else { continue 'params };
+                let Some(arg) = args.get(i) else { continue 'params };
+                let hir::ExprKind::Cast(ptr, _) = arg.kind else { continue 'params };
+                if callee.hir_id != site
+                    || !matches!(tcx.typeck(site.owner).expr_ty(ptr).kind(), ty::RawPtr(t, _) if t == byte)
+                {
+                    continue 'params;
+                }
+                casts.push(arg.hir_id);
+            }
+            changes.insert(id, name);
+            changes.extend(casts.into_iter().map(|cast| (cast, name)));
+        }
+    }
+    changes
+}
+
 struct AstVisitor<'tcx> {
     executable: bool,
-    c_locale_calls: FxHashSet<HirId>,
+    byte_params: FxHashMap<HirId, &'static str>,
+    c_locale_calls: FxHashMap<HirId, Symbol>,
     searches: FxHashMap<HirId, LocalDefId>,
     literal_fields: LiteralFields,
     thread_workers: FxHashMap<HirId, LocalDefId>,
@@ -726,30 +785,47 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         if let PatKind::Ident(mode, _, _) = &mut param.pat.kind
             && let Some(hir_param) = self.ast_to_hir.get_param(param.id, self.tcx)
             && let hir::PatKind::Binding(_, hir_id, _, _) = hir_param.pat.kind
-            && self.params_to_be_mut.contains(&hir_id)
         {
-            mode.1 = Mutability::Mut;
+            if self.params_to_be_mut.contains(&hir_id) {
+                mode.1 = Mutability::Mut;
+            }
+            if let Some(byte) = self.byte_params.get(&hir_id) {
+                param.ty = P(ty!("*const {byte}"));
+            }
         }
 
         mut_visit::walk_param(self, param);
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
-        // In the startup C locale gettext returns the original message. Expose
-        // literal formats before pointer inference and I/O rewriting.
-        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
-            && self.c_locale_calls.contains(id)
-            && let ExprKind::Call(_, args) = &expr.kind
-            && let ty::RawPtr(t, Mutability::Mut) = self.tcx.typeck(id.owner).node_type(*id).kind()
-            && *t == self.tcx.types.i8
+        if let ExprKind::Cast(inner, _) = &expr.kind
+            && let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && self.byte_params.contains_key(id)
         {
-            match &args[..] {
-                [msg] => {
+            *expr = (**inner).clone();
+            return self.visit_expr(expr);
+        }
+        // In the startup C locale iswblank accepts only tab and space, and
+        // gettext returns the original message. Expose literal formats early.
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(name) = self.c_locale_calls.get(id)
+            && let ExprKind::Call(_, args) = &expr.kind
+        {
+            let result = self.tcx.typeck(id.owner).node_type(*id);
+            match (name.as_str(), result.kind(), &args[..]) {
+                ("iswblank", ty::Int(ty::IntTy::I32), [ch]) => {
+                    let ch = pprust::expr_to_string(ch);
+                    *expr = expr!("(match {ch} {{ 9 | 32 => 1i32, _ => 0i32 }})");
+                    return;
+                }
+                ("gettext", ty::RawPtr(t, Mutability::Mut), [msg]) if *t == self.tcx.types.i8 => {
                     let text = pprust::expr_to_string(unwrap_cast_and_paren(msg));
                     *expr = expr!("{text} as *const u8 as *mut i8");
                     return;
                 }
-                [category, _] if !has_side_effects(category) => {
+                ("setlocale", ty::RawPtr(t, Mutability::Mut), [category, _])
+                    if *t == self.tcx.types.i8 && !has_side_effects(category) =>
+                {
                     *expr = expr!(r#"b"C\0" as *const u8 as *mut i8"#);
                     return;
                 }
@@ -1620,11 +1696,11 @@ impl LiteralFields {
 #[derive(Default)]
 struct HirCtx {
     literal_fields: LiteralFields,
-    locale_calls: FxHashSet<HirId>,
+    locale_calls: FxHashMap<HirId, Symbol>,
     changes_locale: bool,
     searches: Vec<HirId>,
     thread_creates: Vec<HirId>,
-    function_uses: FxHashMap<LocalDefId, usize>,
+    function_uses: FxHashMap<LocalDefId, Vec<HirId>>,
     call_to_args: FxHashMap<HirId, Vec<(Span, Vec<BoundOccurrence>)>>,
     call_to_nested_args: FxHashMap<HirId, Vec<ArgIdx>>,
     call_to_if_args: FxHashMap<HirId, Vec<ArgIdx>>,
@@ -1785,9 +1861,14 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                     && let Res::Def(DefKind::Fn, def_id) = path.res
                     && self.tcx.is_foreign_item(def_id)
                 {
-                    match self.tcx.item_name(def_id).as_str() {
+                    let name = self.tcx.item_name(def_id);
+                    match name.as_str() {
                         "gettext" if matches!(args, [msg] if is_byte_string_init(msg)) => {
-                            self.ctx.locale_calls.insert(expr.hir_id);
+                            self.ctx.locale_calls.insert(expr.hir_id, name);
+                        }
+                        "iswblank" if matches!(args, [ch] if self.tcx.typeck(expr.hir_id.owner).expr_ty(ch) == self.tcx.types.u32) =>
+                        {
+                            self.ctx.locale_calls.insert(expr.hir_id, name);
                         }
                         "pthread_create" => self.ctx.thread_creates.push(expr.hir_id),
                         "bsearch" => self.ctx.searches.push(expr.hir_id),
@@ -1833,7 +1914,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         && let hir::ExprKind::Lit(lit) = value.kind
                         && matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)
                     {
-                        self.ctx.locale_calls.insert(call.hir_id);
+                        self.ctx.locale_calls.insert(call.hir_id, name);
                     } else {
                         self.ctx.changes_locale = true;
                     }
@@ -1841,7 +1922,11 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 if let Res::Def(DefKind::Fn, def) = path.res
                     && let Some(id) = def.as_local()
                 {
-                    *self.ctx.function_uses.entry(id).or_default() += 1;
+                    self.ctx
+                        .function_uses
+                        .entry(id)
+                        .or_default()
+                        .push(expr.hir_id);
                 }
                 if let Res::Local(hir_id) = path.res {
                     let typeck = self.tcx.typeck(expr.hir_id.owner.def_id);
@@ -2005,6 +2090,33 @@ mod tests {
                 !s.contains(exclude),
                 "Expected not to find `{exclude}` in:\n{s}"
             );
+        }
+    }
+
+    #[test]
+    fn restores_erased_bytes_only_for_uniform_direct_calls() {
+        let code = r#"
+            use core::ffi::c_void;
+            unsafe fn read(raw: *const c_void) -> i8 {
+                let data: *const i8 = raw as *const i8;
+                *data
+            }
+            pub unsafe fn run(a: *mut i8, b: *const i8) -> i8 {
+                read(a as *const c_void) + read(b as *const c_void)
+            }
+        "#;
+        run_test(
+            code,
+            &["raw: *const i8", "read(a)", "read(b)"],
+            &["as *const c_void"],
+        );
+        for other in [
+            code.replace("b: *const i8", "b: *const u8"),
+            code.replace("let data:", "let _also = raw; let data:"),
+            code.replace("read(a", "let _callback = read; read(a"),
+            code.replace("unsafe fn read", "pub unsafe fn read"),
+        ] {
+            run_test(&other, &["raw: *const c_void"], &["read(a)"]);
         }
     }
 
@@ -2300,12 +2412,14 @@ pub unsafe extern "C" fn f() {
         let code = r#"
             extern "C" {
                 fn gettext(msg: *const i8) -> *mut i8;
+                fn iswblank(ch: u32) -> i32;
                 fn setlocale(category: i32, locale: *const i8) -> *mut i8;
             }
             pub unsafe fn report(msg: *const i8) {
                 setlocale(5, 0 as *const i8);
                 gettext(b"usage\0" as *const u8 as *const i8);
                 gettext(msg);
+                iswblank(32);
             }
         "#;
         let transform = |code: &str| {
@@ -2322,9 +2436,14 @@ pub unsafe extern "C" fn f() {
             "{output}"
         );
         assert!(!output.contains(r#"gettext(b"usage"#), "{output}");
+        assert!(
+            output.contains("9 | 32") && !output.contains("iswblank(32)"),
+            "{output}"
+        );
         let changed =
             transform(&code.replace("setlocale(5, 0", r#"setlocale(5, b"\0" as *const u8"#));
         assert!(changed.contains(r#"gettext(b"usage"#), "{changed}");
+        assert!(changed.contains("iswblank(32)"), "{changed}");
         let indirect = transform(&code.replace("gettext(msg);", "let f = setlocale; f(5, msg);"));
         assert!(indirect.contains(r#"gettext(b"usage"#), "{indirect}");
         run_test(code, &[r#"gettext(b"usage"#], &[]);

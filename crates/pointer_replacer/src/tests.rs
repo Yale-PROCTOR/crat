@@ -1143,6 +1143,50 @@ fn getenv_byte_slice_owns_its_terminator() {
 }
 
 #[test]
+fn getenv_accepts_cast_byte_string_keys() {
+    run_test(
+        r#"
+        extern "C" { fn getenv(key: *const i8) -> *mut i8; }
+        pub unsafe fn read() -> i8 {
+            let value: *const i8 = getenv(b"KEY\0" as *const u8 as *const i8);
+            if value.is_null() { 0 } else { *value.offset(0) }
+        }
+        "#,
+        &["env::var_os", r#"b"KEY\0""#, "value.is_empty()"],
+        &["from_raw_parts", "= getenv("],
+    );
+}
+
+#[test]
+fn getenv_does_not_return_a_pointer_to_a_local_copy() {
+    run_test(
+        r#"
+        extern "C" { fn getenv(key: *const i8) -> *mut i8; }
+        pub unsafe fn lookup() -> *mut i8 {
+            let value = getenv(b"NAME\0" as *const u8 as *const i8);
+            if value.is_null() || *value.offset(0) == 0 { return std::ptr::null_mut(); }
+            return value;
+        }
+        "#,
+        &[r#"getenv(b"NAME\0""#],
+        &["env::var_os"],
+    );
+}
+
+#[test]
+fn comparisons_of_borrowed_values_remain_value_comparisons() {
+    run_test(
+        r#"
+        pub fn different(key: &str, bytes: &[u8]) -> bool {
+            key != "name" && bytes != b"bytes"
+        }
+        "#,
+        &[r#"key != "name""#, r#"bytes != b"bytes""#],
+        &["as *const"],
+    );
+}
+
+#[test]
 fn string_patterns_and_continue_with_owned_locals() {
     run_test(
         r#"

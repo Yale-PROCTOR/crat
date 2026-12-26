@@ -47,7 +47,7 @@ fn search<'tcx>(
     let Res::Def(DefKind::Fn, cmp) = path.res else { return None };
     let cmp = cmp.as_local()?;
     if !tcx.is_lang_item(tcx.parent(ctor), hir::LangItem::OptionSome)
-        || ctx.function_uses.get(&cmp) != Some(&1)
+        || ctx.function_uses.get(&cmp)?.len() != 1
         || tcx.is_foreign_item(cmp)
     {
         return None;

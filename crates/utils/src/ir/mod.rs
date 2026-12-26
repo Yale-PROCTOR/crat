@@ -76,6 +76,19 @@ pub(crate) fn buffer_element<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Optio
     }
 }
 
+pub fn c_string_bytes_method(tcx: TyCtxt<'_>, ty: ty::Ty<'_>) -> Option<&'static str> {
+    let ty::Adt(adt, _) = ty.peel_refs().kind() else { return None };
+    if tcx.is_lang_item(adt.did(), hir::LangItem::CStr) {
+        Some("to_bytes_with_nul")
+    } else if tcx.crate_name(adt.did().krate).as_str() == "alloc"
+        && tcx.item_name(adt.did()).as_str() == "CString"
+    {
+        Some("as_bytes_with_nul")
+    } else {
+        None
+    }
+}
+
 pub fn array_of_as_ptr<'e, 'tcx>(
     e: &'e ast::Expr,
     ast_to_hir: &AstToHir,

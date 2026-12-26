@@ -636,8 +636,20 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             && let [arg] = &args[..]
             && let Some(call) = self.ast_to_hir.get_expr(init.id, self.tcx)
             && hir_call_matches_foreign_name(self.tcx, call, "getenv")
+            // A pointer returned to the caller may borrow the environment.
+            // A local copy would be dropped before the caller can use it.
+            && let owner = self.tcx.hir_enclosing_body_owner(call.hir_id)
+            && matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
+            && !self.tcx.fn_sig(owner).skip_binder().skip_binder().output().is_raw_ptr()
         {
-            self.plain_slice_from_as_ptr_receiver(arg, false, self.tcx.types.u8)
+            if let hir::ExprKind::Call(_, [key]) = call.kind
+                && let hir::ExprKind::Lit(lit) = hir_unwrap_casts(key).kind
+                && matches!(&lit.node, LitKind::ByteStr(bytes, _) if bytes.contains(&0))
+            {
+                Some(unwrap_cast_and_paren(arg).clone())
+            } else {
+                self.plain_slice_from_as_ptr_receiver(arg, false, self.tcx.types.u8)
+            }
         } else {
             None
         };
@@ -1070,8 +1082,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Binary(_, hir_l, hir_r) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
-                let ty = typeck.expr_ty(hir_l);
-                if let Some((_, m)) = unwrap_ptr_from_mir_ty(ty) {
+                // Rust references already compare their values, not their addresses.
+                if let ty::RawPtr(_, m) = typeck.expr_ty(hir_l).kind() {
                     let kind = PtrKind::Raw(m.is_mut());
                     self.transform_rhs(l, hir_l, kind);
                     self.transform_rhs(r, hir_r, kind);
@@ -6390,18 +6402,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             && pe.as_ptr
             && pe.projs.is_empty()
             && (target_inner_ty == self.tcx.types.i8 || target_inner_ty == self.tcx.types.u8)
-            && let ty::Adt(adt, _) = pe.base_ty.peel_refs().kind()
-            && !adt.did().is_local()
+            && let Some(method) = utils::ir::c_string_bytes_method(self.tcx, pe.base_ty)
         {
-            let method = match self.tcx.item_name(adt.did()).as_str() {
-                "CString" => Some("as_bytes_with_nul"),
-                "CStr" => Some("to_bytes_with_nul"),
-                _ => None,
-            };
-            if let Some(method) = method {
-                let base = pprust::expr_to_string(pe.base);
-                return Some((utils::expr!("({base}).{method}()"), self.tcx.types.u8, true));
-            }
+            let base = pprust::expr_to_string(pe.base);
+            return Some((utils::expr!("({base}).{method}()"), self.tcx.types.u8, true));
         }
 
         let mut source_inner_ty = slice_like_container_inner_ty(pe.base_ty, self.tcx)

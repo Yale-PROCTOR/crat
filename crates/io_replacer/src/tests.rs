@@ -153,6 +153,27 @@ unsafe fn f(filename: &[libc::c_char]) {
 }
 
 #[test]
+fn fopen_reuses_borrowed_and_owned_c_strings() {
+    run_test(
+        r#"
+unsafe fn f(path: &std::ffi::CStr, owned: std::ffi::CString) {
+    let first = fopen(path.as_ptr(), b"r\0" as *const u8 as *const i8);
+    fgetc(first);
+    fclose(first);
+    let second = fopen(owned.as_ptr(), b"w\0" as *const u8 as *const i8);
+    fputc(10, second);
+    fclose(second);
+}"#,
+        &[
+            "(path).to_bytes()",
+            "(owned).to_bytes()",
+            "OsStrExt>::from_bytes",
+        ],
+        &["from_ptr", ".to_str()", "fopen", "fclose"],
+    );
+}
+
+#[test]
 fn test_fopen_u8_array_path() {
     run_test(
         r#"

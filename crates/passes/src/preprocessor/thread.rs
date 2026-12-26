@@ -47,7 +47,7 @@ fn worker<'tcx>(
             _ => return None,
         }
     };
-    if ctx.function_uses.get(&did) != Some(&1)
+    if ctx.function_uses.get(&did)?.len() != 1
         || tcx.is_foreign_item(did)
         || !tcx
             .fn_sig(did)

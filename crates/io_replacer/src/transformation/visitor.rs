@@ -436,6 +436,14 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
     }
 
     pub(super) fn cstr_from_as_ptr(&self, e: &Expr) -> Option<String> {
+        if let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(e).kind
+            && call.seg.ident.name == sym::as_ptr
+            && let Some(receiver) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
+            && let ty = self.tcx.typeck(receiver.hir_id.owner).expr_ty(receiver)
+            && utils::ir::c_string_bytes_method(self.tcx, ty).is_some()
+        {
+            return Some(format!("({})", pprust::expr_to_string(&call.receiver)));
+        }
         let (slice, elem_ty) = self.byte_slice_from_as_ptr(e)?;
         let bytes = if elem_ty == self.tcx.types.u8 {
             slice
@@ -892,6 +900,12 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
         if let PatKind::Ident(BindingMode(ByRef::Yes(_), _), _, _) = local.pat.kind {
             let StreamType::Ptr(ty) = pot.ty else { panic!() };
             pot.ty = ty;
+        } else if matches!(pot.ty, StreamType::Option(_))
+            && pot.file_param_index.is_none()
+            && let PatKind::Ident(BindingMode(_, m), _, _) = &mut local.pat.kind
+        {
+            // Access to the converted stream goes through Option::as_mut.
+            *m = Mutability::Mut;
         }
 
         if let Some(ty) = local.ty.as_mut() {
