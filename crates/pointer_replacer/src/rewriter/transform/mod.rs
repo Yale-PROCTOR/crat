@@ -37,6 +37,7 @@ use crate::{
     analyses::{
         borrow::StructFieldSlot, fn_ptr_groups::FnPtrGroups,
         fn_ptr_rewrite_decision::FnPtrRewriteDecision,
+        type_qualifier::foster::fatness::array_dimensions,
     },
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
@@ -5035,6 +5036,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     if let Some((base, source_inner_ty, is_slice_ref)) =
                         self.try_safe_slice_view_from_ptr_expr(&pe, m, lhs_inner_ty, def_id, false)
                     {
+                        if let Some(prefix) =
+                            self.array_prefix(&base, m, lhs_inner_ty, source_inner_ty)
+                        {
+                            *ptr = prefix;
+                            return PtrKind::OptRef(m);
+                        }
                         let slice = self.plain_slice_from_safe_view(
                             &base,
                             &pe,
@@ -7234,6 +7241,25 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
     }
 
+    fn array_prefix(
+        &self,
+        e: &Expr,
+        mutable: bool,
+        array: ty::Ty<'tcx>,
+        element: ty::Ty<'tcx>,
+    ) -> Option<Expr> {
+        let dimensions = array_dimensions(self.tcx, element, array)?;
+        let (outer, inner) = dimensions.split_first()?;
+        let suffix = if mutable { "_mut" } else { "" };
+        // Group from the innermost dimension out. The unused tail need
+        // not be a whole number of rows.
+        let mut view = pprust::expr_to_string(e);
+        for width in inner.iter().rev() {
+            view = format!("({view}).as_chunks{suffix}::<{width}>().0");
+        }
+        Some(utils::expr!("({view}).first_chunk{suffix}::<{outer}>()"))
+    }
+
     fn opt_ref_from_slice_or_cursor(
         &self,
         e: &Expr,
@@ -7249,6 +7275,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 pprust::expr_to_string(e),
                 if m { "_mut" } else { "" },
             )
+        } else if let Some(prefix) = self.array_prefix(e, m, lhs_inner_ty, rhs_inner_ty) {
+            prefix
         } else if lhs_inner_ty.is_numeric()
             && rhs_inner_ty.is_numeric()
             && self.same_size(lhs_inner_ty, rhs_inner_ty, def_id)

@@ -3,9 +3,12 @@ use std::ops::Range;
 use rustc_abi::Size;
 use rustc_const_eval::interpret::{AllocRange, GlobalAlloc, Scalar};
 use rustc_hash::FxHashMap;
-use rustc_middle::mir::{
-    Const, ConstValue, HasLocalDecls, Local, Location, Operand, Place, ProjectionElem, Rvalue,
-    Terminator, visit::Visitor,
+use rustc_middle::{
+    mir::{
+        Const, ConstValue, HasLocalDecls, Local, Location, Operand, Place, ProjectionElem, Rvalue,
+        Terminator, visit::Visitor,
+    },
+    ty::{Ty, TyCtxt},
 };
 use rustc_span::source_map::Spanned;
 use rustc_type_ir::{TyKind, UintTy};
@@ -25,6 +28,28 @@ use crate::{
 
 mod libc;
 mod library;
+
+// A pointer to an array needs the full extent of its scalar source,
+// even if the caller never offsets the source pointer.
+pub(crate) fn array_dimensions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    element: Ty<'tcx>,
+    mut array: Ty<'tcx>,
+) -> Option<Vec<u64>> {
+    if !element.is_numeric() || !array.is_array() {
+        return None;
+    }
+    let mut dimensions = Vec::new();
+    while let TyKind::Array(inner, len) = array.kind() {
+        let len = len.try_to_target_usize(tcx)?;
+        if len == 0 {
+            return None;
+        }
+        dimensions.push(len);
+        array = *inner;
+    }
+    (element == array).then_some(dimensions)
+}
 
 pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
     let mut result = FatnessResult::new_empty(rust_program);
@@ -179,11 +204,9 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                     database.guard(rhs, lhs)
                 }
             }
-            Rvalue::Cast(_, Operand::Copy(rhs) | Operand::Move(rhs), _) => {
-                let preserves_carrier = struct_fields.carriers.preserves_cast(
-                    rhs.ty(local_decls, self.ctxt.tcx).ty,
-                    lhs.ty(local_decls, self.ctxt.tcx).ty,
-                );
+            Rvalue::Cast(_, Operand::Copy(rhs) | Operand::Move(rhs), to) => {
+                let from = rhs.ty(local_decls, self.ctxt.tcx).ty;
+                let preserves_carrier = struct_fields.carriers.preserves_cast(from, *to);
                 if let Some(lit) = self.string_literals.get(&rhs.local) {
                     self.string_literals.insert(lhs.local, lit);
                 }
@@ -196,6 +219,12 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                 let mut lhs_rhs = lhs.zip(rhs);
                 if let Some((lhs, rhs)) = lhs_rhs.next() {
                     database.guard(lhs, rhs);
+                    if let (TyKind::RawPtr(element, _), TyKind::RawPtr(array, _)) =
+                        (from.kind(), to.kind())
+                        && array_dimensions(self.ctxt.tcx, *element, *array).is_some()
+                    {
+                        database.bottom(rhs);
+                    }
 
                     // let lhs_ownership = self.solidified.place_result(self.body, place);
                     // if matches!(lhs_ownership.first().copied(), Some(ownership) if ownership.is_owning())

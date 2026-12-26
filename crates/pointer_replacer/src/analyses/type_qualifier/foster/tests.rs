@@ -1,6 +1,32 @@
 use super::{fatness::fatness_analysis, mutability::mutability_analysis};
 
 #[test]
+fn array_cast_requires_matching_elements_and_nonempty_dimensions() {
+    utils::compilation::run_compiler_on_str(
+        r#"
+pub fn view(p: *const u8) -> *const [[u8; 2]; 3] { p as *const [[u8; 2]; 3] }
+pub fn other(p: *const u8) -> *const [u16; 3] { p as *const [u16; 3] }
+pub fn empty(p: *const u8) -> *const [[u8; 0]; 3] { p as *const [[u8; 0]; 3] }
+"#,
+        |tcx| {
+            let program = crate::rewriter::collect_input(tcx);
+            let fatness = fatness_analysis(&program);
+            for &function in &program.functions {
+                let name = tcx.item_name(function.to_def_id());
+                let mut facts = fatness.function_facts(function, tcx);
+                assert!(facts.next().unwrap()[0].is_ptr(), "{name}");
+                assert_eq!(
+                    facts.next().unwrap()[0].is_arr(),
+                    name.as_str() == "view",
+                    "{name}"
+                );
+            }
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn generic_calls_with_different_pointer_shapes_constrain_inputs_and_results() {
     utils::compilation::run_compiler_on_str(
         r#"

@@ -8207,6 +8207,42 @@ pub unsafe extern "C" fn foo() -> libc::c_int {
     );
 }
 
+#[test]
+fn array_prefix_cast_preserves_all_dimensions_and_mutability() {
+    run_test(
+        r#"
+type Grid = [[u8; 3]; 2];
+unsafe fn fill(grid: *mut Grid) { (*grid)[1][2] = 42; }
+pub unsafe fn update(data: *mut u8) { fill(data as *mut Grid); }
+pub unsafe fn local() {
+    let mut values = [0u8; 7];
+    fill(values.as_mut_ptr() as *mut Grid);
+}
+"#,
+        &[
+            "data: &mut [u8]",
+            "data).as_chunks_mut::<3>()",
+            "values).as_chunks_mut::<3>()",
+            "first_chunk_mut::<2>()",
+        ],
+        &["from_raw_parts", "cast_slice", "as *mut"],
+    );
+}
+
+#[test]
+fn array_prefix_cast_borrows_a_shared_window_after_an_offset() {
+    run_test(
+        r#"
+unsafe fn read(row: *const [u16; 5]) -> u16 { (*row)[4] }
+pub unsafe fn sample(data: *const u16) -> u16 {
+    read(data.offset(1) as *const [u16; 5])
+}
+"#,
+        &["data: &[u16]", "as usize..]", "first_chunk::<5>()"],
+        &["first_chunk_mut", "as *const", "from_raw_parts"],
+    );
+}
+
 // --- Non-usize cast + offset ---
 
 /// OptRef q = Slice (p as *mut c_uint).offset(2): projected_expr first
