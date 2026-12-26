@@ -566,7 +566,7 @@ fn replace_assert_stmt(stmt: &mut Stmt) {
 }
 
 fn assert_condition(stmt: &Stmt) -> Option<&Expr> {
-    let StmtKind::Expr(expr) = &stmt.kind else {
+    let (StmtKind::Expr(expr) | StmtKind::Semi(expr)) = &stmt.kind else {
         return None;
     };
     let ExprKind::If(condition, then_block, else_expr) = &expr.kind else {

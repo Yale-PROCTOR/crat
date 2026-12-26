@@ -41,6 +41,7 @@ use crate::{
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
 
+mod byte_buffers;
 mod byte_slice_arrays;
 mod recursive_links;
 
@@ -61,6 +62,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     raw_bridge_bindings: FxHashMap<HirId, RawBridgeInfo>,
     raw_scalar_bridge_fields: FxHashSet<StructFieldSlot>,
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
+    byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     recursive_links: recursive_links::RecursiveLinks,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
@@ -209,7 +211,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                                 self.fn_ptr_rewrite.field_decisions.get(&(struct_did, fi))
                         {
                             let decs = decs.clone();
-                            if rewrite_bare_fn_inputs(bare_fn, &decs) {
+                            if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                                 self.slice_cursor.set(true);
                             }
                         }
@@ -326,13 +328,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             *param.ty = self.mk_opt_box_ty(inner_ty);
                         }
                         Some(PtrKind::Slice(m)) => {
-                            let (inner_ty, _) = unwrap_ptr_from_mir_ty(local_decl.ty)
-                                .unwrap_or_else(|| {
-                                    panic!(
-                                        "Expected pointer type, got {ty:?} in {local_decl:?}",
-                                        ty = local_decl.ty
-                                    )
-                                });
+                            let ty = callee_input_param_binding(self.tcx, def_id, param_index)
+                                .and_then(|id| self.byte_pointers.get(&id).copied())
+                                .unwrap_or(local_decl.ty);
+                            let (inner_ty, _) = unwrap_ptr_from_mir_ty(ty).unwrap_or_else(|| {
+                                panic!(
+                                    "Expected pointer type, got {ty:?} in {local_decl:?}",
+                                    ty = local_decl.ty
+                                )
+                            });
                             *param.ty =
                                 self.mk_slice_ty_with_lifetime(inner_ty, *m, input_lifetime);
                         }
@@ -386,7 +390,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                                     self.fn_ptr_rewrite.annotation_decisions.get(&hir_id)
                             {
                                 let decs = decs.clone();
-                                if rewrite_bare_fn_inputs(bare_fn, &decs) {
+                                if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                                     self.slice_cursor.set(true);
                                 }
                             }
@@ -498,7 +502,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             .get(&(struct_def_id, fi))
                     {
                         let decs = decs.clone();
-                        if rewrite_bare_fn_inputs(bare_fn, &decs) {
+                        if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                             self.slice_cursor.set(true);
                         }
                     }
@@ -511,7 +515,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     let decs = decs.clone();
                     if let Some(ty) = &mut ty_alias.ty
                         && let Some(bare_fn) = find_bare_fn_in_ty_mut(ty)
-                        && rewrite_bare_fn_inputs(bare_fn, &decs)
+                        && rewrite_bare_fn_inputs(self, bare_fn, &decs)
                     {
                         self.slice_cursor.set(true);
                     }
@@ -536,7 +540,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     && let Some(decs) = self.fn_ptr_rewrite.annotation_decisions.get(&static_hir_id)
                 {
                     let decs = decs.clone();
-                    if rewrite_bare_fn_inputs(bare_fn, &decs) {
+                    if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                         self.slice_cursor.set(true);
                     }
                 }
@@ -654,6 +658,19 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             let typeck = self.tcx.typeck(hir_id.owner);
             let lhs_ty = typeck.node_type(hir_id);
             let (lhs_inner_ty, lhs_mutability) = unwrap_ptr_from_mir_ty(lhs_ty).unwrap();
+            if matches!(lhs_kind, PtrKind::Ref(false) | PtrKind::OptRef(false))
+                && let Some(init) = let_stmt.init
+                && let Some(endpoint) = self.comparison_endpoint(hir_id, init)
+            {
+                self.ptr_kinds.insert(hir_id, endpoint);
+                self.record_ast_fallback_binding(
+                    hir_id,
+                    lhs_kind,
+                    endpoint,
+                    DecisionReason::SliceEndpoint,
+                );
+                lhs_kind = endpoint;
+            }
             let original_lhs_kind = lhs_kind;
             let mut fallback_events = Vec::new();
             if let Some(init) = let_stmt.init
@@ -758,7 +775,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             && let Some(decs) = self.fn_ptr_rewrite.annotation_decisions.get(&hir_id)
         {
             let decs = decs.clone();
-            if rewrite_bare_fn_inputs(bare_fn, &decs) {
+            if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                 self.slice_cursor.set(true);
             }
         }
@@ -1412,7 +1429,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     && let Some(local_did) = def_id.as_local()
                     && self.fn_ptr_rewrite.direct_rewrite.contains(&local_did)
                     && let Some(sig) = self.sig_decs.data.get(&local_did)
-                    && rewrite_bare_fn_inputs(bare_fn, &sig.input_decs)
+                    && rewrite_bare_fn_inputs(self, bare_fn, &sig.input_decs)
                 {
                     self.slice_cursor.set(true);
                 }
@@ -2104,8 +2121,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let (c_exposed_abi_fields, c_exposed_thin_abi_fields, c_exposed_cursor_abi_fields) =
             collect_c_exposed_abi_fields(rust_program, &config.c_exposed_fns, &sig_decs);
         let field_cursor_fields = analysis.offset_sign_result.field_access_signs.clone();
-        let demoted_fields =
-            collect_demoted_promoted_fields(rust_program.tcx, analysis, &sig_decs, &ptr_kinds);
+        let demoted_fields = collect_demoted_promoted_fields(
+            rust_program.tcx,
+            analysis,
+            &lifetime_plans,
+            &sig_decs,
+            &ptr_kinds,
+        );
         let (demoted_field_source_bindings, raw_field_source_callees) =
             collect_raw_field_source_bindings(
                 rust_program.tcx,
@@ -2195,6 +2217,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             raw_bridge_bindings,
             raw_scalar_bridge_fields,
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
+            byte_pointers: FxHashMap::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             alloc_wrappers,
             free_like_wrappers,
@@ -2217,6 +2240,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             visitor.try_consuming_cleanup(did);
         }
         visitor.infer_byte_slice_arrays(rust_program);
+        visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
         visitor.record_field_decisions();
         visitor
     }
@@ -2338,6 +2362,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             &promoted_fields,
             &self.analysis.borrow_promotion_result.mutable_fields,
             &self.analysis.struct_copy_result,
+            &self.lifetime_plans,
             &self.sig_decs,
             &self.ptr_kinds,
         );
@@ -3794,6 +3819,40 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
     }
 
+    // An offset used only to stop a traversal may point one past the last
+    // element. A slice keeps that address even when first() would be None.
+    fn comparison_endpoint(&self, id: HirId, init: &hir::Expr<'_>) -> Option<PtrKind> {
+        let hir::ExprKind::MethodCall(method, base, [_], _) = init.kind else { return None };
+        let base = hir_unwrapped_local_id(base)?;
+        let typeck = self.tcx.typeck(id.owner);
+        if !matches!(method.ident.as_str(), "offset" | "add")
+            || typeck.node_type(base) != typeck.node_type(id)
+        {
+            return None;
+        }
+        let kind @ (PtrKind::Slice(false) | PtrKind::SliceCursor(false)) =
+            self.effective_ptr_kind(base)?
+        else {
+            return None;
+        };
+        let uses = path_uses(self.tcx, Res::Local(id));
+        if uses.is_empty() {
+            return None;
+        }
+        for path in uses {
+            let hir::ExprKind::Binary(op, lhs, rhs) = parent_expr(self.tcx, path)?.kind else {
+                return None;
+            };
+            let other = if lhs.hir_id == path { rhs } else { lhs };
+            if !matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne)
+                || hir_unwrapped_local_id(other) != Some(base)
+            {
+                return None;
+            }
+        }
+        Some(kind)
+    }
+
     fn effective_ptr_kind(&self, hir_id: HirId) -> Option<PtrKind> {
         let kind = self.ptr_kinds.get(&hir_id).copied()?;
         if self.forced_raw_bindings.contains(&hir_id) {
@@ -4117,8 +4176,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let e = unwrap_addr_of_deref_mut(unwrap_cast_and_paren_mut(ptr));
         let hir_e = hir_unwrap_addr_of_deref(hir_unwrap_cast(hir_ptr));
         let typeck = self.tcx.typeck(hir_ptr.hir_id.owner);
-        let lhs_ty = typeck.expr_ty_adjusted(hir_ptr);
-        let rhs_ty = typeck.expr_ty(hir_unwrap_cast(hir_ptr));
+        let lhs_ty = self
+            .byte_pointers
+            .get(&hir_ptr.hir_id)
+            .copied()
+            .unwrap_or_else(|| typeck.expr_ty_adjusted(hir_ptr));
+        let source = hir_unwrap_cast(hir_ptr);
+        let rhs_ty = self
+            .byte_pointers
+            .get(&source.hir_id)
+            .copied()
+            .unwrap_or_else(|| typeck.expr_ty(source));
         if let PtrCtx::Rhs(PtrKind::Raw(m)) | PtrCtx::Deref(m) = ctx
             && lhs_ty.is_raw_ptr()
             && rhs_ty.is_integral()
@@ -8200,14 +8268,26 @@ fn find_bare_fn_in_ty_mut(ty: &mut Ty) -> Option<&mut rustc_ast::BareFnTy> {
 
 /// Returns `true` if any parameter was rewritten to a SliceCursor type.
 fn rewrite_bare_fn_inputs(
+    visitor: &TransformVisitor<'_, '_>,
     bare_fn: &mut rustc_ast::BareFnTy,
     decisions: &[Option<PtrKind>],
 ) -> bool {
     let mut used_slice_cursor = false;
     for (param, decision) in bare_fn.decl.inputs.iter_mut().zip(decisions) {
         let Some(kind) = decision else { continue };
-        let TyKind::Ptr(MutTy { ty: inner_ty, .. }) = &param.ty.kind else { continue };
-        let inner_str = pprust::ty_to_string(inner_ty);
+        // A callback cast can spell a raw parameter through a C typedef.
+        let inner_str = if let TyKind::Ptr(ptr) = &param.ty.kind {
+            pprust::ty_to_string(&ptr.ty)
+        } else if let Some(hir_ty) = visitor.ast_to_hir.get_ty(param.ty.id, visitor.tcx)
+            && let hir::TyKind::Path(hir::QPath::Resolved(_, path)) = hir_ty.kind
+            && let Res::Def(DefKind::TyAlias, did) = path.res
+            && visitor.tcx.generics_of(did).count() == 0
+            && let ty::RawPtr(inner, _) = visitor.tcx.type_of(did).instantiate_identity().kind()
+        {
+            visitor.anonymous_ty_name(*inner)
+        } else {
+            continue;
+        };
         let new_ty = match kind {
             PtrKind::Ref(m) => {
                 let m = if *m { "mut " } else { "" };
@@ -14648,6 +14728,7 @@ fn collect_owned_field_free_owner_bindings(
 fn collect_demoted_promoted_fields(
     tcx: TyCtxt<'_>,
     analysis: &Analysis,
+    lifetime_plans: &super::lifetimes::LifetimePlans,
     sig_decs: &SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
 ) -> FxHashSet<StructFieldSlot> {
@@ -14662,14 +14743,17 @@ fn collect_demoted_promoted_fields(
     if promoted_fields.is_empty() {
         return FxHashSet::default();
     }
-    let mut demoted_fields = collect_struct_shape_demoted_fields(
+    let mut demoted_fields: FxHashSet<_> = collect_struct_shape_demoted_field_reasons(
         tcx,
         &promoted_fields,
         &analysis.borrow_promotion_result.mutable_fields,
         &analysis.struct_copy_result,
+        lifetime_plans,
         sig_decs,
         ptr_kinds,
-    );
+    )
+    .into_keys()
+    .collect();
     demoted_fields.extend(
         collect_field_conflict_demotion_reasons(tcx, analysis, sig_decs, ptr_kinds)
             .keys()
@@ -16024,31 +16108,12 @@ fn collect_ownership_field_diagnostics<'tcx>(
     diagnostics
 }
 
-fn collect_struct_shape_demoted_fields(
-    tcx: TyCtxt<'_>,
-    promoted_fields: &FxHashSet<StructFieldSlot>,
-    mutable_fields: &FxHashSet<StructFieldSlot>,
-    struct_copy_result: &crate::analyses::struct_copy::StructCopyAnalysisResult,
-    sig_decs: &SigDecisions,
-    ptr_kinds: &FxHashMap<HirId, PtrKind>,
-) -> FxHashSet<StructFieldSlot> {
-    collect_struct_shape_demoted_field_reasons(
-        tcx,
-        promoted_fields,
-        mutable_fields,
-        struct_copy_result,
-        sig_decs,
-        ptr_kinds,
-    )
-    .into_keys()
-    .collect()
-}
-
 fn collect_struct_shape_demoted_field_reasons(
     tcx: TyCtxt<'_>,
     promoted_fields: &FxHashSet<StructFieldSlot>,
     mutable_fields: &FxHashSet<StructFieldSlot>,
     struct_copy_result: &crate::analyses::struct_copy::StructCopyAnalysisResult,
+    lifetime_plans: &super::lifetimes::LifetimePlans,
     sig_decs: &SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
 ) -> FxHashMap<StructFieldSlot, FxHashSet<DecisionReason>> {
@@ -16103,15 +16168,35 @@ fn collect_struct_shape_demoted_field_reasons(
         }
     }
 
-    // Type aliases and containing fields have no lifetime parameters for
-    // a newly borrowed struct. A promoted self link already uses its own plan.
+    // Nested borrows can only use lifetimes bound by the containing struct.
+    // A type alias or a raw field has no such bindings.
     let mut unbound = FxHashSet::default();
-    let mut record = |ty: ty::Ty<'_>| {
+    let mut record = |ty: ty::Ty<'_>, container: Option<LocalDefId>| {
+        let binds = |name: &Symbol| {
+            let Some(outer) = container else { return false };
+            let Some(plan) = lifetime_plans.structs.get(&outer) else { return false };
+            plan.field_lifetimes.iter().any(|(&field_index, bound)| {
+                bound == name
+                    && !demoted.contains_key(&StructFieldSlot {
+                        struct_did: outer,
+                        field_index,
+                    })
+            })
+        };
         for ty in ty.walk().filter_map(|arg| arg.as_type()) {
             if let ty::TyKind::Adt(adt, _) = ty.kind()
                 && let Some(did) = adt.did().as_local()
+                && let Some(plan) = lifetime_plans.structs.get(&did)
             {
-                unbound.insert(did);
+                for (&field_index, name) in &plan.field_lifetimes {
+                    if binds(name) {
+                        continue;
+                    }
+                    unbound.insert(StructFieldSlot {
+                        struct_did: did,
+                        field_index,
+                    });
+                }
             }
         }
     };
@@ -16123,28 +16208,29 @@ fn collect_struct_shape_demoted_field_reasons(
     {
         let hir::OwnerNode::Item(item) = owner.node() else { continue };
         match item.kind {
-            hir::ItemKind::TyAlias(..) => record(tcx.type_of(item.owner_id).instantiate_identity()),
+            hir::ItemKind::TyAlias(..) => {
+                record(tcx.type_of(item.owner_id).instantiate_identity(), None)
+            }
             hir::ItemKind::Struct(_, _, data) | hir::ItemKind::Union(_, _, data) => {
                 for (field_index, field) in data.fields().iter().enumerate() {
                     let slot = StructFieldSlot {
                         struct_did: item.owner_id.def_id,
                         field_index,
                     };
-                    if !promoted_fields.contains(&slot) || demoted.contains_key(&slot) {
-                        record(tcx.type_of(field.def_id).instantiate_identity());
-                    }
+                    let container = (promoted_fields.contains(&slot)
+                        && !demoted.contains_key(&slot))
+                    .then_some(slot.struct_did);
+                    record(tcx.type_of(field.def_id).instantiate_identity(), container);
                 }
             }
             _ => {}
         }
     }
-    for &field in promoted_fields {
-        if unbound.contains(&field.struct_did) {
-            demoted
-                .entry(field)
-                .or_default()
-                .insert(DecisionReason::BorrowFieldShapeUnboundLifetime);
-        }
+    for field in unbound {
+        demoted
+            .entry(field)
+            .or_default()
+            .insert(DecisionReason::BorrowFieldShapeUnboundLifetime);
     }
 
     demoted

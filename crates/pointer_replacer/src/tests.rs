@@ -4532,6 +4532,39 @@ pub unsafe fn get() -> usize {
 }
 
 #[test]
+fn callback_cast_uses_the_promoted_parameter_behind_a_pointer_alias() {
+    run_test(
+        r#"
+type Handle = *const i32;
+unsafe extern "C" fn read(p: Handle) -> i32 { *p }
+pub unsafe fn register() -> Option<unsafe extern "C" fn()> {
+    core::mem::transmute::<Option<unsafe extern "C" fn(Handle) -> i32>,
+        Option<unsafe extern "C" fn()>>(Some(read as unsafe extern "C" fn(Handle) -> i32))
+}
+"#,
+        &["fn read(p: &i32)", "unsafe extern \"C\" fn(&i32)"],
+        &["fn(Handle)"],
+    );
+}
+
+#[test]
+fn nested_struct_borrow_requires_the_containing_type_to_bind_its_lifetime() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Data { pub a: *const i32, pub b: *const i32 }
+#[repr(C)]
+pub struct View { pub data: *const Data }
+pub unsafe fn read(v: *const View) -> i32 {
+    *(*(*v).data).a + *(*(*v).data).b
+}
+"#,
+        &["struct View<'a>", "data: Option<&'a Data", "b: *const i32"],
+        &["Data<'a, 'b>"],
+    );
+}
+
+#[test]
 fn raw_struct_uses_do_not_introduce_unbound_lifetimes() {
     run_test(
         r#"
@@ -9342,6 +9375,87 @@ pub unsafe extern "C" fn foo() {
 "#,
         &["bytemuck::cast_slice_mut", "slice::from_mut", "as usize..]"],
         &["*mut", "as *mut"],
+    );
+}
+
+#[test]
+fn test_readonly_void_buffer_requires_matching_byte_storage_at_every_call() {
+    let code = r#"
+use core::ffi::c_void;
+pub unsafe fn read_byte(data: *const c_void, n: usize) -> u8 {
+    let bytes: *const u8 = data as *const u8;
+    *bytes.offset(n as isize)
+}
+pub unsafe fn caller() -> u8 {
+    let mut a = [0u8; 4];
+    let b = [1u8; 8];
+    read_byte(a.as_mut_ptr() as *const c_void, 1) + read_byte(b.as_ptr() as *const c_void, 2)
+}
+"#;
+    run_test(
+        code,
+        &["data: &[u8]", "read_byte(&"],
+        &["2_000_000", "data.is_null()"],
+    );
+    run_test(
+        &code
+            .replace("u8", "i8")
+            .replace("let b = [1i8; 8]", "let b: &[i8] = &[1i8; 8]"),
+        &["data: &[i8]"],
+        &["from_raw_parts"],
+    );
+    run_test_with_config(
+        code,
+        &Config {
+            c_exposed_fns: ["read_byte".to_owned()].into_iter().collect(),
+            ..Config::default()
+        },
+        &["data: *const"],
+        &["data: &[u8]"],
+    );
+    for alternative in [
+        code.replace("[1u8; 8]", "[1u16; 8]"),
+        code.replace("b.as_ptr()", "std::ptr::null::<u8>()"),
+        code.replace("let bytes:", "let _alias = data; let bytes:"),
+        code.replace("let mut a", "let _callback = read_byte; let mut a"),
+    ] {
+        run_test(&alternative, &["data: *const"], &["data: &[u8]"]);
+    }
+}
+
+#[test]
+fn test_slice_endpoint_past_last_element_preserves_address() {
+    let code = r#"
+pub unsafe fn walk(mut p: *const u8, n: isize) -> u32 {
+    let end = p.offset(n);
+    let mut sum = 0;
+    while p != end {
+        sum += *p as u32;
+        p = p.offset(1);
+    }
+    sum
+}
+pub unsafe fn caller() -> u32 {
+    let buf = [2u8; 8];
+    walk(buf.as_ptr(), 8)
+}
+"#;
+    run_test(
+        code,
+        &["let end: &[u8]", "(p).as_ptr() != (end).as_ptr()"],
+        &[".first()", "end: Option<&"],
+    );
+    run_test(
+        &code.replace(
+            "sum += *p as u32;\n        p = p.offset(1);",
+            "p = p.offset(1);\n        sum += *p.offset(-1) as u32;",
+        ),
+        &[
+            "let end: crate::slice_cursor::SliceCursor",
+            ".offset_by(",
+            ".as_ptr()",
+        ],
+        &[".first()", "end: Option<&"],
     );
 }
 

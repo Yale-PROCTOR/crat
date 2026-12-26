@@ -709,6 +709,20 @@ pub unsafe fn foo(mut x: core::ffi::c_int) {
 }
 
 #[test]
+fn test_assert_fail_block_with_trailing_semicolon() {
+    run_test(
+        r#"
+extern "C" { fn __assert_fail() -> !; }
+pub unsafe fn check(n: usize) {
+    if n == 1 || n == 2 {} else { __assert_fail(); };
+}
+"#,
+        &["assert!(n == 1 || n == 2);"],
+        &["__assert_fail();"],
+    );
+}
+
+#[test]
 fn test_assert_fail_block_with_non_empty_then_is_left_alone() {
     run_test(
         r#"
