@@ -1346,6 +1346,120 @@ pub unsafe fn foo() -> *mut i32 {
 }
 
 #[test]
+fn recursive_link_updates_move_children_and_borrow_search_results() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn free(ptr: *mut core::ffi::c_void);
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Entry { pub value: u32, pub next: *mut Entry }
+unsafe fn make(value: u32) -> *mut Entry {
+    let item = malloc(core::mem::size_of::<Entry>()) as *mut Entry;
+    (*item).next = 0 as *mut Entry;
+    (*item).value = value;
+    return item;
+}
+unsafe fn append(value: u32, head: *mut Entry) -> *mut Entry {
+    if head.is_null() { return make(value); }
+    (*head).next = append(value, (*head).next);
+    return head;
+}
+unsafe fn last(mut cursor: *mut Entry) -> *mut Entry {
+    while !cursor.is_null() && !(*cursor).next.is_null() {
+        cursor = (*cursor).next;
+    }
+    return cursor;
+}
+unsafe fn remove(head: *mut Entry, value: u32) -> *mut Entry {
+    if head.is_null() { return head; }
+    if (*head).value == value {
+        let rest = (*head).next;
+        free(head as *mut core::ffi::c_void);
+        return rest;
+    }
+    if !(*head).next.is_null() {
+        let found = last((*head).next);
+        (*head).value = (*found).value;
+        (*head).next = remove((*head).next, (*found).value);
+    }
+    return head;
+}
+pub unsafe fn use_list() {
+    let mut list: *mut Entry = 0 as *mut Entry;
+    list = append(3, list);
+    list = remove(list, 3);
+}
+"#,
+        &[
+            "pub next: Option<Box<Entry>>",
+            "-> Option<Box<crate::Entry>>",
+            "let mut list: Option<Box<crate::Entry>>",
+            ".next).take()",
+            ".next).as_deref()",
+            ".unwrap().value",
+            "drop((head).take())",
+        ],
+        &["*mut Entry", "Box::into_raw", "Box::from_raw", "(*found)"],
+    );
+}
+
+#[test]
+fn recursive_update_with_a_back_link_keeps_raw_fields() {
+    run_test(
+        r#"
+extern "C" { fn malloc(size: usize) -> *mut core::ffi::c_void; }
+#[repr(C)]
+pub struct Link { pub child: *mut Link, pub parent: *mut Link }
+unsafe fn make() -> *mut Link {
+    let mut p = malloc(core::mem::size_of::<Link>()) as *mut Link;
+    (*p).parent = 0 as *mut Link;
+    (*p).child = 0 as *mut Link;
+    return p;
+}
+pub unsafe fn extend(mut p: *mut Link) -> *mut Link {
+    if p.is_null() { return make(); }
+    (*p).child = extend((*p).child);
+    (*(*p).child).parent = p;
+    return p;
+}
+"#,
+        &["pub child: *mut Link", "pub parent: *mut Link"],
+        &["pub child: Option<Box", "pub parent: Option<Box"],
+    );
+}
+
+#[test]
+fn recursive_update_keeps_raw_links_when_a_caller_retains_the_old_root() {
+    run_test(
+        r#"
+extern "C" { fn malloc(size: usize) -> *mut core::ffi::c_void; }
+#[repr(C)]
+pub struct Link { pub next: *mut Link }
+unsafe fn make() -> *mut Link {
+    let p = malloc(core::mem::size_of::<Link>()) as *mut Link;
+    (*p).next = 0 as *mut Link;
+    return p;
+}
+unsafe fn extend(p: *mut Link) -> *mut Link {
+    if p.is_null() { return make(); }
+    (*p).next = extend((*p).next);
+    return p;
+}
+pub unsafe fn compare() -> bool {
+    let old = make();
+    let new = extend(old);
+    return old == new;
+}
+"#,
+        &["pub next: *mut Link"],
+        &["pub next: Option<Box"],
+    );
+}
+
+#[test]
 fn test_rewriter_rewrites_owned_scalar_struct_field_to_opt_box() {
     run_test(
         r#"

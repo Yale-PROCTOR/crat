@@ -41,6 +41,8 @@ use crate::{
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
 
+mod recursive_links;
+
 // Fallback for raw pointers when the allocation length is unknown.
 const ASSUMED_RAW_SLICE_LEN: &str = "2_000_000";
 
@@ -57,6 +59,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     borrowed_raw_params: FxHashMap<HirId, BorrowedRawParamInfo>,
     raw_bridge_bindings: FxHashMap<HirId, RawBridgeInfo>,
     raw_scalar_bridge_fields: FxHashSet<StructFieldSlot>,
+    recursive_links: recursive_links::RecursiveLinks,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
     demoted_fields: FxHashSet<StructFieldSlot>,
@@ -701,6 +704,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 if !self.try_bridge_raw_root(rhs, hir_rhs, lhs_kind, lhs_inner_ty, Some(hir_id)) {
                     self.transform_rhs(rhs, hir_rhs, lhs_kind);
                 }
+                if let Some(field) = self.recursive_links.snapshots.get(&hir_id) {
+                    *rhs = utils::expr!("({}).unwrap().{field}", pprust::expr_to_string(rhs));
+                    local.ty = None;
+                }
             }
         }
 
@@ -719,6 +726,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if !self.recursive_links.snapshots.is_empty()
+            && matches!(expr.kind, ExprKind::Field(..))
+            && let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+            && let Some((local, field)) = hir_top_level_field_projection_use(hir_expr)
+            && self.recursive_links.snapshots.get(&local) == Some(&field)
+        {
+            *expr = utils::expr!("{}", self.tcx.hir_name(local));
+            return;
+        }
         mut_visit::walk_expr(self, expr);
         let expr_id = expr.id;
 
@@ -1043,7 +1059,14 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         }
                     }
                 }
-                hoist_opt_ref_borrow(expr);
+                // A taken link transfers ownership and ends its borrow before
+                // the call. Keep the call visible to the enclosing assignment.
+                if !hargs
+                    .iter()
+                    .any(|arg| self.recursive_links.moves.contains(&arg.hir_id))
+                {
+                    hoist_opt_ref_borrow(expr);
+                }
             }
             ExprKind::MethodCall(box MethodCall { seg, receiver, .. })
                 if seg.ident.name.as_str() == "is_null" =>
@@ -2025,6 +2048,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             borrowed_raw_params,
             raw_bridge_bindings,
             raw_scalar_bridge_fields,
+            recursive_links: recursive_links::RecursiveLinks::default(),
             alloc_wrappers,
             free_like_wrappers,
             demoted_fields,
@@ -2041,6 +2065,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             slice_cursor: Cell::new(false),
             diagnostics,
         };
+        visitor.infer_recursive_links(rust_program);
         visitor.record_field_decisions();
         visitor
     }
@@ -2080,7 +2105,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn field_ptr_kind(&self, field: StructFieldSlot) -> Option<PtrKind> {
-        let kind = if struct_field_is_exactly_owning(self.analysis, field) {
+        let kind = if self.recursive_links.fields.contains(&field) {
+            Some(PtrKind::OptBox)
+        } else if struct_field_is_exactly_owning(self.analysis, field) {
             self.ownership_field_kind(field)
         } else {
             self.promoted_field_kind(field)
@@ -2191,7 +2218,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 field_index: field.field_index,
             };
             let start_len = self.diagnostics.events().len();
-            let pre_gate_kind = if struct_field_is_exactly_owning(self.analysis, field) {
+            let pre_gate_kind = if self.recursive_links.fields.contains(&field) {
+                self.diagnostics.record(
+                    subject,
+                    DecisionStage::OwnershipAnalysis,
+                    None,
+                    Some(PtrKind::OptBox),
+                    DecisionReason::OwnershipFieldSelectedOptBox,
+                    None,
+                );
+                Some(PtrKind::OptBox)
+            } else if struct_field_is_exactly_owning(self.analysis, field) {
                 match owning_struct_field_scalar_inner_ty(self.tcx, self.analysis, field) {
                     Some(Ok(_)) => {
                         if let Some(reasons) = ownership_block_reasons.get(&field) {
@@ -3530,6 +3567,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     ) -> bool {
         let hir_uncast = hir_unwrap_casts(hir_expr);
         if hir_is_null_like_ptr_arg(self.tcx, hir_uncast) {
+            return true;
+        }
+        if target_kind == PtrKind::OptBox && self.recursive_links.moves.contains(&hir_uncast.hir_id)
+        {
             return true;
         }
 
@@ -5082,7 +5123,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 }
                 (PtrCtx::Rhs(PtrKind::OptBox), PtrKind::OptBox) => {
                     assert!(pe.projs.is_empty());
-                    *ptr = if matches!(pe.base_kind, PtrExprBaseKind::Path(Res::Local(_))) {
+                    *ptr = if matches!(pe.base_kind, PtrExprBaseKind::Path(Res::Local(_)))
+                        || self.recursive_links.moves.contains(&pe.hir_base.hir_id)
+                    {
                         utils::expr!("({}).take()", pprust::expr_to_string(pe.base))
                     } else {
                         self.opt_box_from_opt_box(pe.base, lhs_inner_ty, rhs_inner_ty)
@@ -7410,6 +7453,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let mut init_id = expr.hir_id;
         let mut curr_id = expr.hir_id;
         for (parent_id, parent_node) in self.tcx.hir_parent_iter(expr.hir_id) {
+            if self.recursive_links.moves.contains(&parent_id) {
+                return ExprCtx::Lvalue;
+            }
             if let hir::Node::LetStmt(stmt) = parent_node
                 && let hir::PatKind::Binding(BindingMode(ByRef::Yes(Mutability::Mut), _), ..) =
                     stmt.pat.kind
