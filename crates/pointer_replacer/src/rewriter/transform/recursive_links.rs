@@ -1,4 +1,4 @@
-//! Recover ownership when a recursive call consumes a link and returns its replacement.
+//! Recover ownership through recursive updates and transfers between subtree roots.
 
 use super::*;
 
@@ -133,19 +133,35 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let mut written = FxHashSet::default();
         let mut bindings = FxHashMap::default();
         let mut moves = FxHashSet::default();
-        // Accept null initialization and p.link = f(p.link, ...) in f. A parent
-        // pointer, a shared link, or a rotation needs a different transfer rule.
+        // A helper can detach and reconnect subtrees without recursing.
+        // Check these first so that calls are independent of definition order.
+        let mut relinks = FxHashSet::default();
+        for &(lhs, rhs) in &uses.stores {
+            let did = lhs.hir_id.owner.def_id;
+            if link(lhs).is_some() && hir_unwrapped_local_id(rhs).is_some() && relinks.insert(did) {
+                self.collect_relinking(uses, fields, did, &mut moves, &mut bindings)?;
+                updates.insert(did, 0);
+            }
+        }
+        // Each recursive update or relinking call replaces its own input slot.
         for &(lhs, rhs) in &uses.stores {
             let Some(field) = link(lhs) else { continue };
-            if hir_is_null_like_ptr_arg(tcx, rhs) {
+            if hir_is_null_like_ptr_arg(tcx, rhs) || moves.contains(&rhs.hir_id) {
                 continue;
             }
             let base = link_base(lhs)?;
             let (did, index) = param_index_for_binding(tcx, base)?;
             let hir::ExprKind::Call(_, args) = rhs.kind else { return None };
-            let input = args.get(index)?;
-            if hir_called_local_fn(tcx, rhs) != Some(did)
-                || link(input) != Some(field)
+            let callee = hir_called_local_fn(tcx, rhs)?;
+            let input = if callee == did {
+                written.insert(field);
+                args.get(index)?
+            } else if relinks.contains(&callee) {
+                args.first()?
+            } else {
+                return None;
+            };
+            if link(input) != Some(field)
                 || link_base(input) != Some(base)
                 || self.sig_decs.data.get(&did)?.signature_locked
                 || updates
@@ -154,7 +170,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             {
                 return None;
             }
-            written.insert(field);
             moves.insert(input.hir_id);
             bindings.insert(base, PtrKind::OptBox);
         }
@@ -168,8 +183,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         for &ret in &uses.returns {
             let did = ret.hir_id.owner.def_id;
             let Some(&index) = updates.get(&did) else { continue };
+            if relinks.contains(&did) {
+                continue;
+            }
+            let owner = callee_input_param_binding(tcx, did, index)?;
             if let Some(local) = hir_unwrapped_local_id(ret) {
-                let owner = callee_input_param_binding(tcx, did, index)?;
                 if local != owner {
                     let init = uses.initializers.get(&local)?;
                     link(init)?;
@@ -179,6 +197,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     moves.insert(init.hir_id);
                     bindings.insert(local, PtrKind::OptBox);
                 }
+            } else if let hir::ExprKind::Call(_, [arg]) = ret.kind
+                && hir_called_local_fn(tcx, ret).is_some_and(|callee| relinks.contains(&callee))
+                && hir_unwrapped_local_id(arg) == Some(owner)
+            {
+                moves.insert(arg.hir_id);
             } else if matches!(
                 self.forced_local_callee_output_kind(ret),
                 Some(PtrKind::Box | PtrKind::OptBox)
@@ -192,6 +215,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return None;
         }
 
+        self.collect_node_moves(uses, fields, &updates, &mut moves, &mut bindings)?;
         self.collect_root_updates(uses, &updates, &moves, &mut bindings)?;
 
         let mut readers = FxHashMap::default();
@@ -239,6 +263,147 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         self.recursive_links.fields.extend(fields);
         self.recursive_links.moves.extend(moves);
         self.apply_link_decisions(updates, readers, bindings);
+        Some(())
+    }
+
+    // Follow straight-line transfers in a helper taking and returning a root.
+    // A detached child becomes an independent root and leaves a vacant slot.
+    // Each attachment consumes one such root and fills exactly one vacancy.
+    fn collect_relinking(
+        &self,
+        uses: &Uses<'tcx>,
+        fields: &FxHashSet<StructFieldSlot>,
+        did: LocalDefId,
+        moves: &mut FxHashSet<HirId>,
+        bindings: &mut FxHashMap<HirId, PtrKind>,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let sig = tcx.fn_sig(did).skip_binder().skip_binder();
+        if sig.inputs() != [sig.output()] || self.sig_decs.data.get(&did)?.signature_locked {
+            return None;
+        }
+        let root = callee_input_param_binding(tcx, did, 0)?;
+        let mut live = FxHashSet::default();
+        let mut vacant = FxHashMap::default();
+        live.insert(root);
+        bindings.insert(root, PtrKind::OptBox);
+        let body = tcx.hir_body_owned_by(did);
+        let hir::ExprKind::Block(block, _) = body.value.kind else { return None };
+        for stmt in block.stmts {
+            let expr = match stmt.kind {
+                hir::StmtKind::Let(local) => local.init?,
+                hir::StmtKind::Semi(expr) | hir::StmtKind::Expr(expr) => expr,
+                hir::StmtKind::Item(_) => continue,
+            };
+            if let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind
+                && let Some(slot) = hir_struct_field_slot(tcx, lhs).filter(|s| fields.contains(s))
+            {
+                let parent = link_base(lhs)?;
+                let child = hir_unwrapped_local_id(rhs)?;
+                if !live.remove(&child)
+                    || !live.contains(&parent)
+                    || vacant.contains_key(&child)
+                    || vacant.remove(&parent)? != slot
+                    || uses.paths.get(&child)?.last() != Some(&rhs.hir_id)
+                {
+                    return None;
+                }
+                moves.insert(rhs.hir_id);
+                continue;
+            }
+            // Until the slot is refilled, C still sees its old value while
+            // the generated take() has already cleared it.
+            if !vacant.is_empty()
+                && hir_local_ids_in_expr(expr)
+                    .iter()
+                    .any(|id| vacant.contains_key(id))
+            {
+                return None;
+            }
+            if let hir::StmtKind::Let(local) = stmt.kind
+                && let Some(slot) = hir_struct_field_slot(tcx, expr).filter(|s| fields.contains(s))
+            {
+                let hir::PatKind::Binding(_, child, _, _) = local.pat.kind else { return None };
+                let parent = link_base(expr)?;
+                if !live.contains(&parent) {
+                    return None;
+                }
+                vacant.insert(parent, slot);
+                live.insert(child);
+                bindings.insert(child, PtrKind::OptBox);
+                moves.insert(expr.hir_id);
+            }
+        }
+        let mut results = uses.returns.iter().filter(|e| e.hir_id.owner.def_id == did);
+        let result = hir_unwrapped_local_id(results.next()?)?;
+        (results.next().is_none() && vacant.is_empty() && live.len() == 1 && live.contains(&result))
+            .then_some(())
+    }
+
+    // Copying a child into its parent immediately before freeing the child
+    // transfers its contents. Move out of the box to retain the parent address.
+    fn collect_node_moves(
+        &self,
+        uses: &Uses<'tcx>,
+        fields: &FxHashSet<StructFieldSlot>,
+        updates: &FxHashMap<LocalDefId, usize>,
+        moves: &mut FxHashSet<HirId>,
+        bindings: &mut FxHashMap<HirId, PtrKind>,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        for &(lhs, rhs) in &uses.stores {
+            let Some(parent) = hir_direct_raw_deref_local_id(lhs) else { continue };
+            let Some((did, index)) = param_index_for_binding(tcx, parent) else { continue };
+            if updates.get(&did) != Some(&index) {
+                continue;
+            }
+            let child = hir_direct_raw_deref_local_id(rhs)?;
+            let [earlier @ .., read, release] = uses.paths.get(&child)?.as_slice() else {
+                return None;
+            };
+            if tcx.parent_hir_id(*read) != rhs.hir_id || !uses.calls.iter().any(|call| {
+                hir_call_matches_foreign_name(tcx, call, "free")
+                    && matches!(call.kind, hir::ExprKind::Call(_, [arg]) if hir_unwrap_casts(arg).hir_id == *release)
+            }) {
+                return None;
+            }
+            for &path in earlier {
+                let hir::Node::Expr(expr) = tcx.parent_hir_node(path) else { return None };
+                match expr.kind {
+                    hir::ExprKind::MethodCall(method, _, [], _)
+                        if method.ident.as_str() == "is_null" => {}
+                    hir::ExprKind::Assign(dst, src, _)
+                        if dst.hir_id == path && hir_unwrapped_local_id(src) == Some(parent) =>
+                    {
+                        moves.insert(src.hir_id);
+                    }
+                    _ => return None,
+                }
+            }
+            let init = *uses.initializers.get(&child)?;
+            let mut take_child = |value: &hir::Expr<'_>| {
+                let value = match value.kind {
+                    hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr?,
+                    _ => value,
+                };
+                if link_base(value)? != parent
+                    || !fields.contains(&hir_struct_field_slot(tcx, value)?)
+                {
+                    return None;
+                }
+                moves.insert(value.hir_id);
+                Some(())
+            };
+            if let hir::ExprKind::If(_, left, Some(right)) = init.kind {
+                take_child(left)?;
+                take_child(right)?;
+            } else {
+                take_child(init)?;
+            }
+            moves.insert(init.hir_id);
+            moves.insert(rhs.hir_id);
+            bindings.insert(child, PtrKind::OptBox);
+        }
         Some(())
     }
 
@@ -291,6 +456,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             if let Some(local) = hir_unwrapped_local_id(lhs)
                 && bindings.contains_key(&local)
                 && update_index(rhs).is_none()
+                && !moves.contains(&rhs.hir_id)
+                && !hir_is_null_like_ptr_arg(tcx, rhs)
             {
                 return None;
             }

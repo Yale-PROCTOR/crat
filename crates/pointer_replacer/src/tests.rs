@@ -1538,6 +1538,94 @@ pub unsafe fn use_list() {
 }
 
 #[test]
+fn recursive_updates_can_transfer_subtrees_through_a_helper() {
+    run_test(
+        TREE_TRANSFERS,
+        &[
+            "pub first: Option<Box<Branch>>",
+            "pub second: Option<Box<Branch>>",
+            ".first).take()",
+            ".second).take()",
+            "return turn((tree).take())",
+            "*(only).take().unwrap()",
+            "drop((only).take())",
+        ],
+        &["*mut Branch", "Box::into_raw", "Box::from_raw"],
+    );
+}
+
+const TREE_TRANSFERS: &str = r#"
+#![feature(derive_clone_copy)]
+extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn free(ptr: *mut core::ffi::c_void);
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Branch { pub first: *mut Branch, pub second: *mut Branch, pub weight: i32 }
+unsafe fn make() -> *mut Branch {
+    let p = malloc(core::mem::size_of::<Branch>()) as *mut Branch;
+    (*p).first = 0 as *mut Branch;
+    (*p).second = 0 as *mut Branch;
+    (*p).weight = 1;
+    return p;
+}
+pub unsafe fn change(mut tree: *mut Branch, n: i32) -> *mut Branch {
+    if tree.is_null() { return make(); }
+    if n > 0 {
+        (*tree).first = change((*tree).first, n - 1);
+        return turn(tree);
+    }
+    if n < 0 {
+        (*tree).second = change((*tree).second, n + 1);
+        if !(*(*tree).second).first.is_null() {
+            (*tree).second = turn((*tree).second);
+        }
+    } else if (*tree).first.is_null() || (*tree).second.is_null() {
+        let mut only = if (*tree).second.is_null() { (*tree).first } else { (*tree).second };
+        if only.is_null() {
+            only = tree;
+            tree = 0 as *mut Branch;
+        } else {
+            *tree = *only;
+        }
+        free(only as *mut core::ffi::c_void);
+    }
+    return tree;
+}
+unsafe fn turn(tree: *mut Branch) -> *mut Branch {
+    let new_top = (*tree).first;
+    let middle = (*new_top).second;
+    (*tree).first = middle;
+    (*tree).weight = 2;
+    (*new_top).second = tree;
+    return new_top;
+}
+"#;
+
+#[test]
+fn recursive_transfers_reject_observing_a_moved_link() {
+    for code in [
+        TREE_TRANSFERS.replace("(*new_top).second = tree;", "(*new_top).second = middle;"),
+        TREE_TRANSFERS.replace(
+            "let middle =",
+            "(*tree).weight = (*tree).first.is_null() as i32; let middle =",
+        ),
+        TREE_TRANSFERS.replace("return new_top;", "(*tree).weight = 4; return new_top;"),
+        TREE_TRANSFERS.replace(
+            "*tree = *only;",
+            "*tree = *only; (*tree).weight = (*only).weight;",
+        ),
+    ] {
+        run_test(
+            &code,
+            &["pub first: *mut Branch"],
+            &["pub first: Option<Box"],
+        );
+    }
+}
+
+#[test]
 fn recursive_update_with_a_back_link_keeps_raw_fields() {
     run_test(
         r#"

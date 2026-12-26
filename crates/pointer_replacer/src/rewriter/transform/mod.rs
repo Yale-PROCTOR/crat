@@ -1239,6 +1239,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             ExprKind::Unary(UnOp::Deref, e) => {
                 let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
+                if self.recursive_links.moves.contains(&hir_expr.hir_id) {
+                    *expr = utils::expr!("*({}).take().unwrap()", pprust::expr_to_string(e));
+                    return;
+                }
                 if self.byte_slice_arrays.reads.contains(&hir_expr.hir_id) {
                     let (base, index) = match &unwrap_paren(e).kind {
                         ExprKind::MethodCall(call) => {
