@@ -244,6 +244,34 @@ unsafe fn copy(file: &std::fs::File, n: usize) -> isize {
 }
 
 #[test]
+fn fstat_tracks_metadata_copied_into_a_record() {
+    let code = r#"
+use std::os::fd::{AsRawFd, BorrowedFd};
+struct Info { st_dev: u64, st_ino: u64, other: u64 }
+struct Files { input: Info }
+extern "C" { fn fstat(fd: i32, info: *mut Info) -> i32; }
+fn inode(files: &Files) -> u64 { files.input.st_ino }
+unsafe fn inspect(fd: BorrowedFd<'_>) -> u64 {
+    let mut stat = Info { st_dev: 0, st_ino: 0, other: 0 };
+    fstat(fd.as_raw_fd(), &mut stat);
+    let dev = stat.st_dev;
+    let files = Files { input: stat };
+    dev ^ inode(&files)
+}
+"#;
+    run_test(
+        code,
+        &["stat.st_dev =", "stat.st_ino ="],
+        &["fd.as_raw_fd()"],
+    );
+    run_test(
+        &code.replace("files.input.st_ino", "files.input.other"),
+        &["fstat(fd.as_raw_fd()"],
+        &["stat.st_dev ="],
+    );
+}
+
+#[test]
 fn borrowed_descriptors_keep_unbuffered_io_and_metadata() {
     let result = run_test(
         r#"
@@ -252,6 +280,7 @@ struct Info { st_dev: u64, st_ino: u64 }
 extern "C" {
     fn fstat(fd: i32, info: *mut Info) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn ftruncate(fd: i32, length: i64) -> i32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
     fn ioctl(fd: i32, cmd: u64, ...) -> i32;
@@ -264,6 +293,7 @@ unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8], mode: i32) -> i64 {
     fstat(fd.as_raw_fd(), &raw mut info);
     if info.st_dev == info.st_ino { return -1; }
     fcntl(1, 3);
+    ftruncate(fd.as_raw_fd(), 0);
     lseek(fd.as_raw_fd(), 0, 1);
     lseek(fd.as_raw_fd(), -7, mode);
     posix_fadvise(fd.as_raw_fd(), 0, 0, 2);
@@ -278,6 +308,7 @@ unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8], mode: i32) -> i64 {
             "info.st_dev =",
             "info.st_ino =",
             "FcntlArg::F_GETFL",
+            "::nix::unistd::ftruncate(",
             "Whence::SeekCur",
             "match mode",
             "Whence::SeekSet",
@@ -469,7 +500,7 @@ fn gnu_error_keeps_status_and_explicit_errno() {
 extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
 unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8) {
     error(0, 0, b"missing command\0" as *const u8 as *const i8);
-    error(1, 0, b"%s: %s\0" as *const u8 as *const i8, name.as_ptr(), path.as_ptr());
+    error(1, 0, b"%s: %s\0" as *const u8 as *const i8, name.as_ptr(), path.as_ptr().cast_mut());
     error(1, errno, b"cannot run %s\0" as *const u8 as *const i8, path.as_ptr());
     error(0, errno, b"bad %s\0" as *const u8 as *const i8, std::ffi::CString::new("name").unwrap().as_ptr());
     error(0, errno, fmt);
@@ -488,6 +519,7 @@ unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8)
         ],
         &[
             "error(1, errno",
+            "path.as_ptr().cast_mut()",
             "last_os_error()",
             "eprint!(",
             "eprintln!(",
@@ -1654,6 +1686,24 @@ pub unsafe fn parse(s: &[i8]) -> bool {
 }
 
 #[test]
+fn strtol_measures_consumption_only_from_the_input_slice() {
+    let code = r#"
+extern "C" { fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64; }
+pub unsafe fn parse(s: &[i8], other: &[i8]) -> isize {
+    let mut end = std::ptr::null_mut();
+    strtol(s.as_ptr(), &mut end, 10);
+    end.offset_from(s.as_ptr().cast_mut())
+}
+"#;
+    run_test(code, &["s.len() - end.len()", "as isize"], &["offset_from"]);
+    run_test(
+        &code.replace("offset_from(s.", "offset_from(other."),
+        &["end.offset_from(other."],
+        &["end.len()"],
+    );
+}
+
+#[test]
 fn strtol_borrows_the_remainder_for_position_checks_and_forward_steps() {
     run_test(
         r#"
@@ -1674,6 +1724,32 @@ pub unsafe fn parse(s: &[i8]) -> bool {
         ],
         &["*end", "end.offset", "from_raw_parts"],
     );
+}
+
+#[test]
+fn strtol_preserves_conversion_errors_for_the_caller() {
+    let result = run_test(
+        r#"
+extern "C" {
+    fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64;
+    fn __errno_location() -> *mut i32;
+}
+unsafe fn parse(s: &[i8]) -> i64 {
+    strtol(s.as_ptr(), std::ptr::null_mut(), 10)
+}
+pub unsafe fn check(s: &[i8]) -> i32 {
+    parse(s);
+    *__errno_location()
+}
+"#,
+        &[
+            "if ___code != 0",
+            "Errno::set_raw(___code)",
+            "Errno::last_raw()",
+        ],
+        &["*__errno_location()"],
+    );
+    assert!(result.nix);
 }
 
 #[test]

@@ -1108,6 +1108,23 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn destructuring_assignment_preserves_the_rewritten_call() {
+    run_test(
+        r#"
+        struct Pair { a: i32, b: i32 }
+        unsafe fn parts(p: *const Pair) -> (i32, i32) { ((*p).a, (*p).b) }
+        pub unsafe fn sum(pair: &Pair) -> i32 {
+            let (a, b);
+            (a, b) = parts(pair);
+            a + b
+        }
+        "#,
+        &["(a, b) = parts(pair)", "p: &crate::Pair"],
+        &["pair).as_ref()", "*const Pair"],
+    );
+}
+
+#[test]
 fn reassigning_slice_suffixes_preserves_borrows() {
     run_test(
         r#"

@@ -60,6 +60,7 @@ impl super::TransformVisitor<'_> {
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut positions = Vec::new();
+        let mut distances = Vec::new();
         let mut advances = Vec::new();
         let mut indexed_reads = Vec::new();
         for &id in uses {
@@ -90,6 +91,25 @@ impl super::TransformVisitor<'_> {
                 }
                 hir::ExprKind::Assign(lhs, rhs, _)
                     if lhs.hir_id == id && step(rhs, binding, tcx).is_some() => {}
+                hir::ExprKind::MethodCall(method, receiver, [base], _)
+                    if method.ident.as_str() == "offset_from" && receiver.hir_id == id =>
+                {
+                    let base = match base.kind {
+                        hir::ExprKind::MethodCall(cast, ptr, [], _)
+                            if cast.ident.as_str() == "cast_mut" =>
+                        {
+                            ptr
+                        }
+                        _ => base,
+                    };
+                    let hir::ExprKind::MethodCall(ptr, slice, [], _) = base.kind else {
+                        return None;
+                    };
+                    if ptr.ident.as_str() != "as_ptr" {
+                        return None;
+                    }
+                    distances.push((parent.hir_id, local_id(slice)?));
+                }
                 hir::ExprKind::MethodCall(..) => {
                     let offset = step(parent, binding, tcx)?;
                     let outer = parent_expr(tcx, parent.hir_id)?;
@@ -114,43 +134,54 @@ impl super::TransformVisitor<'_> {
             }
         }
         let name = tcx.hir_name(binding);
-        let (view, read) =
-            if positions.is_empty() && advances.is_empty() && indexed_reads.is_empty() {
-                if writes.is_empty() {
-                    return None;
-                }
-                (EndView::Byte, utils::expr!("{name}"))
-            } else {
-                let [(_, input)] = writes.as_slice() else { return None };
-                let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
-                    return None;
-                };
-                let ty = tcx.typeck(binding.owner).expr_ty(receiver);
-                if method.ident.as_str() != "as_ptr"
-                    || local_id(receiver).is_none()
-                    || !ty.peel_refs().is_slice()
-                {
-                    return None;
-                }
-                for position in positions {
-                    self.replacements
-                        .insert(position, utils::expr!("{name}.as_ptr().cast_mut()"));
-                }
-                for (advance, offset) in advances {
-                    self.replacements
-                        .insert(advance, utils::expr!("&{name}[{offset}..]"));
-                }
-                for (read, offset) in indexed_reads {
-                    self.replacements.insert(
-                        read,
-                        utils::expr!("{name}.get({offset}).copied().unwrap_or(0)"),
-                    );
-                }
-                (
-                    EndView::Suffix,
-                    utils::expr!("{name}.first().copied().unwrap_or(0)"),
-                )
+        let (view, read) = if positions.is_empty()
+            && distances.is_empty()
+            && advances.is_empty()
+            && indexed_reads.is_empty()
+        {
+            if writes.is_empty() {
+                return None;
+            }
+            (EndView::Byte, utils::expr!("{name}"))
+        } else {
+            let [(_, input)] = writes.as_slice() else { return None };
+            let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
+                return None;
             };
+            let ty = tcx.typeck(binding.owner).expr_ty(receiver);
+            let base = local_id(receiver)?;
+            if method.ident.as_str() != "as_ptr"
+                || distances.iter().any(|&(_, other)| other != base)
+                || !ty.peel_refs().is_slice()
+            {
+                return None;
+            }
+            for (id, _) in distances {
+                let input = tcx.hir_name(base);
+                self.replacements.insert(
+                    id,
+                    utils::expr!("(({input}.len() - {name}.len()) as isize)"),
+                );
+            }
+            for position in positions {
+                self.replacements
+                    .insert(position, utils::expr!("{name}.as_ptr().cast_mut()"));
+            }
+            for (advance, offset) in advances {
+                self.replacements
+                    .insert(advance, utils::expr!("&{name}[{offset}..]"));
+            }
+            for (read, offset) in indexed_reads {
+                self.replacements.insert(
+                    read,
+                    utils::expr!("{name}.get({offset}).copied().unwrap_or(0)"),
+                );
+            }
+            (
+                EndView::Suffix,
+                utils::expr!("{name}.first().copied().unwrap_or(0)"),
+            )
+        };
         self.end_views
             .extend(writes.into_iter().map(|(id, _)| (id, view)));
         for id in reads {
@@ -210,7 +241,10 @@ impl super::TransformVisitor<'_> {
         let base = base.map_or_else(String::new, |arg| {
             format!(", ({}) as i32", pprust::expr_to_string(arg))
         });
-        let update = source.map_or_else(String::new, |num| {
+        // A caller can read errno after a parser returns. Keep a conversion
+        // failure visible to those reads and leave errno alone on success.
+        let ambient = !self.errno_calls.reads.is_empty();
+        let update = if source.is_some() || ambient {
             // Use the same Linux errno values as the pass's errno analysis.
             let errors = if name == "strtod" {
                 "Err(::proctor_libc::stdlib::StrtoFloatError::OutOfRange) => 34"
@@ -218,8 +252,20 @@ impl super::TransformVisitor<'_> {
                 "Err(::proctor_libc::stdlib::StrtoIntError::OutOfRange) => 34,
                  Err(::proctor_libc::stdlib::StrtoIntError::InvalidBase) => 22"
             };
-            format!("error{num} = match ___status {{ Ok(()) => 0, {errors} }};")
-        });
+            let target =
+                source.map_or_else(|| "let ___code".to_owned(), |num| format!("error{num}"));
+            let mut update = format!("{target} = match ___status {{ Ok(()) => 0, {errors} }};");
+            if ambient {
+                self.nix = true;
+                let code = source.map_or_else(|| "___code".to_owned(), |num| format!("error{num}"));
+                update.push_str(&format!(
+                    "if {code} != 0 {{ ::nix::errno::Errno::set_raw({code}); }}"
+                ));
+            }
+            update
+        } else {
+            String::new()
+        };
         utils::expr!(
             "{{
                 {setup}

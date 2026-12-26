@@ -24,6 +24,22 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     fn byte_slice(&mut self, s: &Expr, signed: bool, mutable: bool) -> Option<String> {
+        // A const-to-mut pointer cast does not change a read-only byte view.
+        let s = if !mutable
+            && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind
+            && call.seg.ident.as_str() == "cast_mut"
+            && call.args.is_empty()
+            && let Some(receiver) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
+            && self
+                .tcx
+                .typeck(receiver.hir_id.owner)
+                .expr_ty(receiver)
+                .is_raw_ptr()
+        {
+            &call.receiver
+        } else {
+            s
+        };
         let (slice, ty) = if let Some((array, ty)) =
             utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx)
         {

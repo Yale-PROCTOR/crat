@@ -931,7 +931,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
                 let hir::ExprKind::Assign(hir_lhs, hir_rhs, _) = hir_expr.kind else {
-                    panic!("{hir_expr:?}")
+                    // Destructuring assignments lower to a block with no single target.
+                    return;
                 };
                 if let Some(field) = self.promoted_field_slot_for_hir_field(hir_lhs)
                     && let Some(kind) = self.field_ptr_kind(field)
@@ -4626,6 +4627,21 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             .get(&source.hir_id)
             .copied()
             .unwrap_or_else(|| typeck.expr_ty(source));
+        // An existing borrow may have been coerced to the old raw parameter.
+        if let PtrCtx::Rhs(kind @ (PtrKind::Ref(m) | PtrKind::OptRef(m))) = ctx
+            && let ty::Ref(_, inner, mutability) = rhs_ty.kind()
+            && let ty::RawPtr(target, _) = lhs_ty.kind()
+            && inner == target
+            && (!m || mutability.is_mut())
+            && matches!(source.kind, hir::ExprKind::Path(..))
+        {
+            *ptr = if matches!(kind, PtrKind::OptRef(_)) {
+                utils::expr!("Some({})", pprust::expr_to_string(e))
+            } else {
+                e.clone()
+            };
+            return kind;
+        }
         if let PtrCtx::Rhs(PtrKind::Raw(m)) | PtrCtx::Deref(m) = ctx
             && lhs_ty.is_raw_ptr()
             && rhs_ty.is_integral()

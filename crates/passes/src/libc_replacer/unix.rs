@@ -225,7 +225,7 @@ impl TransformVisitor<'_> {
                                      |n| n as {ty})"
                 ));
             }
-            ("lseek", _) => self.file_operation(file, op, args)?,
+            ("lseek" | "ftruncate", _) => self.file_operation(file, op, args)?,
             ("fstat", [dst]) => {
                 let (binding, fields) = self.metadata_fields(dst)?;
                 let name = self.tcx.hir_name(binding);
@@ -418,7 +418,33 @@ impl TransformVisitor<'_> {
         let binding = local_id(record)?;
         let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
         let mut fields = std::collections::BTreeSet::new();
-        for &id in self.uses.get(&binding)? {
+        let uses = self.uses.get(&binding)?;
+        if uses
+            .iter()
+            .any(|&id| matches!(self.tcx.parent_hir_node(id), hir::Node::ExprField(_)))
+        {
+            // Once copied into a larger struct, the local's uses no longer
+            // identify every read. Check projections of the entire record type.
+            let ty = self.tcx.typeck(binding.owner).expr_ty(record);
+            let TyKind::Adt(adt, _) = ty.kind() else { return None };
+            if !adt.is_struct() || !adt.did().is_local() {
+                return None;
+            }
+            for &field in &self.field_accesses {
+                if let hir::ExprKind::Field(base, _) = field.kind
+                    && self
+                        .tcx
+                        .typeck(base.hir_id.owner)
+                        .expr_ty_adjusted(base)
+                        .peel_refs()
+                        == ty
+                {
+                    fields.insert(metadata_field(field)?);
+                }
+            }
+            return (!fields.is_empty()).then_some((binding, fields));
+        }
+        for &id in uses {
             if id == record.hir_id {
                 continue;
             }

@@ -820,7 +820,11 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 }
                 ("gettext", ty::RawPtr(t, Mutability::Mut), [msg]) if *t == self.tcx.types.i8 => {
                     let text = pprust::expr_to_string(unwrap_cast_and_paren(msg));
-                    *expr = expr!("{text} as *const u8 as *mut i8");
+                    *expr = if matches!(msg.kind, ExprKind::Path(..)) {
+                        expr!("{text} as *mut i8")
+                    } else {
+                        expr!("{text} as *const u8 as *mut i8")
+                    };
                     return;
                 }
                 ("setlocale", ty::RawPtr(t, Mutability::Mut), [category, _])
@@ -1863,7 +1867,12 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 {
                     let name = self.tcx.item_name(def_id);
                     match name.as_str() {
-                        "gettext" if matches!(args, [msg] if is_byte_string_init(msg)) => {
+                        "gettext"
+                            if matches!(args, [msg] if is_byte_string_init(msg)
+                            || (matches!(msg.kind, hir::ExprKind::Path(..))
+                                && matches!(self.tcx.typeck(expr.hir_id.owner).expr_ty(msg).kind(),
+                                    ty::RawPtr(t, _) if *t == self.tcx.types.i8))) =>
+                        {
                             self.ctx.locale_calls.insert(expr.hir_id, name);
                         }
                         "iswblank" if matches!(args, [ch] if self.tcx.typeck(expr.hir_id.owner).expr_ty(ch) == self.tcx.types.u32) =>
@@ -2408,7 +2417,7 @@ pub unsafe extern "C" fn f() {
     }
 
     #[test]
-    fn exposes_literal_messages_only_in_executables_using_the_c_locale() {
+    fn exposes_messages_only_in_executables_using_the_c_locale() {
         let code = r#"
             extern "C" {
                 fn gettext(msg: *const i8) -> *mut i8;
@@ -2432,7 +2441,7 @@ pub unsafe extern "C" fn f() {
         };
         let output = transform(code);
         assert!(
-            output.contains(r#"b"C\0""#) && output.contains("gettext(msg)"),
+            output.contains(r#"b"C\0""#) && output.contains("msg as *mut i8"),
             "{output}"
         );
         assert!(!output.contains(r#"gettext(b"usage"#), "{output}");
@@ -2443,6 +2452,7 @@ pub unsafe extern "C" fn f() {
         let changed =
             transform(&code.replace("setlocale(5, 0", r#"setlocale(5, b"\0" as *const u8"#));
         assert!(changed.contains(r#"gettext(b"usage"#), "{changed}");
+        assert!(changed.contains("gettext(msg)"), "{changed}");
         assert!(changed.contains("iswblank(32)"), "{changed}");
         let indirect = transform(&code.replace("gettext(msg);", "let f = setlocale; f(5, msg);"));
         assert!(indirect.contains(r#"gettext(b"usage"#), "{indirect}");

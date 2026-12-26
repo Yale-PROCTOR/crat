@@ -237,7 +237,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             }
             ExprKind::Assign(lhs, rhs, _) => {
                 let hir::ExprKind::Assign(hir_lhs, _, _) = &hir_expr.kind else {
-                    panic!("{hir_expr:?}");
+                    // Destructuring assignments have no single static target.
+                    return;
                 };
                 if let Some(def_id) = get_static_from_hir_expr(hir_lhs)
                     && self.cells.contains(&def_id)
@@ -595,6 +596,20 @@ unsafe fn f() -> u32 { X }
             "static mut DATA: [i8; 2] = [1, 0]; unsafe fn copy() -> Vec<i8> { DATA.to_vec() }",
             &["static DATA:"],
             &["static mut", "thread_local!"],
+        );
+    }
+
+    #[test]
+    fn tuple_assignment_can_read_a_static() {
+        run_test(
+            "static mut COUNT: i32 = 0;
+            unsafe fn read() -> i32 {
+                let (first, second);
+                (first, second) = (COUNT, 1);
+                first + second
+            }",
+            &["(first, second) = (COUNT, 1)"],
+            &["static mut"],
         );
     }
 

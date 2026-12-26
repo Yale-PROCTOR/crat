@@ -57,23 +57,30 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         source_nums.entry(source).or_insert(num);
     }
 
-    struct Uses(FxHashMap<HirId, Vec<HirId>>);
-    impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses {
+    #[derive(Default)]
+    struct Uses<'tcx> {
+        locals: FxHashMap<HirId, Vec<HirId>>,
+        fields: Vec<&'tcx hir::Expr<'tcx>>,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses<'tcx> {
         fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
             if let Some(binding) = local_id(e) {
-                self.0.entry(binding).or_default().push(e.hir_id);
+                self.locals.entry(binding).or_default().push(e.hir_id);
+            } else if matches!(e.kind, hir::ExprKind::Field(..)) {
+                self.fields.push(e);
             }
             hir::intravisit::walk_expr(self, e);
         }
     }
-    let mut uses = Uses(FxHashMap::default());
+    let mut uses = Uses::default();
     for owner in tcx.hir_body_owners() {
         hir::intravisit::Visitor::visit_body(&mut uses, tcx.hir_body_owned_by(owner));
     }
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
-        uses: uses.0,
+        uses: uses.locals,
+        field_accesses: uses.fields,
         sockets: FxHashSet::default(),
         files: FxHashSet::default(),
         file_params: FxHashSet::default(),
@@ -125,6 +132,7 @@ struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     uses: FxHashMap<HirId, Vec<HirId>>,
+    field_accesses: Vec<&'tcx hir::Expr<'tcx>>,
     sockets: FxHashSet<HirId>,
     files: FxHashSet<HirId>,
     file_params: FxHashSet<LocalDefId>,
@@ -738,7 +746,7 @@ impl TransformVisitor<'_> {
                 ));
             }
             "uname" => return self.system_name(args),
-            "isatty" | "read" | "write" | "ioctl" | "lseek" | "fstat" | "fcntl"
+            "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fcntl"
             | "posix_fadvise" | "copy_file_range" => {
                 let call = self.ast_to_hir.get_expr(id, self.tcx)?;
                 let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
