@@ -81,6 +81,11 @@ pub fn collect_diffs_with_diagnostics<'tcx>(
 
         for (local, decl) in body.local_decls.iter_enumerated().skip(1) {
             let is_input = local.index() <= input_len;
+            // Native Rust borrows, including iterator bindings, already
+            // describe their lifetime and cannot be null.
+            if !is_input && decl.ty.is_ref() {
+                continue;
+            }
             let sig_input_dec = local
                 .index()
                 .checked_sub(1)

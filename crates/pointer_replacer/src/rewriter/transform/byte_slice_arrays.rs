@@ -15,34 +15,6 @@ pub(super) struct ByteSliceArrays {
     pub(super) executions: FxHashMap<HirId, Stmt>,
 }
 
-fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
-    struct Uses(Res, Vec<HirId>);
-    impl<'tcx> Visitor<'tcx> for Uses {
-        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
-                && path.res == self.0
-            {
-                self.1.push(expr.hir_id);
-            }
-            intravisit::walk_expr(self, expr);
-        }
-    }
-    let mut uses = Uses(target, vec![]);
-    if let Res::Local(binding) = target {
-        uses.visit_body(tcx.hir_body_owned_by(binding.owner.def_id));
-    } else {
-        for owner in tcx.hir_body_owners() {
-            uses.visit_body(tcx.hir_body_owned_by(owner));
-        }
-    }
-    uses.1
-}
-
-fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
-    let hir::Node::Expr(expr) = tcx.parent_hir_node(id) else { return None };
-    Some(expr)
-}
-
 fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
     let mut read = parent_expr(tcx, path)?;
     if let hir::ExprKind::MethodCall(method, base, [_], _) = read.kind
@@ -294,14 +266,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let ty::RawPtr(inner, _) = tcx.typeck(callee).node_type(param).kind() else { return None };
         if !has_buffers
             || sig.signature_locked
-            || !matches!(sig.input_decs[1], Some(PtrKind::Slice(_)))
             || !matches!(inner.kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
         {
             return None;
         }
         let paths = path_uses(tcx, Res::Local(param));
         // A second caller may have only a raw pointer array available.
-        if paths.is_empty() || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
+        if (!paths.is_empty() && !matches!(sig.input_decs[1], Some(PtrKind::Slice(_))))
+            || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
         {
             return None;
         }

@@ -190,12 +190,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
 
         if let Some(hir_pat) = self.ast_to_hir.get_pat(pat.id, self.tcx) {
             match &mut pat.kind {
-                PatKind::Path(None, path) => self.shorten_variant_pat_path(path, hir_pat.hir_id),
-                PatKind::TupleStruct(None, path, _) => {
-                    self.shorten_variant_pat_path(path, hir_pat.hir_id);
-                }
-                PatKind::Struct(None, path, _, _) => {
-                    self.shorten_variant_pat_path(path, hir_pat.hir_id);
+                PatKind::Path(None, path)
+                | PatKind::TupleStruct(None, path, _)
+                | PatKind::Struct(None, path, _, _) => {
+                    self.shorten_variant_path(path, hir_pat.hir_id);
                 }
                 _ => {}
             }
@@ -213,8 +211,10 @@ impl<'tcx> AstVisitor<'tcx> {
     }
 
     fn shorten_path(&self, path: &mut Path, hir_id: hir::HirId) {
-        if let Some(&res) = self.ast_to_hir.path_span_to_res.get(&path.span)
-            && let Res::Def(_, def_id) = res
+        let Some(&res) = self.ast_to_hir.path_span_to_res.get(&path.span) else { return };
+        if self.enum_def_id_for_variant_res(res).is_some() {
+            self.shorten_variant_path(path, hir_id);
+        } else if let Res::Def(_, def_id) = res
             && let Some(local_def_id) = def_id.as_local()
             && let mod_id = self.tcx.parent_module(hir_id)
             && self.is_available(local_def_id, mod_id)
@@ -225,7 +225,7 @@ impl<'tcx> AstVisitor<'tcx> {
         }
     }
 
-    fn shorten_variant_pat_path(&self, path: &mut Path, hir_id: hir::HirId) {
+    fn shorten_variant_path(&self, path: &mut Path, hir_id: hir::HirId) {
         if path.segments.len() < 2 {
             return;
         }
@@ -1016,6 +1016,15 @@ mod tests {
             "mod m { pub fn g() {} } use crate::m::g; fn f() { crate::m::g(); }",
             &["g()"],
             &["crate::m::g()"],
+        )
+    }
+
+    #[test]
+    fn shorten_enum_constructor_keeps_the_enum_name() {
+        run_test(
+            "enum E { A(i32), B } fn f() -> [E; 2] { [crate::E::A(42), E::B] }",
+            &["E::A(42)", "E::B"],
+            &["crate::E::A"],
         )
     }
 

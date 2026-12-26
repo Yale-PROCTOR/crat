@@ -25,6 +25,7 @@ impl HirLoc {
     fn from_res(res: Res) -> Option<Self> {
         match res {
             Res::Local(hir_id) => Some(Self::Local(hir_id)),
+            Res::Def(DefKind::Ctor(..), _) => None,
             Res::Def(_, def_id) => {
                 let def_id = def_id.as_local()?;
                 Some(Self::Global(def_id))

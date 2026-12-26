@@ -1390,6 +1390,20 @@ fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
 }
 
 #[test]
+fn unused_argument_array_can_borrow_the_callers_buffers() {
+    let code = argument_array_program("0").replace("*mut *mut i8", "*mut *const i8");
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            ".into_bytes_with_nul()",
+            ".map(Vec::as_slice)",
+        ],
+        &[".into_raw()", ".as_mut_ptr()", ".as_ref()"],
+    );
+}
+
+#[test]
 fn argument_array_can_save_a_string_and_exec_a_suffix() {
     let code = argument_array_program(
         r#"
@@ -5325,10 +5339,7 @@ pub unsafe fn free_nested() {
     );
 }
 
-#[test]
-fn test_raw_local_takes_ownership_of_struct_call_result() {
-    run_test(
-        r#"
+const STRUCT_CLEANUP: &str = r#"
 #[repr(C)]
 pub struct State { value: i32 }
 
@@ -5343,8 +5354,11 @@ unsafe fn make() -> *mut State {
     p
 }
 
+unsafe fn update(h: *mut State) { (*h).value += 1; }
+
 unsafe fn cleanup(p: *mut State) {
     (*p).value = 0;
+    update(p);
     free(p as *mut core::ffi::c_void);
 }
 
@@ -5352,10 +5366,38 @@ pub unsafe fn use_value() {
     let p: *mut State = make();
     cleanup(p);
 }
-"#,
-        &["Box::into_raw(make())", "Box::from_raw("],
-        &["(make()).as_mut()"],
+"#;
+
+#[test]
+fn cleanup_consumes_owned_struct_after_borrowing_it() {
+    let code = format!(
+        "{STRUCT_CLEANUP} pub unsafe fn second() {{ let mut y = make(); update(y); cleanup(y); }}"
     );
+    run_test(
+        &code,
+        &[
+            "cleanup(mut p: Box<crate::State>)",
+            "drop(p)",
+            "cleanup((Some(p)).unwrap())",
+            "cleanup((Some(y)).unwrap())",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn cleanup_requires_an_exclusive_owner_at_every_call() {
+    for other in [
+        "pub unsafe fn other(h: *mut State) { cleanup(h); }",
+        "pub unsafe fn other() { let mut y = make(); let alias = y; update(alias); cleanup(y); }",
+        "pub unsafe fn other() { let mut y = make(); if (*y).value > 0 { cleanup(y); } }",
+    ] {
+        run_test(
+            &format!("{STRUCT_CLEANUP} {other}"),
+            &["Box::into_raw(make())", "Box::from_raw("],
+            &["cleanup(mut p: Box<", "(make()).as_mut()"],
+        );
+    }
 }
 
 #[test]
@@ -5883,6 +5925,44 @@ pub unsafe fn compare_allocations(val: i32) -> i32 {
 "#,
         &["drop(ptr1);"],
         &["alias = Some(ptr1);"],
+    );
+}
+
+#[test]
+fn initialized_box_supports_vector_fields_and_native_element_borrows() {
+    run_test(
+        r#"
+extern "C" { fn malloc(size: usize) -> *mut core::ffi::c_void; }
+pub struct Item { pub key: u32 }
+pub struct Buffer { pub items: Vec<Option<Item>> }
+pub unsafe fn create() -> *mut Buffer {
+    let mut buf = malloc(std::mem::size_of::<Buffer>()) as *mut Buffer;
+    std::ptr::write(&raw mut (*buf).items, Vec::new());
+    return buf;
+}
+pub unsafe fn update(buf: *mut Buffer) {
+    let items = &mut (*buf).items;
+    items.push(Some(Item { key: 1 }));
+    let first = items[0].as_mut().unwrap();
+    first.key += 1;
+    for slot in items {
+        *slot = None;
+    }
+    drop(std::mem::take(&mut (*buf).items));
+}
+"#,
+        &[
+            "Box<crate::Buffer>",
+            "items = Vec::new()",
+            "first.key += 1",
+            "*slot = None",
+        ],
+        &[
+            "std::alloc::Global",
+            "ptr::write",
+            "as_deref_mut()",
+            "&raw mut",
+        ],
     );
 }
 

@@ -628,11 +628,6 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 local.kind = LocalKind::Init(P(utils::expr!("&[]")));
                 return;
             }
-            // Native string borrows in partially rewritten inputs already
-            // have a length and cannot be represented by a thin null pointer.
-            if self.tcx.typeck(id.owner).node_type(id).peel_refs().is_str() {
-                return;
-            }
         }
 
         if let PatKind::Ident(BindingMode(ByRef::Yes(m), _), ..) = local.pat.kind
@@ -1040,6 +1035,27 @@ impl MutVisitor for TransformVisitor<'_, '_> {
 
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
 
+                // The box initializer already supplied an empty vector. A
+                // raw field write can now use ordinary assignment.
+                if let [dst, value] = hargs
+                    && let ty::FnDef(did, _) = typeck.expr_ty(func).kind()
+                    && self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::sym::ptr_write, *did)
+                    && let hir::ExprKind::AddrOf(_, _, field) = dst.kind
+                    && let hir::ExprKind::Field(base, _) = field.kind
+                    && let Some(owner) = hir_direct_raw_deref_local_id(base)
+                    && self.effective_ptr_kind(owner) == Some(PtrKind::Box)
+                    && let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(owner)
+                    && let Some(init) = local.init
+                    && hir_supports_scalar_box_allocator_root(self.tcx, typeck.expr_ty(base), init)
+                    && let ty::Adt(adt, _) = typeck.expr_ty(value).kind()
+                    && self.tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did())
+                    && let ExprKind::AddrOf(_, _, place) = &args[0].kind
+                {
+                    expr.kind = ExprKind::Assign(place.clone(), args[1].clone(), expr.span);
+                    return;
+                }
                 if let Some(free_rewrite) = self.rewrite_direct_free_call(hir_expr, &args[..]) {
                     *expr = free_rewrite;
                     return;
@@ -1057,7 +1073,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         continue;
                     }
                     let ty = typeck.expr_ty_adjusted(harg);
-                    if ty.peel_refs().is_str() {
+                    if ty.peel_refs().is_str() || (ty.is_ref() && sig_dec.is_none()) {
                         continue;
                     }
                     let param_kind = sig_dec
@@ -1636,6 +1652,34 @@ fn borrowed_raw_param_facts(expr: &hir::Expr<'_>, target: HirId) -> BorrowedRawP
     visitor.facts
 }
 
+fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
+    struct Uses(Res, Vec<HirId>);
+    impl<'tcx> Visitor<'tcx> for Uses {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
+                && path.res == self.0
+            {
+                self.1.push(expr.hir_id);
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses(target, vec![]);
+    if let Res::Local(binding) = target {
+        uses.visit_body(tcx.hir_body_owned_by(binding.owner.def_id));
+    } else {
+        for owner in tcx.hir_body_owners() {
+            uses.visit_body(tcx.hir_body_owned_by(owner));
+        }
+    }
+    uses.1
+}
+
+fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
+    let hir::Node::Expr(expr) = tcx.parent_hir_node(id) else { return None };
+    Some(expr)
+}
+
 fn hir_direct_raw_deref_local_id(expr: &hir::Expr<'_>) -> Option<HirId> {
     let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = utils::hir::unwrap_drop_temps(expr).kind
     else {
@@ -2169,6 +2213,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_recursive_links(rust_program);
+        for &did in &rust_program.functions {
+            visitor.try_consuming_cleanup(did);
+        }
         visitor.infer_byte_slice_arrays(rust_program);
         visitor.record_field_decisions();
         visitor
@@ -3644,6 +3691,107 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         };
         finder.visit_expr(expr);
         finder.found
+    }
+
+    // A cleanup function can take ownership when every caller hands off a
+    // fresh box after borrowing it. Keep the call and its side effects.
+    fn try_consuming_cleanup(&mut self, did: LocalDefId) -> Option<()> {
+        let tcx = self.tcx;
+        let sig = self.sig_decs.data.get(&did)?;
+        if sig.signature_locked || !matches!(&sig.input_decs[..], [Some(PtrKind::Ref(true))]) {
+            return None;
+        }
+        let param = callee_input_param_binding(tcx, did, 0)?;
+        let ty = tcx.typeck(did).node_type(param);
+        if !ty.is_raw_ptr() || !raw_pointer_pointee_is_local_struct(tcx, ty) {
+            return None;
+        }
+        let last = |owner| {
+            let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(owner).value.kind else {
+                return None;
+            };
+            match block.expr {
+                Some(tail) => Some(tail),
+                None => match block.stmts.last()?.kind {
+                    hir::StmtKind::Semi(expr) => Some(expr),
+                    _ => None,
+                },
+            }
+        };
+        let free = last(did)?;
+        let hir::ExprKind::Call(_, [arg]) = free.kind else { return None };
+        if !hir_call_matches_foreign_name(tcx, free, "free")
+            || hir_unwrapped_local_id(arg) != Some(param)
+            || !self.only_borrows_before_handoff(param, hir_unwrap_casts(arg).hir_id)
+        {
+            return None;
+        }
+
+        let mut owners = Vec::new();
+        for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
+            let call = parent_expr(tcx, path)?;
+            let hir::ExprKind::Call(func, [arg]) = call.kind else { return None };
+            let owner = hir_unwrapped_local_id(arg)?;
+            let hir::Node::LetStmt(binding) = tcx.parent_hir_node(owner) else { return None };
+            let init = binding.init?;
+            if func.hir_id != path
+                || last(path.owner.def_id)?.hir_id != call.hir_id
+                || tcx.typeck(owner.owner).expr_ty(init) != ty
+                || self.forced_local_callee_output_kind(init) != Some(PtrKind::Box)
+                || !self.only_borrows_before_handoff(owner, arg.hir_id)
+            {
+                return None;
+            }
+            owners.push(owner);
+        }
+        if owners.is_empty() {
+            return None;
+        }
+        self.sig_decs
+            .data
+            .get_mut(&did)?
+            .set_input_dec(0, Some(PtrKind::Box));
+        for local in owners.into_iter().chain([param]) {
+            self.raw_bridge_bindings.remove(&local);
+            self.set_ownership_binding(local, PtrKind::Box, DecisionReason::ConsumingCleanup);
+        }
+        Some(())
+    }
+
+    fn only_borrows_before_handoff(&self, local: HirId, handoff: HirId) -> bool {
+        let paths = path_uses(self.tcx, Res::Local(local));
+        let Some((&last, earlier)) = paths.split_last() else { return false };
+        last == handoff
+            && earlier.iter().all(|&path| {
+                let Some(expr) = parent_expr(self.tcx, path) else { return false };
+                if matches!(expr.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) {
+                    return true;
+                }
+                let hir::ExprKind::Call(_, args) = expr.kind else { return false };
+                let Some(callee) = hir_called_local_fn(self.tcx, expr) else { return false };
+                let Some(sig) = self.sig_decs.data.get(&callee) else { return false };
+                args.iter().zip(&sig.input_decs).any(|(arg, kind)| {
+                    arg.hir_id == path && matches!(kind, Some(PtrKind::Ref(_) | PtrKind::OptRef(_)))
+                })
+            })
+    }
+
+    fn set_ownership_binding(&mut self, local: HirId, kind: PtrKind, reason: DecisionReason) {
+        self.forced_raw_bindings.remove(&local);
+        self.borrowed_raw_params.remove(&local);
+        let before = self.ptr_kinds.insert(local, kind);
+        if self.diagnostics.is_enabled()
+            && let Some(subject) = subject_for_binding(self.tcx, local)
+        {
+            self.diagnostics.record(
+                subject,
+                DecisionStage::OwnershipAnalysis,
+                before,
+                Some(kind),
+                reason,
+                None,
+            );
+        }
     }
 
     fn effective_ptr_kind(&self, hir_id: HirId) -> Option<PtrKind> {
@@ -5498,6 +5646,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     "std::array::from_fn(|_| {{ {} }})",
                     pprust::expr_to_string(&elem_expr)
                 )
+            }
+            ty::TyKind::Adt(adt_def, _)
+                if self
+                    .tcx
+                    .is_diagnostic_item(rustc_span::sym::Vec, adt_def.did()) =>
+            {
+                utils::expr!("::std::vec::Vec::new()")
             }
             ty::TyKind::Adt(adt_def, args) if adt_def.did().is_local() && adt_def.is_struct() => {
                 let ty_name =

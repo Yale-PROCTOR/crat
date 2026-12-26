@@ -40,6 +40,8 @@ use super::{
     util::suggestion::{AstEdit::*, AstSuggestions},
 };
 
+mod aggregate;
+
 #[derive(Default, Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -166,6 +168,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
     let mut structs = FxHashMap::default();
     let mut unions = vec![];
     let mut union_to_struct = FxHashMap::default();
+    let uses = aggregate::Uses::collect(tcx);
     let mut ty_graph: FxHashMap<_, Vec<_>> = FxHashMap::default();
     for item_id in tcx.hir_free_items() {
         let item = tcx.hir_item(item_id);
@@ -231,6 +234,11 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
                 continue;
             }
             let u = def_id.expect_local();
+            // Opaque storage initialized for a foreign API may have no
+            // member access in this crate, hence no active variant to infer.
+            if !uses.accesses_member(u) {
+                continue;
+            }
             if conf.targets.is_empty() || conf.targets.contains(&tcx.def_path_str(u)) {
                 unions.push(u);
                 union_to_struct.insert(u, (i, local_def_id));
@@ -276,6 +284,24 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         for u in &unions {
             println!("{u:?}");
         }
+    }
+
+    // Complete literals expose the tag and active member together, even
+    // when the enclosing value subsequently travels through a collection.
+    let mut edits = AstSuggestions::new(source_map);
+    if unions.iter().all(|u| {
+        let (index, parent) = union_to_struct[u];
+        let info = &structs[&parent];
+        info.unions.len() == 1
+            && aggregate::plan(&uses, parent, index, *u, &info.int_fields, &mut edits).is_some()
+    }) {
+        stat.tagged_unions = unions.len();
+        stat.tagged_structs = structs.len();
+        if verbose {
+            println!("{} tagged unions identified from literals", unions.len());
+        }
+        render_edits(tcx, edits).apply();
+        return stat;
     }
 
     let start = std::time::Instant::now();
@@ -995,6 +1021,16 @@ impl {} {{
         }
     }
 
+    render_edits(tcx, suggestions).apply();
+
+    stat.transformation = start.elapsed().as_millis() as usize;
+    stat
+}
+
+fn render_edits<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    suggestions: AstSuggestions<'tcx>,
+) -> utils::ast::TransformationResult {
     let mut trans_visitor = suggestions.into_transform_visitor();
     let res = utils::ast::transform_ast(
         |krate| {
@@ -1004,10 +1040,7 @@ impl {} {{
         tcx,
     );
     trans_visitor.assert_finished();
-    res.apply();
-
-    stat.transformation = start.elapsed().as_millis() as usize;
-    stat
+    res
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1463,7 +1496,6 @@ struct FieldAt {
 
 struct StructInfo {
     int_fields: FxHashSet<FieldIdx>,
-    #[allow(unused)]
     unions: Vec<(FieldIdx, LocalDefId)>,
 }
 

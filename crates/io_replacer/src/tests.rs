@@ -28,6 +28,15 @@ fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn local_constructor_keeps_its_rewritten_io_argument() {
+    run_test(
+        "enum Input { Byte(i32) } unsafe fn read() -> Input { Input::Byte(fgetc(stdin)) }",
+        &["Input::Byte(", "::proctor_libc::fgetc", "std::io::stdin"],
+        &[],
+    );
+}
+
+#[test]
 fn test_stdin() {
     run_test(
         "unsafe fn f() { fgetc(stdin); }",

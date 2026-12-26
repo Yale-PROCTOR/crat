@@ -490,21 +490,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         for (local, kind) in bindings {
-            self.forced_raw_bindings.remove(&local);
-            self.borrowed_raw_params.remove(&local);
-            let before = self.ptr_kinds.insert(local, kind);
-            if self.diagnostics.is_enabled()
-                && let Some(subject) = subject_for_binding(self.tcx, local)
-            {
-                self.diagnostics.record(
-                    subject,
-                    DecisionStage::OwnershipAnalysis,
-                    before,
-                    Some(kind),
-                    DecisionReason::RecursiveLink,
-                    None,
-                );
-            }
+            self.set_ownership_binding(local, kind, DecisionReason::RecursiveLink);
         }
     }
 }
