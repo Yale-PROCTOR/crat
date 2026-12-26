@@ -1188,6 +1188,17 @@ pub unsafe fn foo(mut c: core::ffi::c_char) -> core::ffi::c_int {
 }
 
 #[test]
+fn local_exit_callback_is_not_process_exit() {
+    run_test(
+        r#"
+fn invoke(exit: fn(&[u8]), value: &[u8]) { exit(value); }
+"#,
+        &["exit(value)"],
+        &["process::exit"],
+    );
+}
+
+#[test]
 fn test_exit_and_time_calls_use_safe_replacements() {
     run_test(
         r#"
@@ -1633,6 +1644,7 @@ extern "C" {
     fn strtoul(s: *const i8, end: *mut *mut i8, base: i32) -> u64;
     fn strtod(s: *const i8, end: *mut *mut i8) -> f64;
     fn atof(s: *const i8) -> f64;
+    fn atoll(s: *const i8) -> i64;
     fn __errno_location() -> *mut i32;
     fn report(code: i32);
 }
@@ -1643,7 +1655,7 @@ pub unsafe fn f(s: &[i8], out: *mut *mut i8) -> i64 {
     let x = strtoul(end, out, 16);
     let y = strtod(s.as_ptr(), std::ptr::null_mut());
     let z = atof(s.as_ptr());
-    value + x as i64 + y as i64 + z as i64
+    value + x as i64 + y as i64 + z as i64 + atoll(s.as_ptr())
 }
 "#,
         &[
@@ -1651,11 +1663,32 @@ pub unsafe fn f(s: &[i8], out: *mut *mut i8) -> i64 {
             "::proctor_libc::strtoul(",
             "::proctor_libc::strtod(",
             "::proctor_libc::atof(",
+            "::proctor_libc::atol(",
             "___rest.as_ptr()",
             "report(error0)",
             "OutOfRange",
         ],
         &["*__errno_location()", "from_raw_parts", "num_traits"],
+    );
+}
+
+#[test]
+fn sprintf_accepts_literal_dollars_but_leaves_argument_positions_alone() {
+    run_test(
+        r#"
+extern "C" { fn sprintf(dst: *mut i8, fmt: *const i8, ...) -> i32; }
+unsafe fn f(dst: &mut [i8], n: i32) {
+    sprintf(dst.as_mut_ptr(), b"%d $name %%$\0".as_ptr() as *const i8, n);
+    sprintf(dst.as_mut_ptr(), b"%1$d\0".as_ptr() as *const i8, n);
+    sprintf(dst.as_mut_ptr(), b"%*2$d\0".as_ptr() as *const i8, n, n);
+}
+"#,
+        &[
+            "::proctor_libc::fprintf(",
+            r#"sprintf(dst.as_mut_ptr(), b"%1$d"#,
+            r#"sprintf(dst.as_mut_ptr(), b"%*2$d"#,
+        ],
+        &[r#"sprintf(dst.as_mut_ptr(), b"%d $name"#],
     );
 }
 

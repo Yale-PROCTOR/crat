@@ -387,6 +387,19 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
         }
     }
 
+    fn visit_expr(&mut self, expr: &mut ast::Expr) {
+        if let ast::ExprKind::Block(block, _) = &mut expr.kind
+            && matches!(block.rules, ast::BlockCheckMode::Unsafe(..))
+            && let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let owner = id.owner.def_id
+            && self.tcx.def_kind(owner) == DefKind::Fn
+            && !self.unsafe_fns.contains(&owner)
+        {
+            block.rules = ast::BlockCheckMode::Default;
+        }
+        mut_visit::walk_expr(self, expr);
+    }
+
     fn flat_map_stmt(&mut self, s: ast::Stmt) -> smallvec::SmallVec<[ast::Stmt; 1]> {
         let mut stmts = mut_visit::walk_flat_map_stmt(self, s);
         stmts.retain(|stmt| {

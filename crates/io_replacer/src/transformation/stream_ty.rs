@@ -669,6 +669,23 @@ pub(super) trait StreamExpr {
         let to = StreamType::Impl(TraitBound::new([tr]));
         convert_expr(to, self.ty(), &self.expr(), false, false)
     }
+
+    fn with_prompt_flush(&self, read: Expr) -> Expr {
+        if !matches!(self.ty().unwrapped(), StreamType::Stdin) {
+            return read;
+        }
+        // C stdio flushes line-buffered output on a terminal input request.
+        let read = pprust::expr_to_string(&read);
+        utils::expr!(
+            "{{
+                if std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout()) {{
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }}
+                {read}
+            }}"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

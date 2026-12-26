@@ -50,8 +50,13 @@ impl super::TransformVisitor<'_> {
 
     fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
         let format = self.constant_c_string(fmt)?;
-        if format.contains(&b'$') {
-            return None;
+        // Positional arguments (including *m$ widths) need a different
+        // argument order. Ordinary dollar signs in the text are literals.
+        let mut bytes = format.iter().copied();
+        while bytes.any(|b| b == b'%') {
+            if bytes.find(|&b| b == b'%' || b == b'$' || b.is_ascii_alphabetic()) == Some(b'$') {
+                return None;
+            }
         }
         let mut args = args.iter();
         let mut values = Vec::new();

@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct ByteSliceArrays {
     pub(super) storage: FxHashSet<HirId>,
     pub(super) parameters: FxHashSet<HirId>,
+    borrowed_strings: FxHashSet<HirId>,
     pub(super) calls: FxHashMap<HirId, HirId>,
     pub(super) reads: FxHashSet<HirId>,
     pub(super) saved_strings: FxHashSet<LocalDefId>,
@@ -162,6 +163,44 @@ impl ByteSliceArrays {
         Some(())
     }
 
+    fn record_parameter(
+        &mut self,
+        visitor: &TransformVisitor<'_, '_>,
+        callee: LocalDefId,
+    ) -> Option<()> {
+        let tcx = visitor.tcx;
+        let param = callee_input_param_binding(tcx, callee, 1)?;
+        let sig = visitor.sig_decs.data.get(&callee)?;
+        let ty::RawPtr(inner, _) = tcx.typeck(callee).node_type(param).kind() else { return None };
+        let paths = path_uses(tcx, Res::Local(param));
+        // A second caller may have only a raw pointer array available.
+        if sig.signature_locked
+            || !matches!(inner.kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
+            || (!paths.is_empty()
+                && !matches!(
+                    sig.input_decs[1],
+                    Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
+                ))
+            || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
+            || !self.parameters.insert(param)
+        {
+            return None;
+        }
+        for path in paths {
+            if let Some(call) = parent_expr(tcx, path)
+                && let hir::ExprKind::Call(_, [_, arg]) = call.kind
+                && arg.hir_id == path
+                && let Some(next) = hir_called_local_fn(tcx, call)
+            {
+                self.record_parameter(visitor, next)?;
+                self.reads.insert(path);
+            } else {
+                self.record_use(visitor, param, path)?;
+            }
+        }
+        Some(())
+    }
+
     fn record_use(
         &mut self,
         visitor: &TransformVisitor<'_, '_>,
@@ -203,8 +242,16 @@ impl ByteSliceArrays {
         }
         if let hir::Node::LetStmt(local) = tcx.parent_hir_node(read.hir_id)
             && let hir::PatKind::Binding(_, id, _, _) = local.pat.kind
-            && matches!(visitor.effective_ptr_kind(id), Some(PtrKind::Slice(false)))
         {
+            if visitor.effective_ptr_kind(id) != Some(PtrKind::Slice(false)) {
+                if visitor.forced_raw_bindings.contains(&id) {
+                    return None;
+                }
+                for use_id in path_uses(tcx, Res::Local(id)) {
+                    string_read(tcx, use_id)?;
+                }
+                self.borrowed_strings.insert(id);
+            }
             self.reads.insert(read.hir_id);
             return Some(());
         }
@@ -345,35 +392,23 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         let (callee, arg) = argument?;
-        let param = callee_input_param_binding(tcx, callee, 1)?;
-        let sig = self.sig_decs.data.get(&callee)?;
-        let ty::RawPtr(inner, _) = tcx.typeck(callee).node_type(param).kind() else { return None };
-        if !has_buffers
-            || sig.signature_locked
-            || !matches!(inner.kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
-        {
-            return None;
-        }
-        let paths = path_uses(tcx, Res::Local(param));
-        // A second caller may have only a raw pointer array available.
-        if (!paths.is_empty() && !matches!(sig.input_decs[1], Some(PtrKind::Slice(_))))
-            || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
-        {
+        if !has_buffers {
             return None;
         }
         let mut pending = ByteSliceArrays::default();
-        for path in paths {
-            pending.record_use(self, param, path)?;
-        }
+        pending.record_parameter(self, callee)?;
         if !pending.executions.is_empty() {
             if !terminated {
                 return None;
             }
             self.bytemuck.set(true);
         }
+        for id in pending.borrowed_strings {
+            self.ptr_kinds.insert(id, PtrKind::Slice(false));
+        }
         let plan = &mut self.byte_slice_arrays;
         plan.storage.insert(storage);
-        plan.parameters.insert(param);
+        plan.parameters.extend(pending.parameters);
         plan.calls.insert(arg, storage);
         plan.reads.extend(pending.reads);
         plan.suffixes.extend(pending.suffixes);

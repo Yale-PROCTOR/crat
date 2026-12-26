@@ -59,7 +59,11 @@ mod local {
 fn test_stdin() {
     run_test(
         "unsafe fn f() { fgetc(stdin); }",
-        &["::proctor_libc::fgetc", "std::io::stdin"],
+        &[
+            "::proctor_libc::fgetc",
+            "IsTerminal::is_terminal",
+            "Write::flush",
+        ],
         &[],
     );
 }
@@ -296,6 +300,20 @@ unsafe fn f() {
 }"#,
         &["::proctor_libc::rewind", "drop"],
         &["FILE", "fopen", "fclose"],
+    );
+}
+
+#[test]
+fn pipe_commands_borrow_nul_terminated_bytes() {
+    run_test(
+        r#"
+unsafe fn f(cmd: &[u8]) {
+    let mut f: *mut FILE = popen(cmd.as_ptr() as *const i8, b"r\0" as *const u8 as *const i8);
+    fgetc(f);
+    pclose(f);
+}"#,
+        &["Command", "OsStrExt", "from_bytes_until_nul"],
+        &["from_ptr", "to_str()", "popen("],
     );
 }
 
@@ -694,7 +712,7 @@ unsafe fn f(mut stream: *mut FILE) {
             ".map_or(std::ptr::null_mut()",
             "s.as_mut_ptr()",
         ],
-        &["FILE"],
+        &["FILE", "IsTerminal", "Write::flush"],
     );
 }
 
@@ -709,11 +727,19 @@ unsafe fn prompt() -> i32 {
     getchar()
 }
 "#;
-    run_test(code, &["fputc", "Write::flush", "fgetc"], &["setvbuf("]);
+    run_test(
+        code,
+        &["fputc", "let ___result", "Write::flush", "fgetc"],
+        &["setvbuf("],
+    );
     run_test(
         &code.replace("_IONBF", "_IOLBF"),
-        &["setvbuf(stdout", "setvbuf(stderr"],
-        &["Write::flush"],
+        &[
+            "setvbuf(stdout",
+            "setvbuf(stderr",
+            "IsTerminal::is_terminal",
+        ],
+        &["let ___result"],
     );
 }
 
@@ -759,7 +785,13 @@ unsafe fn f() {
         stdin,
     );
 }",
-        &["::proctor_libc::fgets", "lock"],
+        &[
+            "::proctor_libc::fgets",
+            "lock",
+            "IsTerminal::is_terminal(&std::io::stdin())",
+            "IsTerminal::is_terminal(&std::io::stdout())",
+            "Write::flush",
+        ],
         &["FILE"],
     );
 }

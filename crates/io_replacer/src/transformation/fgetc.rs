@@ -12,6 +12,7 @@ impl TransformVisitor<'_, '_, '_> {
         ic: IndicatorCheck<'_>,
     ) -> Expr {
         let reader = stream.borrow_for(StreamTrait::Read);
-        self.read_result(ic, format!("::proctor_libc::fgetc({reader})"), "___v == -1")
+        let read = self.read_result(ic, format!("::proctor_libc::fgetc({reader})"), "___v == -1");
+        stream.with_prompt_flush(read)
     }
 }

@@ -433,11 +433,6 @@ impl MutVisitor for TransformVisitor<'_> {
                 "abort" => {
                     *expr = expr!("std::process::abort()");
                 }
-                "exit" => {
-                    let [arg] = args.as_slice() else { panic!() };
-                    let arg = pprust::expr_to_string(arg);
-                    *expr = expr!("std::process::exit(({arg}) as i32)");
-                }
                 "time" => {
                     let [arg] = args.as_slice() else { panic!() };
                     if let Some(e) = self.transform_time(expr.id, arg) {
@@ -691,6 +686,11 @@ impl TransformVisitor<'_> {
             return Some(replacement);
         }
         let rewritten = match name {
+            "exit" => {
+                let [arg] = args else { return None };
+                let arg = pprust::expr_to_string(arg);
+                return Some(expr!("std::process::exit(({arg}) as i32)"));
+            }
             // A standalone C assert(false) has no enclosing condition to recover.
             "__assert_fail" => {
                 let [condition, file, line, function] = args else { return None };
@@ -773,8 +773,9 @@ impl TransformVisitor<'_> {
                     num,
                 )
             }
-            "atof" | "atoi" => {
+            "atof" | "atoi" | "atol" | "atoll" => {
                 let input = self.c_number_input(args.first()?);
+                let name = if name == "atoll" { "atol" } else { name };
                 expr!("::proctor_libc::{name}({input})")
             }
             "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcpy" | "strcat"

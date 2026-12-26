@@ -519,6 +519,13 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             ItemKind::TyAlias(box ty_alias) => {
                 let alias_def_id = self.ast_to_hir.global_map[&node_id];
+                if let Some(ty) = &mut ty_alias.ty
+                    && direct_struct_alias_target(self.tcx, alias_def_id).is_some()
+                    && let Some((_, lifetimes)) = self.struct_lifetimes_for_ty(ty)
+                {
+                    super::lifetimes::ensure_lifetime_params(&mut ty_alias.generics, &lifetimes);
+                    self.add_struct_lifetime_args_to_ty_with_lifetimes(ty, &lifetimes);
+                }
                 let alias_hir_id = self.tcx.local_def_id_to_hir_id(alias_def_id);
                 if let Some(decs) = self.fn_ptr_rewrite.annotation_decisions.get(&alias_hir_id) {
                     let decs = decs.clone();
@@ -925,7 +932,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     return;
                 }
                 let lhs_ty = typeck.expr_ty(hir_lhs);
-                if ty_is_slice_ref(lhs_ty) {
+                if lhs_ty.is_ref() {
                     return;
                 }
                 let (lhs_inner_ty, m) = some_or!(unwrap_ptr_from_mir_ty(lhs_ty), return);
@@ -1376,10 +1383,17 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 if let Some(id) = hir_unwrapped_local_id(hir_receiver)
                     && self.search_result_address(id)
                 {
+                    // The pointer argument no longer gets its type from offset_from.
+                    let base = match &unwrap_paren(arg).kind {
+                        ExprKind::Cast(inner, ty) if matches!(&ty.kind, TyKind::Ptr(mt) if matches!(mt.ty.kind, TyKind::Infer)) => {
+                            inner
+                        }
+                        _ => arg,
+                    };
                     *expr = utils::expr!(
                         "({}).addr().wrapping_sub(({}).addr()) as isize",
                         pprust::expr_to_string(receiver),
-                        pprust::expr_to_string(arg),
+                        pprust::expr_to_string(base),
                     );
                 }
             }
@@ -2962,7 +2976,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let hir::TyKind::Path(qpath) = &hir_ty.kind else {
             return;
         };
-        let Some(struct_did) = self.local_struct_did_from_qpath(qpath) else {
+        let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath) else {
             return;
         };
         let lifetimes = self.ordered_struct_lifetimes(struct_did);
@@ -3012,7 +3026,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let hir::TyKind::Path(hir_qpath) = hir_ty.kind else {
             return None;
         };
-        self.local_struct_did_from_qpath(&hir_qpath)
+        hir_local_struct_did_from_qpath(self.tcx, &hir_qpath)
     }
 
     fn add_struct_lifetime_args_to_ty_with_lifetimes(&self, ty: &mut Ty, lifetimes: &[Symbol]) {
@@ -3105,7 +3119,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let hir::ExprKind::Struct(qpath, _, _) = parent.kind else {
             return None;
         };
-        let struct_did = self.local_struct_did_from_qpath(qpath)?;
+        let struct_did = hir_local_struct_did_from_qpath(self.tcx, qpath)?;
         let field_index = self.field_index_by_name(struct_did, hir_field.ident.name)?;
         let field = StructFieldSlot {
             struct_did,
@@ -3136,16 +3150,6 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             };
             self.transform_promoted_field_rhs(&mut ast_field.expr, hir_field.expr, kind, None);
         }
-    }
-
-    fn local_struct_did_from_qpath(&self, qpath: &hir::QPath<'tcx>) -> Option<LocalDefId> {
-        let hir::QPath::Resolved(_, path) = qpath else {
-            return None;
-        };
-        let Res::Def(DefKind::Struct, def_id) = path.res else {
-            return None;
-        };
-        def_id.as_local()
     }
 
     fn field_index_by_name(&self, struct_did: LocalDefId, field_name: Symbol) -> Option<usize> {
@@ -15826,7 +15830,7 @@ fn collect_field_conflict_demotion_reasons(
             self.record_raw_field_pointer_projection(expr);
             match expr.kind {
                 hir::ExprKind::Struct(qpath, fields, _) => {
-                    if let Some(struct_did) = hir_local_struct_did_from_qpath(qpath) {
+                    if let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath) {
                         for field in fields {
                             if let Some(field_index) =
                                 hir_field_index_by_name(self.tcx, struct_did, field.ident.name)
@@ -15990,7 +15994,7 @@ fn collect_raw_field_source_bindings(
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) -> Self::Result {
             match expr.kind {
                 hir::ExprKind::Struct(qpath, fields, _) => {
-                    if let Some(struct_did) = hir_local_struct_did_from_qpath(qpath)
+                    if let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath)
                         .or_else(|| hir_local_struct_did_from_ty(self.typeck.expr_ty(expr)))
                     {
                         for field in fields {
@@ -16275,7 +16279,7 @@ fn field_has_unsupported_opt_box_rhs<'tcx>(
             }
             match expr.kind {
                 hir::ExprKind::Struct(qpath, fields, _) => {
-                    if let Some(struct_did) = hir_local_struct_did_from_qpath(qpath) {
+                    if let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath) {
                         for field in fields {
                             if let Some(field_index) =
                                 hir_field_index_by_name(self.tcx, struct_did, field.ident.name)
@@ -16366,7 +16370,7 @@ fn collect_ownership_field_rhs_block_reasons<'tcx>(
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) -> Self::Result {
             match expr.kind {
                 hir::ExprKind::Struct(qpath, fields, _) => {
-                    if let Some(struct_did) = hir_local_struct_did_from_qpath(qpath) {
+                    if let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath) {
                         for field in fields {
                             if let Some(field_index) =
                                 hir_field_index_by_name(self.tcx, struct_did, field.ident.name)
@@ -16761,7 +16765,7 @@ fn collect_struct_shape_demoted_field_reasons(
     }
 
     // Nested borrows can only use lifetimes bound by the containing struct.
-    // A type alias or a raw field has no such bindings.
+    // A direct alias can forward the struct's own lifetime parameters.
     let mut unbound = FxHashSet::default();
     let mut record = |ty: ty::Ty<'_>, container: Option<LocalDefId>| {
         let binds = |name: &Symbol| {
@@ -16801,7 +16805,9 @@ fn collect_struct_shape_demoted_field_reasons(
         let hir::OwnerNode::Item(item) = owner.node() else { continue };
         match item.kind {
             hir::ItemKind::TyAlias(..) => {
-                record(tcx.type_of(item.owner_id).instantiate_identity(), None)
+                if direct_struct_alias_target(tcx, item.owner_id.def_id).is_none() {
+                    record(tcx.type_of(item.owner_id).instantiate_identity(), None);
+                }
             }
             hir::ItemKind::Struct(_, _, data) | hir::ItemKind::Union(_, _, data) => {
                 for (field_index, field) in data.fields().iter().enumerate() {
@@ -16936,7 +16942,7 @@ fn count_promoted_field_usages(
             }
 
             if let hir::ExprKind::Struct(qpath, fields, _) = expr.kind
-                && let Some(struct_did) = hir_local_struct_did_from_qpath(qpath)
+                && let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath)
                     .or_else(|| hir_local_struct_did_from_ty(self.typeck.expr_ty(expr)))
             {
                 for field in fields {
@@ -17134,7 +17140,7 @@ fn apply_field_storage_input_lifetimes(
                     }
                 }
                 hir::ExprKind::Struct(qpath, fields, _) => {
-                    if let Some(struct_did) = hir_local_struct_did_from_qpath(qpath) {
+                    if let Some(struct_did) = hir_local_struct_did_from_qpath(self.tcx, qpath) {
                         for field_expr in fields {
                             if let Some(field_index) =
                                 hir_field_index_by_name(self.tcx, struct_did, field_expr.ident.name)
@@ -17226,14 +17232,23 @@ fn hir_field_access_expr_string(tcx: TyCtxt<'_>, hir_expr: &hir::Expr<'_>) -> Op
     }
 }
 
-fn hir_local_struct_did_from_qpath(qpath: &hir::QPath<'_>) -> Option<LocalDefId> {
-    let hir::QPath::Resolved(_, path) = qpath else {
+fn direct_struct_alias_target(tcx: TyCtxt<'_>, alias: LocalDefId) -> Option<LocalDefId> {
+    let hir::ItemKind::TyAlias(_, generics, rhs) = tcx.hir_expect_item(alias).kind else {
         return None;
     };
-    let Res::Def(DefKind::Struct, def_id) = path.res else {
-        return None;
-    };
-    def_id.as_local()
+    let hir::TyKind::Path(hir::QPath::Resolved(None, path)) = rhs.kind else { return None };
+    let Res::Def(DefKind::Struct, did) = path.res else { return None };
+    let did = did.as_local()?;
+    (generics.params.is_empty() && tcx.generics_of(did).count() == 0).then_some(did)
+}
+
+fn hir_local_struct_did_from_qpath(tcx: TyCtxt<'_>, qpath: &hir::QPath<'_>) -> Option<LocalDefId> {
+    let hir::QPath::Resolved(_, path) = qpath else { return None };
+    match path.res {
+        Res::Def(DefKind::Struct, did) => did.as_local(),
+        Res::Def(DefKind::TyAlias, did) => direct_struct_alias_target(tcx, did.as_local()?),
+        _ => None,
+    }
 }
 
 fn hir_local_struct_did_from_ty(ty: ty::Ty<'_>) -> Option<LocalDefId> {

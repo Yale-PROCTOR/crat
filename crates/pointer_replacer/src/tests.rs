@@ -1665,6 +1665,29 @@ fn argument_array_can_save_a_string_and_exec_a_suffix() {
 }
 
 #[test]
+fn argument_array_passed_to_a_single_reader_keeps_both_slice_levels() {
+    let code = argument_array_program("read_args(count, words)")
+        .replace("*mut *mut i8", "*mut *const i8")
+        + r#"
+unsafe fn read_args(count: i32, argv: *mut *const i8) -> i32 {
+    let name = *argv.offset(1);
+    printf(b"%s\0" as *const u8 as *const i8, name);
+    for i in 2..count {
+        let _arg = std::ffi::CStr::from_ptr(*argv.offset(i as isize));
+    }
+    atoi(name)
+}
+"#;
+    run_test(
+        &code,
+        &["words: &[&[i8]]", "argv: &[&[i8]]", "name: &[i8]"],
+        &[".into_raw()", "from_raw_parts"],
+    );
+    let more = code + "pub unsafe fn other(p: *mut *const i8) -> i32 { read_args(2, p) }";
+    run_test(&more, &[".into_raw()"], &["&[&[i8]]"]);
+}
+
+#[test]
 fn argument_array_requires_only_string_reads_and_one_caller() {
     for body in [
         "if (*words.offset(1)).is_null() { return 0; } atoi(*words.offset(1))",
@@ -4803,6 +4826,38 @@ pub unsafe fn find(h: &[i8], n: &[i8]) -> isize {
 }
 
 #[test]
+fn assigning_an_existing_borrow_keeps_the_reference() {
+    run_test(
+        r#"
+struct Frame { parent: usize }
+fn visit(frames: &[Frame]) -> usize {
+    let mut env = &frames[0];
+    env = &frames[env.parent];
+    env.parent
+}
+"#,
+        &["env = &frames[env.parent]"],
+        &["&raw const"],
+    );
+}
+
+#[test]
+fn distance_to_a_cast_byte_pointer_has_a_concrete_base() {
+    run_test(
+        r#"
+extern "C" { fn strstr(h: *const i8, n: *const i8) -> *mut i8; }
+pub unsafe fn find(h: &[u8], n: &[u8]) -> isize {
+    let sub = strstr(h.as_ptr() as *const i8, n.as_ptr() as *const i8);
+    if sub.is_null() { return -1; }
+    sub.offset_from(h.as_ptr() as *const i8)
+}
+"#,
+        &[".addr().wrapping_sub("],
+        &["as *mut _).addr()", "offset_from("],
+    );
+}
+
+#[test]
 fn unlocked_binary_io_treats_the_first_argument_as_a_buffer() {
     run_test(
         r#"
@@ -4916,6 +4971,47 @@ pub unsafe fn read(v: *const View) -> i32 {
 "#,
         &["struct View<'a>", "data: Option<&'a Data", "b: *const i32"],
         &["Data<'a, 'b>"],
+    );
+}
+
+#[test]
+fn direct_struct_alias_forwards_the_borrowed_source_lifetime() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { pub code: *const i8, pub head: usize }
+pub type Reader = Record;
+unsafe fn byte(p: *mut Reader) -> i8 { *(*p).code.offset((*p).head as isize) }
+pub unsafe fn read(data: &[u8]) -> i8 {
+    let mut r = Reader { code: data.as_ptr() as *const i8, head: 1 };
+    byte(&mut r)
+}
+"#,
+        &[
+            "type Reader<'a> = Record<'a>",
+            "code: &'a [i8]",
+            "bytemuck::cast_slice",
+        ],
+        &["from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn direct_struct_alias_in_a_pointer_alias_still_requires_raw_fields() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { pub code: *const i8 }
+pub type Reader = Record;
+pub type Handle = *mut Reader;
+pub unsafe fn byte(p: Handle) -> i8 { *(*p).code.offset(1) }
+"#,
+        &[
+            "type Reader = Record",
+            "type Handle = *mut Reader",
+            "code: *const i8",
+        ],
+        &["struct Record<'", "type Reader<'"],
     );
 }
 

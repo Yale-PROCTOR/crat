@@ -69,9 +69,9 @@ pub fn libc_call<'tcx>(
             );
         }
         // first ptr arg is fat, no dest effect
-        "strlen" | "strdup" | "atoi" | "atof" | "fgets" | "fputs" | "puts" | "fread" | "fwrite"
-        | "fread_unlocked" | "fwrite_unlocked" | "getenv" | "remove" | "chmod" | "mkdir"
-        | "rmdir" | "unlink" | "perror" | "stat" => {
+        "strlen" | "strdup" | "atoi" | "atol" | "atoll" | "atof" | "fgets" | "fputs" | "puts"
+        | "fread" | "fwrite" | "fread_unlocked" | "fwrite_unlocked" | "getenv" | "remove"
+        | "chmod" | "mkdir" | "rmdir" | "unlink" | "perror" | "stat" => {
             mark_args_bottom(
                 &args[..1.min(args.len())],
                 local_decls,

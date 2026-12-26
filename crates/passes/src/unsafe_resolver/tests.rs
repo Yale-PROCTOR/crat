@@ -35,6 +35,20 @@ fn run_with_config(code: &str, config: super::Config, includes: &[&str], exclude
 }
 
 #[test]
+fn ordinary_functions_drop_redundant_unsafe_blocks_and_keep_needed_ones() {
+    run_transformation_test(
+        r#"
+unsafe fn converted(x: i32) -> i32 { x + 1 }
+fn callback(x: i32) -> i32 { unsafe { converted(x) } }
+fn deref(p: *const i32) -> i32 { unsafe { *p } }
+"#,
+        false,
+        &["unsafe { *p }", "converted(x)"],
+        &["unsafe { converted", "unsafe fn converted"],
+    );
+}
+
+#[test]
 fn main_wrapper_with_cast_exit_status() {
     let code = r#"
 unsafe fn run(n: i64) -> i64 { n }

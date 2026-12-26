@@ -59,12 +59,12 @@ impl TransformVisitor<'_, '_, '_> {
         } else {
             "map_or(std::ptr::null_mut(), |s| s.as_mut_ptr())"
         };
-        expr!(
+        stream.with_prompt_flush(expr!(
             "{{
             let ___len = ({n}).max(0) as usize;
             {setup}
             ({result}).{convert}
         }}"
-        )
+        ))
     }
 }
