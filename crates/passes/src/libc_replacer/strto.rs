@@ -85,6 +85,15 @@ impl super::TransformVisitor<'_> {
                 String::new(),
                 format!("{name} = ___rest.first().copied().unwrap_or(0);"),
             )
+        } else if let rustc_ast::ExprKind::AddrOf(_, rustc_ast::Mutability::Mut, dst) = &end.kind
+            && let Some(place) = self.ast_to_hir.get_expr(dst.id, self.tcx)
+            && super::local_id(place).is_some()
+        {
+            let name = pprust::expr_to_string(dst);
+            (
+                String::new(),
+                format!("{name} = ___rest.as_ptr().cast_mut();"),
+            )
         } else {
             let end = pprust::expr_to_string(end);
             (

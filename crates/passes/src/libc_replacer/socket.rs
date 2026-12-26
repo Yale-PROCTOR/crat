@@ -326,7 +326,13 @@ impl<'tcx> TransformVisitor<'tcx> {
             .then(|| expr!("{{ let _ = {name}.shutdown(::std::net::Shutdown::Write); return; }}"))
     }
 
-    fn stream_io(&mut self, call: HirId, stream: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn stream_io(
+        &mut self,
+        call: HirId,
+        stream: &str,
+        op: &str,
+        args: &[P<Expr>],
+    ) -> Option<Expr> {
         let [_, buf, len, flags] = args else { return None };
         let flags = self
             .ast_to_hir
@@ -344,7 +350,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         let bytes = if let ExprKind::AddrOf(_, m, value) = &unwrap_cast_and_paren(buf).kind {
             let hir = self.ast_to_hir.get_expr(unwrap_paren(value).id, self.tcx)?;
             let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
-            if ty != self.tcx.types.i8 && ty != self.tcx.types.u8 {
+            if !ty.is_integral() {
                 return None;
             }
             let value = pprust::expr_to_string(value);
@@ -357,7 +363,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                 return None;
             }
         } else if op == "send" {
-            self.c_byte_slice(buf)?
+            self.c_byte_slice(buf).or_else(|| self.record_suffix(buf))?
         } else {
             self.c_byte_slice_mut(buf)?
         };
@@ -382,8 +388,43 @@ impl<'tcx> TransformVisitor<'tcx> {
         {
             Some(expr!("{{ let _ = {io}; }}"))
         } else {
-            Some(expr!("{io}.map_or(-1isize, |n| n as isize)"))
+            let ty = self.tcx.typeck(call.owner).node_type(call);
+            Some(expr!("{io}.map_or(-1{ty}, |n| n as {ty})"))
         }
+    }
+
+    // C sends a partially written record again starting at a byte offset.
+    fn record_suffix(&mut self, buf: &Expr) -> Option<String> {
+        let ExprKind::MethodCall(method) = &unwrap_cast_and_paren(buf).kind else { return None };
+        let [offset] = method.args.as_slice() else { return None };
+        if !matches!(method.seg.ident.as_str(), "offset" | "add") {
+            return None;
+        }
+        let base = unwrap_cast_and_paren(&method.receiver);
+        let receiver = self
+            .ast_to_hir
+            .get_expr(unwrap_paren(&method.receiver).id, self.tcx)?;
+        let source = self.ast_to_hir.get_expr(base.id, self.tcx)?;
+        let typeck = self.tcx.typeck(source.hir_id.owner);
+        let TyKind::RawPtr(byte, _) = typeck.expr_ty(receiver).kind() else { return None };
+        let TyKind::Ref(_, record, _) = typeck.expr_ty(source).kind() else { return None };
+        if (*byte != self.tcx.types.i8 && *byte != self.tcx.types.u8)
+            || !matches!(record.kind(), TyKind::Adt(adt, _) if adt.is_struct())
+            || !self.bytemuck_derives.require_type(
+                self.tcx,
+                &mut self.bytemuck_classifier,
+                *record,
+                utils::bytemuck::BytemuckRequirement::Pod,
+            )
+        {
+            return None;
+        }
+        self.bytemuck = true;
+        Some(format!(
+            "&bytemuck::bytes_of({})[({}) as usize..]",
+            pprust::expr_to_string(base),
+            pprust::expr_to_string(offset)
+        ))
     }
 
     fn discard_output(&self, arg: &Expr, edits: &mut SocketEdits) -> Option<()> {

@@ -693,6 +693,25 @@ impl TransformVisitor<'_> {
                 ));
             }
             "isatty" | "read" | "write" | "ioctl" => return self.descriptor_call(name, args),
+            "send" | "recv" => {
+                let stream = self.descriptor_borrow(args.first()?, "std::net::TcpStream")?;
+                let call = self.ast_to_hir.get_expr(id, self.tcx)?;
+                return self.stream_io(call.hir_id, &stream, name, args);
+            }
+            "sleep" => {
+                let [seconds] = args else { return None };
+                let call = self.ast_to_hir.get_expr(id, self.tcx)?;
+                let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id) else {
+                    return None;
+                };
+                if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
+                    return None;
+                }
+                return Some(expr!(
+                    "::std::thread::sleep(::std::time::Duration::from_secs(({}) as u64))",
+                    pprust::expr_to_string(seconds)
+                ));
+            }
             "strtod" | "strtol" | "strtoul" => {
                 let num = self
                     .ast_to_hir

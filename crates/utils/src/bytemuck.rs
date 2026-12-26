@@ -403,10 +403,30 @@ pub struct BytemuckDeriveVisitor<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> BytemuckDeriveVisitor<'a, 'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>, ast_to_hir: &'a AstToHir, plan: BytemuckDerivePlan) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, ast_to_hir: &'a AstToHir, mut plan: BytemuckDerivePlan) -> Self {
+        // Earlier passes may already have expanded a derive for the same type.
+        for (&trait_id, impls) in tcx.all_local_trait_impls(()) {
+            if tcx.crate_name(trait_id.krate).as_str() != "bytemuck" {
+                continue;
+            }
+            let name = tcx.item_name(trait_id);
+            for &id in impls {
+                if let TyKind::Adt(adt, _) = tcx.type_of(id).instantiate_identity().kind()
+                    && let Some(did) = adt.did().as_local()
+                    && let Some(derives) = plan.per_type.get_mut(&did)
+                {
+                    // Pod also supplies Zeroable, NoUninit and AnyBitPattern.
+                    derives.retain(|d| {
+                        name.as_str() != "Pod"
+                            && d.path().rsplit("::").next() != Some(name.as_str())
+                    });
+                }
+            }
+        }
         let derives_by_type = plan
             .per_type
             .into_iter()
+            .filter(|(_, derives)| !derives.is_empty())
             .map(|(local_def_id, derives)| {
                 let mut derives = derives.into_iter().collect::<Vec<_>>();
                 derives.sort();

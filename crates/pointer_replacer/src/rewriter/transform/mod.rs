@@ -627,6 +627,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn visit_local(&mut self, local: &mut Local) {
+        if self.literal_string_table(local).is_some() {
+            return;
+        }
         mut_visit::walk_local(self, local);
 
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
@@ -819,6 +822,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         let expr_id = expr.id;
 
         match &mut expr.kind {
+            ExprKind::Index(..)
+                if self
+                    .ast_to_hir
+                    .local_map
+                    .get(&expr_id)
+                    .is_some_and(|id| self.byte_slice_arrays.reads.contains(id)) =>
+            {
+                *expr = utils::expr!("({}).as_ptr() as *const i8", pprust::expr_to_string(expr));
+            }
             ExprKind::Field(base, _) => {
                 let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx) else {
                     return;
@@ -1300,9 +1312,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     panic!("{hir_expr:?}")
                 };
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
-                if let Some((_, raw_mut)) =
-                    unwrap_ptr_from_mir_ty(typeck.expr_ty_adjusted(hir_receiver))
-                {
+                if let ty::RawPtr(_, raw_mut) = typeck.expr_ty_adjusted(hir_receiver).kind() {
                     self.transform_ptr(
                         receiver,
                         hir_receiver,
@@ -7587,6 +7597,24 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let borrow = if target_mut { "&mut" } else { "&" };
             return Some(utils::expr!(
                 "{borrow} *({})",
+                pprust::expr_to_string(&call.receiver)
+            ));
+        }
+        // A returned vector lives through the consuming call. Borrow it
+        // once to keep its actual length.
+        if matches!(receiver_ty.kind(), ty::Adt(adt, _) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()))
+            && matches!(
+                hir_receiver.kind,
+                hir::ExprKind::Call(..) | hir::ExprKind::MethodCall(..)
+            )
+            && matches!(
+                parent_expr(self.tcx, hir_e.hir_id).map(|e| e.kind),
+                Some(hir::ExprKind::Call(..))
+            )
+        {
+            let borrow = if target_mut { "&mut" } else { "&" };
+            return Some(utils::expr!(
+                "{borrow} ({})[..]",
                 pprust::expr_to_string(&call.receiver)
             ));
         }

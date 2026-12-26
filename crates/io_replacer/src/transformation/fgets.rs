@@ -14,6 +14,7 @@ impl TransformVisitor<'_, '_, '_> {
         s: &Expr,
         n: &Expr,
         ic: IndicatorCheck<'_>,
+        as_mut: bool,
     ) -> Expr {
         let reader = stream.borrow_for(StreamTrait::BufRead);
         let n = pprust::expr_to_string(n);
@@ -53,11 +54,16 @@ impl TransformVisitor<'_, '_, '_> {
             })",
         );
         let result = pprust::expr_to_string(&result);
+        let convert = if as_mut {
+            "and_then(|s| s.first_mut())"
+        } else {
+            "map_or(std::ptr::null_mut(), |s| s.as_mut_ptr())"
+        };
         expr!(
             "{{
             let ___len = ({n}).max(0) as usize;
             {setup}
-            ({result}).map_or(std::ptr::null_mut(), |s| s.as_mut_ptr())
+            ({result}).{convert}
         }}"
         )
     }

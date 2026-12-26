@@ -1376,6 +1376,49 @@ pub fn main() {
 }
 
 #[test]
+fn indexed_string_literals_must_be_read_only() {
+    let code = r#"
+extern "C" { fn puts(s: *const i8) -> i32; }
+unsafe fn show(i: usize) {
+    let mut table: [*mut i8; 2] = [b"x\0" as *const u8 as *mut i8, b"ab\0" as *const u8 as *mut i8];
+    puts(table[i]);
+}
+"#;
+    run_test(code, &["table: [&[u8]; 2]", ".as_ptr()"], &["*mut i8"]);
+    run_test(
+        &code.replace("puts(table[i]);", "table[i] = std::ptr::null_mut();"),
+        &["table: [*mut i8; 2]"],
+        &["table: [&[u8]"],
+    );
+}
+
+#[test]
+fn borrow_a_vector_returned_directly_to_a_slice_argument() {
+    run_test(
+        r#"
+fn bytes(n: i8) -> Vec<i8> { Vec::from([n, 0]) }
+unsafe fn second(s: *mut i8) -> i8 { *s.offset(1) }
+unsafe fn f(n: i8) -> i8 { second(bytes(n).as_mut_ptr()) }
+"#,
+        &["s: &[i8]", "bytes(n)"],
+        &["from_raw_parts", "as_mut_ptr()"],
+    );
+}
+
+#[test]
+fn add_on_an_autoborrowed_value_is_not_pointer_arithmetic() {
+    run_test(
+        r#"
+struct Counter(usize);
+impl Counter { fn add(&mut self, n: usize) { self.0 += n; } }
+fn bump(mut counter: Counter) { counter.add(2); }
+"#,
+        &["counter.add(2)"],
+        &["as_mut_ptr()"],
+    );
+}
+
+#[test]
 fn read_only_argument_array_borrows_nul_terminated_byte_slices() {
     let code = argument_array_program(
         r#"

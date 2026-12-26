@@ -465,6 +465,17 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
         let bytes = if matches!(&base.kind, ExprKind::Lit(lit) if lit.kind == rustc_ast::token::LitKind::ByteStr)
         {
             pprust::expr_to_string(base)
+        } else if let ExprKind::Call(callee, args) = &base.kind
+            && let [code] = args.as_slice()
+            && let Some(HirLoc::Global(id)) = self.hir.bound_span_to_loc.get(&callee.span)
+            && self.tcx.is_foreign_item(id.to_def_id())
+            && self.tcx.item_name(id.to_def_id()).as_str() == "strerror"
+        {
+            format!(
+                r#"::std::ffi::CString::new(::std::io::Error::from_raw_os_error({}).to_string()
+                    .split(" (os error ").next().unwrap()).unwrap().as_bytes_with_nul()"#,
+                pprust::expr_to_string(code)
+            )
         } else {
             let (slice, ty) = self.byte_slice_from_as_ptr(e)?;
             if ty == self.tcx.types.i8 {
@@ -804,6 +815,11 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
     }
 
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let StmtKind::Semi(call) = &stmt.kind
+            && self.hir.unbuffered_outputs.contains(&call.span)
+        {
+            return smallvec![];
+        }
         if let StmtKind::Let(local) = &stmt.kind
             && let Some(ty) = &local.ty
             && let TyKind::Path(_, path) = &ty.kind
@@ -869,6 +885,23 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
             self.unsupported.insert(f.span, loc);
         }
 
+        // The pointer pass can already have requested a nullable reference.
+        // Keep the borrow returned by fgets in that case.
+        let mut fgets_as_mut = false;
+        if let ExprKind::MethodCall(method) = &expr.kind
+            && method.seg.ident.as_str() == "as_mut"
+            && method.args.is_empty()
+            && let receiver = utils::ast::unwrap_paren(&method.receiver)
+            && let ExprKind::Call(callee, args) = &receiver.kind
+            && let [_, _, stream] = args.as_slice()
+            && let Some(HirLoc::Global(id)) = self.hir.bound_span_to_loc.get(&callee.span)
+            && self.tcx.is_foreign_item(id.to_def_id())
+            && self.tcx.item_name(id.to_def_id()).as_str() == "fgets"
+            && !self.is_unsupported(stream)
+        {
+            *expr = receiver.clone();
+            fgets_as_mut = true;
+        }
         mut_visit::walk_expr(self, expr);
 
         if let Some(loc) = self.loc_if_unsupported(expr) {
@@ -903,6 +936,18 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                     if self.hir.native_variadic.contains(&expr_span) {
                         return;
                     }
+                    // Rust stderr is unbuffered. For a program requesting
+                    // unbuffered stdout, flush even a prompt with no newline.
+                    let flush_stdout = self.hir.flush_stdout
+                        && match name {
+                            "printf" | "putchar" | "puts" => true,
+                            "fprintf" | "fputc" | "putc" | "fputs" | "fwrite" => self
+                                .hir
+                                .callee_span_to_stream_name
+                                .get(&callee.span)
+                                .is_some_and(|stream| stream.as_str() == "stdout"),
+                            _ => false,
+                        };
                     match name {
                         "fopen" => {
                             let new_expr = self.transform_fopen(&args[0], &args[1]);
@@ -1011,7 +1056,8 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let ty = self.bound_expr_pot(&args[2]).unwrap().ty;
                             let stream = TypedExpr::new(&args[2], ty);
                             let ic = self.indicator_check(&args[2]);
-                            let new_expr = self.transform_fgets(&stream, &args[0], &args[1], ic);
+                            let new_expr =
+                                self.transform_fgets(&stream, &args[0], &args[1], ic, fgets_as_mut);
                             self.replace_expr(expr, new_expr);
                         }
                         "fread" => {
@@ -1540,6 +1586,19 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                                 self.replace_expr(expr, new_expr);
                             }
                         }
+                    }
+                    if flush_stdout {
+                        let io = pprust::expr_to_string(expr);
+                        self.replace_expr(
+                            expr,
+                            expr!(
+                                "{{
+                            let ___result = {io};
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            ___result
+                        }}"
+                            ),
+                        );
                     }
                 } else if let ExprKind::MethodCall(box call) = &callee.kind {
                     if call.seg.ident.as_str() != "unwrap" {

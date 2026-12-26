@@ -659,6 +659,49 @@ unsafe fn f(mut stream: *mut FILE) {
 }
 
 #[test]
+fn unbuffered_standard_outputs_flush_prompts_before_blocking_reads() {
+    let code = r#"
+const _IONBF: i32 = 2;
+unsafe fn prompt() -> i32 {
+    setvbuf(stdout, std::ptr::null_mut(), _IONBF, 0);
+    setvbuf(stderr, std::ptr::null_mut(), _IONBF, 0);
+    putchar(62);
+    getchar()
+}
+"#;
+    run_test(code, &["fputc", "Write::flush", "fgetc"], &["setvbuf("]);
+    run_test(
+        &code.replace("_IONBF", "_IOLBF"),
+        &["setvbuf(stdout", "setvbuf(stderr"],
+        &["Write::flush"],
+    );
+}
+
+#[test]
+fn fgets_borrows_the_first_byte_for_a_nullable_result() {
+    run_test(
+        r#"unsafe fn read(buf: &mut [i8]) -> bool {
+            let first: Option<&mut i8> = (fgets(buf.as_mut_ptr(), 8, stdin)).as_mut();
+            first.is_some()
+        }"#,
+        &["::proctor_libc::fgets", "first_mut()"],
+        &["null_mut", ".as_mut()", "as_mut_ptr()"],
+    );
+}
+
+#[test]
+fn format_os_error_as_a_nul_terminated_string() {
+    run_test(
+        r#"extern "C" { fn strerror(code: i32) -> *mut i8; }
+        unsafe fn print(code: i32) {
+            fprintf(stderr, b"%d %s\n\0" as *const u8 as *const i8, code, strerror(code));
+        }"#,
+        &["from_raw_os_error(code)", "as_bytes_with_nul"],
+        &["from_ptr", "strerror(code)"],
+    );
+}
+
+#[test]
 fn test_fgets_stdin() {
     run_test(
         "

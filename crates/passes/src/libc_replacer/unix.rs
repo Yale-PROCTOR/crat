@@ -1,8 +1,8 @@
 use super::*;
 
 impl TransformVisitor<'_> {
-    // Recover the existing File, without taking ownership of a raw descriptor.
-    fn file_borrow(&self, fd: &Expr) -> Option<String> {
+    // Borrow the original owner without taking ownership of a raw descriptor.
+    pub(super) fn descriptor_borrow(&self, fd: &Expr, expected: &str) -> Option<String> {
         let ExprKind::MethodCall(call) = &unwrap_paren(fd).kind else { return None };
         if call.seg.ident.as_str() != "as_raw_fd" || !call.args.is_empty() {
             return None;
@@ -12,11 +12,11 @@ impl TransformVisitor<'_> {
             .get_expr(unwrap_paren(&call.receiver).id, self.tcx)?;
         let ty = self.tcx.typeck(receiver.hir_id.owner).expr_ty(receiver);
         let TyKind::Adt(adt, _) = ty.peel_refs().kind() else { return None };
-        if self.tcx.def_path_str(adt.did()) != "std::fs::File" {
+        if self.tcx.def_path_str(adt.did()) != expected {
             return None;
         }
         let receiver = pprust::expr_to_string(&call.receiver);
-        Some(format!("&({receiver}) as &::std::fs::File"))
+        Some(format!("&({receiver}) as &::{expected}"))
     }
 
     pub(super) fn descriptor_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
@@ -27,13 +27,13 @@ impl TransformVisitor<'_> {
                 Some(0) => "&::std::io::stdin()".to_owned(),
                 Some(1) => "&::std::io::stdout()".to_owned(),
                 Some(2) => "&::std::io::stderr()".to_owned(),
-                _ => self.file_borrow(fd)?,
+                _ => self.descriptor_borrow(fd, "std::fs::File")?,
             };
             return Some(expr!(
                 "(::std::io::IsTerminal::is_terminal({stream}) as i32)"
             ));
         }
-        let file = self.file_borrow(fd)?;
+        let file = self.descriptor_borrow(fd, "std::fs::File")?;
         if let ("ioctl", [request, dst]) = (name, rest) {
             return self.window_size(&file, request, dst);
         }

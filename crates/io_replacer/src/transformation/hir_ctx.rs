@@ -38,6 +38,8 @@ impl HirLoc {
 #[derive(Debug, Default)]
 pub(super) struct HirCtx {
     pub(super) uses_stdout: bool,
+    pub(super) unbuffered_outputs: FxHashSet<Span>,
+    pub(super) flush_stdout: bool,
     pub(super) native_variadic: FxHashSet<Span>,
     pub(super) printf_formats: FxHashMap<Span, super::fprintf::PrintfFormat>,
     pub(super) scans: FxHashMap<Span, Scan>,
@@ -302,6 +304,25 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         }
                     }
                     let name = api_list::normalize_api_name(name.as_str());
+                    if name == "setvbuf"
+                        && matches!(path.res, Res::Def(DefKind::Fn, id) if self.tcx.is_foreign_item(id))
+                        && !self.ctx.retval_used_spans.contains(&expr.span)
+                        && let [stream, buffer, mode, len] = args
+                        && let hir::ExprKind::Path(QPath::Resolved(_, output)) = stream.kind
+                        && let Res::Def(DefKind::Static { .. }, id) = output.res
+                        && self.tcx.is_foreign_item(id)
+                        && let output = self.tcx.item_name(id)
+                        && matches!(output.as_str(), "stdout" | "stderr")
+                        && let hir::ExprKind::Path(QPath::Resolved(_, mode)) = mode.kind
+                        && matches!(mode.res, Res::Def(DefKind::Const, id) if self.tcx.item_name(id).as_str() == "_IONBF")
+                        && let hir::ExprKind::Call(null, []) = buffer.kind
+                        && let hir::ExprKind::Path(QPath::Resolved(_, null)) = null.kind
+                        && matches!(null.res, Res::Def(DefKind::Fn, id) if !id.is_local() && self.tcx.item_name(id).as_str() == "null_mut")
+                        && matches!(len.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, rustc_ast::LitKind::Int(n, _) if n.0 == 0))
+                    {
+                        self.ctx.unbuffered_outputs.insert(expr.span);
+                        self.ctx.flush_stdout |= output.as_str() == "stdout";
+                    }
                     if let Res::Def(DefKind::Fn, id) = path.res
                         && let Some(symbol) = utils::ir::def_id_to_symbol(id, self.tcx)
                     {

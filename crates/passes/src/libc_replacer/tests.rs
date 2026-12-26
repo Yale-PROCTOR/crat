@@ -23,6 +23,56 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) -> super::Transfor
 }
 
 #[test]
+fn tcp_stream_descriptor_uses_the_original_integer_and_record_buffers() {
+    let code = r#"
+use std::os::fd::AsRawFd;
+use std::net::TcpStream;
+use std::ffi::c_void;
+extern "C" {
+    fn send(fd: i32, p: *const c_void, n: usize, flags: i32) -> i64;
+    fn recv(fd: i32, p: *mut c_void, n: usize, flags: i32) -> i64;
+}
+#[repr(C)]
+struct Record { len: i32, data: [i8; 4] }
+impl Copy for Record {}
+impl Clone for Record { fn clone(&self) -> Self { *self } }
+unsafe fn exchange(s: &TcpStream, r: &Record, n: usize) -> i64 {
+    let mut size = 0i32;
+    if recv(s.as_raw_fd(), &raw mut size as *mut _, 4, 0) != 4 { return -1; }
+    send(s.as_raw_fd(), (r as *const Record as *const i8).offset(n as isize) as *const _, 8 - n, 0)
+}
+"#;
+    run_test(
+        code,
+        &[
+            "Read::read",
+            "Write::write",
+            "bytes_of_mut",
+            "bytes_of(r)",
+            "map_or(-1i64",
+        ],
+        &["s.as_raw_fd()", "from_raw_parts", ".offset("],
+    );
+    run_test(
+        &code.replace(
+            "impl Copy for Record",
+            "unsafe impl bytemuck::Zeroable for Record {}
+            unsafe impl bytemuck::Pod for Record {}
+            impl Copy for Record",
+        ),
+        &["bytes_of(r)", "impl bytemuck::Pod for Record"],
+        &["derive(bytemuck"],
+    );
+    run_test(
+        &code
+            .replace("*const i8", "*const i32")
+            .replace("4, 0)", "4, 1)"),
+        &["send(s.as_raw_fd()", "recv(s.as_raw_fd()"],
+        &["Write::write", "Read::read"],
+    );
+}
+
+#[test]
 fn file_io_preserves_counts_and_terminal_queries() {
     let result = run_test(
         r#"
@@ -963,8 +1013,23 @@ pub unsafe fn parse(s: &[i8]) -> bool {
     );
     run_test(
         &input.replace("if *tail == 0", "if tail == s.as_ptr().cast_mut()"),
-        &["*___end", "*tail"],
-        &["tail: i8"],
+        &["tail = ___rest.as_ptr().cast_mut()", "*tail"],
+        &["tail: i8", "*___end"],
+    );
+}
+
+#[test]
+fn sleep_keeps_calls_that_observe_the_remaining_seconds() {
+    run_test(
+        r#"
+extern "C" { fn sleep(seconds: u32) -> u32; }
+unsafe fn pause(n: u32) -> u32 {
+    sleep(n);
+    sleep(n + 1)
+}
+"#,
+        &["thread::sleep", "Duration::from_secs", "sleep(n + 1)"],
+        &["sleep(n);"],
     );
 }
 

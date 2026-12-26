@@ -208,6 +208,42 @@ impl ByteSliceArrays {
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // A literal table needs no pointer storage if its only uses pass
+    // indexed entries as read-only strings.
+    pub(super) fn literal_string_table(&mut self, local: &mut Local) -> Option<()> {
+        let LocalKind::Init(init) = &mut local.kind else { return None };
+        let ExprKind::Array(values) = &mut init.kind else { return None };
+        let tcx = self.tcx;
+        let stmt = self.ast_to_hir.get_let_stmt(local.id, tcx)?;
+        let hir::PatKind::Binding(_, id, _, None) = stmt.pat.kind else { return None };
+        let ty::Array(elem, _) = tcx.typeck(id.owner).node_type(id).kind() else { return None };
+        if !matches!(elem.kind(), ty::RawPtr(inner, _) if *inner == tcx.types.i8)
+            || values.is_empty()
+            || !values.iter().all(|value| {
+                matches!(&unwrap_cast_and_paren(value).kind,
+                ExprKind::Lit(lit) if lit.kind == token::LitKind::ByteStr)
+            })
+        {
+            return None;
+        }
+        let mut reads = Vec::new();
+        for path in path_uses(tcx, Res::Local(id)) {
+            let read = parent_expr(tcx, path)?;
+            let hir::ExprKind::Index(base, ..) = read.kind else { return None };
+            if base.hir_id != path {
+                return None;
+            }
+            string_read(tcx, read.hir_id)?;
+            reads.push(read.hir_id);
+        }
+        self.byte_slice_arrays.reads.extend(reads);
+        local.ty = Some(P(utils::ty!("[&[u8]; {}]", values.len())));
+        for value in values {
+            **value = unwrap_cast_and_paren(value).clone();
+        }
+        Some(())
+    }
+
     pub(super) fn infer_byte_slice_arrays(&mut self, program: &RustProgram<'tcx>) {
         for &did in &program.functions {
             if self.tcx.item_name(did.to_def_id()).as_str() == "main" {
