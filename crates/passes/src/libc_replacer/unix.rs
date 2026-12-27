@@ -141,10 +141,45 @@ impl TransformVisitor<'_> {
             Some(0) => Some("&::std::io::stdin()".to_owned()),
             Some(1) => Some("&::std::io::stdout()".to_owned()),
             Some(2) => Some("&::std::io::stderr()".to_owned()),
-            _ => self
-                .descriptor_borrow(fd, "std::fs::File")
-                .or_else(|| self.descriptor_borrow(fd, "std::os::fd::BorrowedFd")),
+            _ => [
+                "std::fs::File",
+                "std::os::fd::BorrowedFd",
+                "std::process::ChildStdin",
+                "std::process::ChildStdout",
+                "std::process::ChildStderr",
+            ]
+            .into_iter()
+            .find_map(|ty| self.descriptor_borrow(fd, ty)),
         }
+    }
+
+    pub(super) fn io_bytes(&mut self, buf: &Expr, mutable: bool) -> Option<String> {
+        let ExprKind::AddrOf(_, m, value) = &utils::ast::unwrap_cast_and_paren(buf).kind else {
+            return if mutable {
+                self.c_byte_slice_mut(buf)
+            } else {
+                self.c_byte_slice(buf)
+            };
+        };
+        let hir = self.ast_to_hir.get_expr(unwrap_paren(value).id, self.tcx)?;
+        let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
+        if !ty.is_integral() {
+            return if mutable {
+                self.c_byte_slice_mut(buf)
+            } else {
+                self.c_byte_slice(buf)
+            };
+        }
+        if mutable && !m.is_mut() {
+            return None;
+        }
+        let value = pprust::expr_to_string(value);
+        self.bytemuck = true;
+        Some(if mutable {
+            format!("bytemuck::bytes_of_mut(&mut ({value}))")
+        } else {
+            format!("bytemuck::bytes_of(&({value}))")
+        })
     }
 
     pub(super) fn descriptor_call(
@@ -169,11 +204,11 @@ impl TransformVisitor<'_> {
         let (op, bytes) = match name {
             "read" => (
                 "Read::read",
-                format!("&mut ({})[..___len]", self.c_byte_slice_mut(buf)?),
+                format!("&mut ({})[..___len]", self.io_bytes(buf, true)?),
             ),
             "write" => (
                 "Write::write",
-                format!("&({})[..___len]", self.c_byte_slice(buf)?),
+                format!("&({})[..___len]", self.io_bytes(buf, false)?),
             ),
             _ => return None,
         };
@@ -771,6 +806,51 @@ fn lookup(
     Some((ty, expr!("::nix::unistd::{ty}::{lookup}.unwrap_or(None)")))
 }
 
+// nix owns the group list. Keep the caller's count-and-retry protocol,
+// including the required length returned on insufficient space.
+fn account_groups(tcx: TyCtxt<'_>, user: &str, field: HirId) -> Option<(HirId, Expr)> {
+    let call = parent_expr(tcx, field)?;
+    let hir::ExprKind::Call(_, [name, gid, ptr, count]) = call.kind else { return None };
+    if name.hir_id != field || foreign_name(tcx, call)?.as_str() != "getgrouplist" {
+        return None;
+    }
+    let hir::ExprKind::MethodCall(method, dest, [], _) = ptr.kind else { return None };
+    let hir::ExprKind::AddrOf(_, Mutability::Mut, count) = count.kind else { return None };
+    let types = tcx.typeck(field.owner);
+    if dest.span.from_expansion()
+        || method.ident.as_str() != "as_mut_ptr"
+        || !matches!(types.expr_ty(dest).peel_refs().kind(), TyKind::Slice(t) | TyKind::Array(t, _) if *t == tcx.types.u32)
+        || types.expr_ty(count) != tcx.types.i32
+        || types.expr_ty(gid) != tcx.types.u32
+    {
+        return None;
+    }
+    let gid = tcx.hir_name(local_id(gid)?);
+    let count = tcx.hir_name(local_id(count)?);
+    let dest = tcx.sess.source_map().span_to_snippet(dest.span).ok()?;
+    Some((
+        call.hir_id,
+        expr!(
+            "{{
+                let ___user = ::std::ffi::CString::new({user}.name.as_bytes()).unwrap();
+                let ___gid = ::nix::unistd::Gid::from_raw({gid});
+                let ___out = &mut ({dest})[..];
+                match ::nix::unistd::getgrouplist(&___user, ___gid) {{
+                    Ok(___groups) => {{
+                        let ___cap = ({count} as usize).min(___out.len());
+                        {count} = ___groups.len() as i32;
+                        for (slot, id) in ___out[..___cap].iter_mut().zip(___groups) {{
+                            *slot = id.as_raw();
+                        }}
+                        if {count} as usize > ___cap {{ -1 }} else {{ {count} }}
+                    }}
+                    Err(error) => {{ error.set(); -1 }}
+                }}
+            }}"
+        ),
+    ))
+}
+
 impl TransformVisitor<'_> {
     // Replace an optional borrow of libc's shared account record with an
     // owned lookup result only if every field use can follow that change.
@@ -845,6 +925,7 @@ impl TransformVisitor<'_> {
                         expr!("::std::ffi::CString::new({bytes}).unwrap().as_c_str()"),
                     ));
                 }
+                ("User", "pw_name") => replacements.push(account_groups(tcx, &base, id)?),
                 ("User", "pw_dir") if env.is_none() => env = Some(directory_env(tcx, id, account)?),
                 _ => return None,
             }
@@ -872,6 +953,21 @@ impl TransformVisitor<'_> {
                 format!("::nix::unistd::{name}(::nix::unistd::{ty}::from_raw({value}))")
             }
             ("setgroups", [count, groups]) => {
+                if let Some((array, elem)) =
+                    utils::ir::array_of_as_ptr(groups, &self.ast_to_hir, self.tcx)
+                    && elem == self.tcx.types.u32
+                {
+                    let count = pprust::expr_to_string(count);
+                    let array = pprust::expr_to_string(array);
+                    return Some(expr!(
+                        "{{
+                            let ___count = {count};
+                            let ___ids = ({array})[..___count].iter().copied()
+                                .map(::nix::unistd::Gid::from_raw).collect::<Vec<_>>();
+                            ::nix::unistd::setgroups(&___ids).map_or(-1i32, |_| 0i32)
+                        }}"
+                    ));
+                }
                 let count = self.ast_to_hir.get_expr(count.id, self.tcx)?;
                 let groups = self.ast_to_hir.get_expr(groups.id, self.tcx)?;
                 let gids = match (count.kind, groups.kind) {

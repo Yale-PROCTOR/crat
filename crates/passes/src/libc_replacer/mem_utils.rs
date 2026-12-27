@@ -1,6 +1,10 @@
 use rustc_ast::{ptr::P, *};
 use rustc_ast_pretty::pprust;
-use rustc_hir::def_id::LocalDefId;
+use rustc_hir::{
+    self as hir,
+    def::{DefKind, Res},
+    def_id::LocalDefId,
+};
 use rustc_middle::ty;
 use rustc_span::{Symbol, sym};
 use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
@@ -93,13 +97,35 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     pub fn transform_memmove(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
-        if self.current_fn_has_raw_deref {
-            return None;
-        }
-
         let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
         let ptr2 = self.array_of_ptr_or_offset(s2, false)?;
         let hir_n = self.ast_to_hir.get_expr(n.id, self.tcx)?;
+        // The two views are never borrowed simultaneously. An unrelated
+        // raw access elsewhere in this function does not affect this copy.
+        if ptr1.ty == ptr2.ty
+            && ptr1.ty.is_numeric()
+            && let Some((dst, to)) = ptr1.copy_range()
+            && let Some((src, from)) = ptr2.copy_range()
+            && let Some(place) = self.copy_place(dst)
+            && self.copy_place(src).as_ref() == Some(&place)
+            && let Some(count) = if is_i8_or_u8(ptr1.ty, self.tcx) {
+                Some(pprust::expr_to_string(n))
+            } else {
+                self.get_len_from_size(n, ptr1.ty, hir_n.hir_id.owner.def_id)
+                    .map(|len| pprust::expr_to_string(&len))
+            }
+        {
+            let dst = pprust::expr_to_string(dst);
+            return Some(utils::expr!(
+                "{{
+                let (___dst, ___src, ___len) = ({to}, {from}, ({count}) as usize);
+                ({dst}).copy_within(___src..___src + ___len, ___dst);
+            }}"
+            ));
+        }
+        if self.current_fn_has_raw_deref {
+            return None;
+        }
         if ptr1.ty == ptr2.ty
             && ptr1.ty.is_numeric()
             && let Some(len_expr) = self.get_len_from_size(n, ptr1.ty, hir_n.hir_id.owner.def_id)
@@ -332,6 +358,43 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         }
     }
 
+    // An explicit (*s).field and an auto-dereferenced s.field denote the
+    // same place for references and boxes. Other Deref impls can run code.
+    fn copy_place(&self, base: &Expr) -> Option<(Res, Vec<Symbol>)> {
+        let mut expr = self.ast_to_hir.get_expr(base.id, self.tcx)?;
+        let typeck = self.tcx.typeck(expr.hir_id.owner);
+        let mut fields = Vec::new();
+        loop {
+            match expr.kind {
+                hir::ExprKind::Field(owner, name) => {
+                    if typeck
+                        .expr_adjustments(owner)
+                        .iter()
+                        .any(|adj| !matches!(adj.kind, ty::adjustment::Adjust::Deref(None)))
+                    {
+                        return None;
+                    }
+                    fields.push(name.name);
+                    expr = owner;
+                }
+                hir::ExprKind::Unary(hir::UnOp::Deref, inner)
+                    if typeck.expr_ty(inner).is_ref() || typeck.expr_ty(inner).is_box() =>
+                {
+                    expr = inner
+                }
+                hir::ExprKind::Path(hir::QPath::Resolved(_, path))
+                    if matches!(
+                        path.res,
+                        Res::Local(_) | Res::Def(DefKind::Static { .. }, _)
+                    ) =>
+                {
+                    return Some((path.res, fields));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn array_of_ptr_or_offset<'e>(
         &self,
         expr: &'e Expr,
@@ -352,6 +415,9 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             expr
         };
         if let Some((array, ty)) = utils::ir::array_of_as_ptr(expr, &self.ast_to_hir, self.tcx) {
+            if mutable && shared_address(expr) {
+                return None;
+            }
             let hir = self.ast_to_hir.get_expr(array.id, self.tcx)?;
             return Some(ArrayPtr {
                 array,
@@ -376,11 +442,21 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 offset: None,
             });
         }
-        if call.seg.ident.name == sym::offset
+        if matches!(call.seg.ident.as_str(), "offset" | "add")
             && call.args.len() == 1
             && let Some((array, ty)) =
                 utils::ir::array_of_as_ptr(&call.receiver, &self.ast_to_hir, self.tcx)
         {
+            // An intervening cast can change the unit of arithmetic. The
+            // slice index is valid only in the original element units.
+            let ptr = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)?;
+            let ty::RawPtr(element, _) = self.tcx.typeck(ptr.hir_id.owner).expr_ty(ptr).kind()
+            else {
+                return None;
+            };
+            if *element != ty || (mutable && shared_address(&call.receiver)) {
+                return None;
+            }
             Some(ArrayPtr {
                 array,
                 ty,
@@ -392,6 +468,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             None
         }
     }
+}
+
+fn shared_address(expr: &Expr) -> bool {
+    matches!(&unwrap_cast_and_paren(expr).kind,ExprKind::MethodCall(c) if c.seg.ident.as_str()=="as_ptr")
 }
 
 fn addr_of_pointee(expr: &Expr) -> Option<&Expr> {
@@ -437,6 +517,41 @@ impl ArrayPtr<'_, '_> {
             "bytemuck::cast_slice::<_, u8>"
         };
         format!("{cast}({slice})")
+    }
+
+    // Recover the base place and element position from either form of
+    // pointer arithmetic emitted by pointer. Only repeatable places can
+    // identify a common allocation without evaluating a receiver twice.
+    fn copy_range(&self) -> Option<(&Expr, String)> {
+        if self.cursor_slice.is_some() {
+            return None;
+        }
+        let mut base = utils::ast::unwrap_paren(self.array);
+        let mut offset = self.offset;
+        loop {
+            match &base.kind {
+                ExprKind::AddrOf(BorrowKind::Ref, _, value) => {
+                    base = utils::ast::unwrap_paren(value)
+                }
+                ExprKind::Index(array, index, _) => {
+                    let ExprKind::Range(start, None, _) = &utils::ast::unwrap_paren(index).kind
+                    else {
+                        return None;
+                    };
+                    if start.is_some() && offset.is_some() {
+                        return None;
+                    }
+                    offset = offset.or(start.as_deref());
+                    base = utils::ast::unwrap_paren(array);
+                }
+                _ => break,
+            }
+        }
+        let pos = offset.map_or_else(
+            || "0usize".to_owned(),
+            |i| format!("({}) as usize", pprust::expr_to_string(i)),
+        );
+        Some((base, pos))
     }
 
     fn same_array(&self, other: &Self) -> bool {

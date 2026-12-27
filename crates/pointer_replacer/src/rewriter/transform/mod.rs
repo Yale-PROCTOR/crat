@@ -4889,7 +4889,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         let callee_output = self.forced_local_callee_output_kind(hir_expr);
-        if callee_output.is_some_and(|kind| ptr_kind_supports_box_target(kind, target_kind)) {
+        if callee_output
+            .is_some_and(|kind| kind.optional_variant() == target_kind.optional_variant())
+        {
             return true;
         }
 
@@ -10686,7 +10688,7 @@ fn fn_tail_returns_unsupported_box_binding<'tcx>(
         lhs_inner_ty: ty::Ty<'tcx>,
     ) -> bool {
         if !hir_rhs_supports_box_target(tcx, sig_decs, ptr_kinds, expr, target_kind, lhs_inner_ty)
-            && !hir_rhs_supports_optional_box_return(tcx, sig_decs, ptr_kinds, expr, target_kind)
+            && !hir_rhs_supports_optional_box_return(ptr_kinds, expr, target_kind)
         {
             return true;
         }
@@ -11015,6 +11017,8 @@ fn normalize_owning_call_result_bindings(
         sig_decs: &'a SigDecisions,
         ptr_kinds: &'a mut FxHashMap<HirId, PtrKind>,
         forced_raw_bindings: &'a FxHashSet<HirId>,
+        results: FxHashSet<HirId>,
+        nullable: FxHashSet<HirId>,
     }
 
     impl<'tcx> OwningCallResultVisitor<'_, 'tcx> {
@@ -11022,13 +11026,18 @@ fn normalize_owning_call_result_bindings(
             if self.forced_raw_bindings.contains(&hir_id) {
                 return;
             }
-            let Some(output_kind) =
-                hir_callee_output_kind(self.tcx, self.sig_decs, self.ptr_kinds, rhs)
-            else {
-                return;
-            };
-            if output_kind.is_owning_box_like() {
-                self.ptr_kinds.insert(hir_id, output_kind);
+            if let Some(kind) = hir_callee_output_kind(self.tcx, self.sig_decs, self.ptr_kinds, rhs)
+                && kind.is_owning_box_like()
+            {
+                self.ptr_kinds.insert(hir_id, kind);
+                self.results.insert(hir_id);
+                if kind.is_optional() {
+                    self.nullable.insert(hir_id);
+                }
+            } else if self.tcx.typeck(hir_id.owner).node_type(hir_id).is_raw_ptr()
+                && hir_is_null_like_ptr_arg(self.tcx, rhs)
+            {
+                self.nullable.insert(hir_id);
             }
         }
     }
@@ -11072,8 +11081,16 @@ fn normalize_owning_call_result_bindings(
             sig_decs,
             ptr_kinds,
             forced_raw_bindings,
+            results: FxHashSet::default(),
+            nullable: FxHashSet::default(),
         };
         visitor.visit_body(body);
+        // A non-null return does not rule out a null assignment on
+        // another branch. Join the receiver's nullability across writes.
+        for id in visitor.results.intersection(&visitor.nullable) {
+            let kind = ptr_kinds.get_mut(id).unwrap();
+            *kind = kind.optional_variant();
+        }
     }
 }
 
@@ -13439,7 +13456,11 @@ fn hir_is_borrow_only_foreign_buffer_arg(
         "memcpy" | "memmove" => arg_index < 2,
         "memchr" | "memrchr" | "rawmemchr" => arg_index == 0,
         "memset" => arg_index == 0,
-        "strncpy" => arg_index < 2,
+        "strncpy" | "fopen" => arg_index < 2,
+        "getgrouplist" => arg_index == 2,
+        "read" | "write" | "recv" | "send" => arg_index == 1,
+        "fread" | "fwrite" | "fread_unlocked" | "fwrite_unlocked" => arg_index == 0,
+        "setgroups" => arg_index == 1,
         _ => false,
     }
 }
@@ -15686,7 +15707,7 @@ fn hir_rhs_supports_box_target<'tcx>(
 
     if let hir::ExprKind::Call(..) = hir_expr.kind
         && let Some(output_kind) = hir_callee_output_kind(tcx, sig_decs, ptr_kinds, hir_expr)
-        && ptr_kind_supports_box_target(output_kind, target_kind)
+        && output_kind.optional_variant() == target_kind.optional_variant()
     {
         return true;
     }
@@ -15702,24 +15723,19 @@ fn hir_rhs_supports_box_target<'tcx>(
     false
 }
 
+// Fresh results can be wrapped in Some. Doing so for a local alias
+// could move the owner even though a later use still needs it.
 fn ptr_kind_supports_box_target(source_kind: PtrKind, target_kind: PtrKind) -> bool {
     source_kind == target_kind || source_kind == target_kind.optional_variant()
 }
 
 fn hir_rhs_supports_optional_box_return(
-    tcx: TyCtxt<'_>,
-    sig_decs: &SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
     hir_expr: &hir::Expr<'_>,
     target_kind: PtrKind,
 ) -> bool {
     if !matches!(target_kind, PtrKind::OptBox | PtrKind::OptBoxedSlice) {
         return false;
-    }
-    if let hir::ExprKind::Call(..) = hir_expr.kind
-        && let Some(output_kind) = hir_callee_output_kind(tcx, sig_decs, ptr_kinds, hir_expr)
-    {
-        return output_kind.optional_variant() == target_kind;
     }
     if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = hir_expr.kind
         && let Res::Local(hir_id) = path.res

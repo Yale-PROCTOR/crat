@@ -283,6 +283,10 @@ impl MutVisitor for TransformVisitor<'_> {
             *expr = replacement;
             return;
         }
+        if let Some(presence) = self.environment_presence(expr) {
+            *expr = presence;
+            return;
+        }
         mut_visit::walk_expr(self, expr);
 
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
@@ -487,8 +491,14 @@ impl MutVisitor for TransformVisitor<'_> {
                     }
                 }
                 "memmove" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_memmove(arg1, arg2, arg3) {
+                    // A slice copy doesn't return the destination pointer.
+                    if let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+                        && foreign_name(self.tcx, call).is_some()
+                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
+                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
+                        && let [arg1, arg2, arg3] = args.as_slice()
+                        && let Some(e) = self.transform_memmove(arg1, arg2, arg3)
+                    {
                         *expr = e;
                     }
                 }

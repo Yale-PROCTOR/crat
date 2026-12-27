@@ -354,6 +354,67 @@ unsafe fn probe(pid: i32, signal: i32) -> i32 {
 }
 
 #[test]
+fn group_lookups_preserve_the_callers_count_and_capacity() {
+    let input = r#"
+pub struct Account { pw_name: *mut i8 }
+extern "C" {
+    fn getpwuid(id: u32) -> *mut Account;
+    fn getgrouplist(name: *const i8, gid: u32, buf: *mut u32, n: *mut i32) -> i32;
+    fn setgroups(n: usize, buf: *const u32) -> i32;
+}
+pub unsafe fn groups(id: u32, gid: u32, out: &mut [u32], raw: *mut u32) -> i32 {
+    let user: Option<&mut Account> = getpwuid(id).as_mut();
+    let mut n = out.len() as i32;
+    let status = getgrouplist((*user.as_deref().unwrap()).pw_name,
+                              gid, out.as_mut_ptr(), &raw mut n);
+    if status < 0 { return n; }
+    setgroups(n as usize, out.as_ptr())
+}
+"#;
+    run_test(
+        input,
+        &[
+            "::nix::unistd::getgrouplist",
+            "n = ___groups.len()",
+            "___cap",
+            "::nix::unistd::setgroups",
+        ],
+        &[".pw_name", "getpwuid(id).as_mut()"],
+    );
+    run_test(
+        &input.replace("out.as_mut_ptr()", "raw"),
+        &[".pw_name", "getpwuid(id).as_mut()"],
+        &["::nix::unistd::getgrouplist"],
+    );
+}
+
+#[test]
+fn child_pipes_borrow_integer_io_buffers() {
+    run_test(
+        r#"
+use std::os::fd::AsRawFd;
+extern "C"{
+ fn read(fd: i32, buf: *mut u8, n:usize)->isize;
+ fn write(fd: i32, buf: *const u8,n:usize)->isize;
+}
+unsafe fn transfer(input:std::process::ChildStdout,output:std::process::ChildStdin){
+ let mut byte=0u8;
+ if read(input.as_raw_fd(),&raw mut byte,1)>0 {
+   write(output.as_raw_fd(),&raw const byte,1);
+ }
+}
+"#,
+        &[
+            "::nix::unistd::read",
+            "::nix::unistd::write",
+            "bytes_of_mut",
+            "bytes_of(",
+        ],
+        &[".as_raw_fd()"],
+    );
+}
+
+#[test]
 fn borrowed_descriptors_keep_unbuffered_io_and_metadata() {
     let result = run_test(
         r#"
@@ -883,8 +944,7 @@ pub unsafe fn copy_signed(src: &[i8], dst: &mut [i8]) {
         "#,
         &[
             "copy_from_slice",
-            "let ___tmp",
-            ".to_vec()",
+            "copy_within",
             ".fill",
             "(2) as",
             "(6) as usize..",
@@ -892,6 +952,7 @@ pub unsafe fn copy_signed(src: &[i8], dst: &mut [i8]) {
         &[
             "memcpy(dst.as_mut_ptr",
             "memmove(dst.as_mut_ptr",
+            ".to_vec()",
             "memset(dst.as_mut_ptr",
         ],
     );
@@ -2540,5 +2601,97 @@ unsafe fn length(e: *const Entry) -> usize {
 "#,
         &["CStr::from_bytes_until_nul", "&((*e).name)"],
         &[".name)[..]"],
+    );
+}
+
+#[test]
+fn move_within_a_borrowed_box_field_matches_implicit_dereferences() {
+    let code = r#"
+        extern "C" { fn memmove(dst:*mut core::ffi::c_void, src:*const core::ffi::c_void, n:usize) -> *mut core::ffi::c_void; }
+        struct Buffers { left:Box<[u8]>, right:Box<[u8]> }
+        unsafe fn update(s:&mut Buffers,t:&Buffers,i:usize,n:usize) {
+            memmove((&mut (s.left)[..]).as_mut_ptr().cast(), (&*((*s).left))[i..].as_ptr().cast(),n);
+            memmove((&mut (s.left)[..]).as_mut_ptr().cast(), (&*((*s).right))[i..].as_ptr().cast(),n);
+            memmove((&mut (s.left)[..]).as_mut_ptr().cast(), (&*((*t).left))[i..].as_ptr().cast(),n);
+        }
+    "#;
+    let out = run_test(code, &["(s.left).copy_within("], &["memmove(("]);
+    assert_eq!(out.code.matches("copy_within(").count(), 1, "{}", out.code);
+}
+
+#[test]
+fn overlapping_move_uses_one_borrow_despite_unrelated_errno() {
+    let out = run_test(
+        r#"
+        extern "C" {
+            fn memmove(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void;
+            fn __errno_location() -> *mut i32;
+        }
+        unsafe fn shift(a: &mut [u8], i: usize, n: usize) -> i32 {
+            memmove(a.as_mut_ptr().cast(), a.as_ptr().offset(i as isize).cast(), n - i);
+            memmove(a[i..].as_mut_ptr().cast(), a.as_ptr().cast(), n - i);
+            memmove(a.as_mut_ptr() as *mut _, a[i..].as_ptr() as *const _, n - i);
+            memmove((&mut a[..]).as_mut_ptr().cast(), (&a[..])[i..].as_ptr().cast(), n - i);
+            *__errno_location()
+        }
+        unsafe fn typed(a: &mut [u16], n: usize) {
+            memmove(a.as_mut_ptr().add(1).cast(), a.as_ptr().cast(), n.wrapping_mul(core::mem::size_of::<u16>()));
+        }
+        unsafe fn used(a: &mut [u8]) -> *mut core::ffi::c_void {
+            memmove(a.as_mut_ptr().cast(), a.as_ptr().cast(), 1)
+        }
+    "#,
+        &[".copy_within(", "memmove(a.as_mut_ptr()", "last_raw"],
+        &[".to_vec()"],
+    );
+    assert_eq!(out.code.matches(".copy_within(").count(), 5, "{}", out.code);
+}
+
+#[test]
+fn only_null_checks_on_foreign_getenv_are_presence_tests() {
+    let out = run_test(
+        r#"
+        extern "C" {
+            fn getenv(name: *const i8) -> *mut i8;
+            fn secure_getenv(name: *const i8) -> *mut i8;
+        }
+        unsafe fn enabled(key:&[u8]) -> bool {
+            !getenv(b"FLAG\0" as *const u8 as *const i8).is_null()
+                && getenv(key.as_ptr().cast()).is_null()
+                && secure_getenv(key.as_ptr().cast()).is_null()
+        }
+        unsafe fn value(key:&[u8]) -> *mut i8 { getenv(key.as_ptr().cast()) }
+        mod local {
+            fn getenv(_: *const u8) -> *const u8 { std::ptr::null() }
+            fn missing() -> bool { getenv(b"OTHER\0".as_ptr()).is_null() }
+        }
+    "#,
+        &[
+            "env::var_os",
+            "secure_getenv(key",
+            "getenv(key",
+            "getenv(b\"OTHER",
+        ],
+        &["env::var("],
+    );
+    assert_eq!(out.code.matches("env::var_os").count(), 2, "{}", out.code);
+}
+
+#[test]
+fn stay_raw_for_mixed_offset_units_and_cast_away_const() {
+    run_test(
+        r#"
+        extern "C" {
+            fn memmove(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void;
+        }
+        unsafe fn copy_bytes(a:&mut [u16]) {
+            memmove(a.as_mut_ptr().cast(), (a.as_ptr() as *const u8).add(2).cast(), 4);
+        }
+        unsafe fn shared(a:&[u8]) {
+            memmove(a.as_ptr() as *mut _, a.as_ptr().add(1).cast(), 2);
+        }
+    "#,
+        &["memmove(a.as_ptr()", "memmove(a.as_mut_ptr()"],
+        &["copy_within", "copy_from_slice"],
     );
 }

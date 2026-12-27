@@ -6352,6 +6352,8 @@ use std::ffi::c_void;
 extern "C" {
     fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+    fn malloc(n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
 }
 unsafe fn fill(buf: *mut i8, n: usize) -> isize {
     read(0, buf as *mut _, n)
@@ -6367,10 +6369,46 @@ pub unsafe fn run() {
     let output = [1u8; 8];
     forward(input.as_mut_ptr(), 8);
     put(output.as_ptr(), 8);
+    let mut heap = malloc(32) as *mut i8;
+    forward(heap, 32);
+    free(heap as *mut _);
 }
 "#,
-        &["buf: &mut [i8]", "dst: &mut [i8]", "bytes: &[u8]"],
+        &[
+            "buf: &mut [i8]",
+            "dst: &mut [i8]",
+            "bytes: &[u8]",
+            "Box<[i8]>",
+        ],
         &[".first(", ".first_mut(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn group_lookups_borrow_the_resizable_group_list() {
+    run_test(
+        r#"
+extern "C" {
+    fn getgrouplist(name: *const i8, gid: u32, buf: *mut u32, n: *mut i32) -> i32;
+    fn setgroups(n: usize, buf: *const u32) -> i32;
+    fn realloc(p: *mut core::ffi::c_void, bytes: usize) -> *mut core::ffi::c_void;
+}
+pub unsafe fn run(name: *const i8, gid: u32) -> i32 {
+    let mut count = 0;
+    let mut ids: *mut u32 = 0 as *mut u32;
+    while getgrouplist(name, gid, ids, &mut count) < 0 {
+        ids = realloc(ids as *mut core::ffi::c_void, count as usize * 4) as *mut u32;
+    }
+    setgroups(count as usize, ids)
+}
+"#,
+        &[
+            "ids: Option<Box<[u32]>>",
+            "as_deref_mut()",
+            "as_deref()",
+            ".resize(",
+        ],
+        &["realloc(ids", "from_raw_parts"],
     );
 }
 
@@ -16085,5 +16123,84 @@ pub unsafe fn read(src: *const u8) -> u8 {
 "#,
         &["struct Record<'a>", "data: &'a [u8]", "fn fill<'a>"],
         &["from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn nullable_owned_buffer_survives_a_borrowed_file_open() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+    fn fopen(path: *const i8, mode: *const i8) -> *mut core::ffi::c_void;
+    fn fclose(file: *mut core::ffi::c_void) -> i32;
+    fn exit(status: i32) -> !;
+}
+unsafe fn name() -> *mut i8 {
+    let p = malloc(2) as *mut i8;
+    if p.is_null() { exit(-1); }
+    *p.offset(0) = 97;
+    *p.offset(1) = 0;
+    p
+}
+unsafe fn open(path: *const i8) {
+    let file = fopen(path, b"rb\0" as *const u8 as *const i8);
+    if !file.is_null() { fclose(file); }
+}
+unsafe fn save(path: *const i8) {
+    if !path.is_null() { open(path); }
+}
+pub unsafe fn run(to_stdout: bool) {
+    let mut path = std::ptr::null_mut::<i8>();
+    if to_stdout { path = std::ptr::null_mut(); } else { path = name(); }
+    save(path);
+    free(path as *mut core::ffi::c_void);
+}
+"#,
+        &[
+            "fn name() -> Box<[i8]>",
+            "path: Option<Box<[i8]>>",
+            "Some(name())",
+            "drop((path).take())",
+        ],
+        &[
+            "panic!()",
+            "(None).unwrap()",
+            "None.unwrap()",
+            "Box::into_raw",
+            "free(path as",
+        ],
+    );
+}
+
+#[test]
+fn owner_can_be_null_in_the_branch_after_a_non_null_call() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+    fn exit(status: i32) -> !;
+}
+unsafe fn create() -> *mut i32 {
+    let p = malloc(std::mem::size_of::<i32>()) as *mut i32;
+    if p.is_null() { exit(-1); }
+    *p = 1;
+    p
+}
+pub unsafe fn run(flag: bool) {
+    let p: *mut i32;
+    if flag { p = create(); } else { p = 0 as *mut i32; }
+    free(p as *mut core::ffi::c_void);
+}
+"#,
+        &[
+            "fn create() -> Box<i32>",
+            "p: Option<Box<i32>>",
+            "Some(create())",
+            "p = None",
+        ],
+        &["panic!()", "(None).unwrap()", "free(p as"],
     );
 }

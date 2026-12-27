@@ -23,6 +23,63 @@ fn literal_block(block: &Block) -> Option<String> {
 }
 
 impl<'tcx> super::TransformVisitor<'tcx> {
+    pub(super) fn environment_presence(&mut self, expr: &Expr) -> Option<Expr> {
+        let (test, method) = match &expr.kind {
+            ExprKind::Unary(UnOp::Not, test) => (utils::ast::unwrap_paren(test), "is_some"),
+            ExprKind::MethodCall(_) => (expr, "is_none"),
+            _ => return None,
+        };
+        let ExprKind::MethodCall(test) = &test.kind else {
+            return None;
+        };
+        if test.seg.ident.as_str() != "is_null" || !test.args.is_empty() {
+            return None;
+        }
+        let recv = utils::ast::unwrap_paren(&test.receiver);
+        let ExprKind::Call(_, args) = &recv.kind else { return None };
+        let [arg] = args.as_slice() else { return None };
+        let call = self.ast_to_hir.get_expr(recv.id, self.tcx)?;
+        if super::foreign_name(self.tcx, call)?.as_str() != "getenv" {
+            return None;
+        }
+        // Empty and non-UTF-8 values are present.
+        let key = self.environment_key(arg)?;
+        Some(utils::expr!("::std::env::var_os({key}).{method}()"))
+    }
+
+    fn environment_key(&mut self, arg: &Expr) -> Option<String> {
+        let value = utils::ast::unwrap_cast_and_paren(arg);
+        if let Some(hir::Expr {
+            kind: hir::ExprKind::Lit(lit),
+            ..
+        }) = self.ast_to_hir.get_expr(value.id, self.tcx)
+            && let LitKind::ByteStr(bytes, _) = &lit.node
+            && let Ok(s) = std::ffi::CStr::from_bytes_until_nul(bytes)
+            && let Ok(name) = s.to_str()
+        {
+            return Some(format!("{name:?}"));
+        }
+        let arg = if let ExprKind::MethodCall(c) = &value.kind
+            && c.seg.ident.as_str() == "cast"
+            && c.args.is_empty()
+            && let Some(receiver) = self.ast_to_hir.get_expr(c.receiver.id, self.tcx)
+            && self
+                .tcx
+                .typeck(receiver.hir_id.owner)
+                .expr_ty(receiver)
+                .is_raw_ptr()
+        {
+            &c.receiver
+        } else {
+            arg
+        };
+        let bytes = self.c_byte_slice(arg)?;
+        Some(format!(
+            "<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+            ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes())"
+        ))
+    }
+
     pub(super) fn c_byte_slice(&mut self, s: &Expr) -> Option<String> {
         self.byte_slice(s, false, false)
     }

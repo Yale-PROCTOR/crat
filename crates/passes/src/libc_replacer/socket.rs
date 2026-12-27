@@ -510,26 +510,13 @@ impl<'tcx> TransformVisitor<'tcx> {
             }
             _ => return None,
         };
-        let bytes = if let ExprKind::AddrOf(_, m, value) = &unwrap_cast_and_paren(buf).kind {
-            let hir = self.ast_to_hir.get_expr(unwrap_paren(value).id, self.tcx)?;
-            let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
-            if !ty.is_integral() {
-                return None;
-            }
-            let value = pprust::expr_to_string(value);
-            self.bytemuck = true;
+        let bytes = self.io_bytes(buf, op == "recv").or_else(|| {
             if op == "send" {
-                format!("bytemuck::bytes_of(&({value}))")
-            } else if m.is_mut() {
-                format!("bytemuck::bytes_of_mut(&mut ({value}))")
+                self.record_suffix(buf)
             } else {
-                return None;
+                None
             }
-        } else if op == "send" {
-            self.c_byte_slice(buf).or_else(|| self.record_suffix(buf))?
-        } else {
-            self.c_byte_slice_mut(buf)?
-        };
+        })?;
         let len = if let ExprKind::Call(_, args) = &unwrap_paren(len).kind
             && let [s] = args.as_slice()
             && let Some(call) = self.ast_to_hir.get_expr(unwrap_paren(len).id, self.tcx)
