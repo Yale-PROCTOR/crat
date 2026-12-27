@@ -30,18 +30,6 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 return None;
             }
         }
-        let src = match &src.kind {
-            ExprKind::MethodCall(c)
-                if c.seg.ident.as_str() == "cast"
-                    && c.args.is_empty()
-                    && typeck
-                        .expr_ty(self.ast_to_hir.get_expr(c.receiver.id, self.tcx)?)
-                        .is_raw_ptr() =>
-            {
-                &c.receiver
-            }
-            _ => src,
-        };
         self.transform_memcpy(&call.receiver, src, count)
     }
 
@@ -349,6 +337,20 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         expr: &'e Expr,
         mutable: bool,
     ) -> Option<ArrayPtr<'e, 'tcx>> {
+        let expr = if let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(expr).kind
+            && call.seg.ident.as_str() == "cast"
+            && call.args.is_empty()
+            && let Some(base) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
+            && self
+                .tcx
+                .typeck(base.hir_id.owner)
+                .expr_ty(base)
+                .is_raw_ptr()
+        {
+            &call.receiver
+        } else {
+            expr
+        };
         if let Some((array, ty)) = utils::ir::array_of_as_ptr(expr, &self.ast_to_hir, self.tcx) {
             let hir = self.ast_to_hir.get_expr(array.id, self.tcx)?;
             return Some(ArrayPtr {

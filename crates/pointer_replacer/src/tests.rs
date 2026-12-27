@@ -1108,6 +1108,162 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn method_on_enum_adapts_promoted_call_inputs() {
+    run_test(
+        r#"
+enum Source { Borrowed(*const i32), Owned(i32) }
+unsafe fn copy(p: *const i32) -> i32 { if p.is_null() { 0 } else { *p } }
+impl Source {
+    unsafe fn value(self) -> i32 {
+        match self {
+            Self::Borrowed(p) => copy(p),
+            Self::Owned(n) => n,
+        }
+    }
+}
+"#,
+        &["Option<&i32>", ".as_ref()"],
+        &[],
+    );
+}
+
+#[test]
+fn custom_as_mut_ptr_retains_receiver() {
+    run_test(
+        r#"
+struct Store { data: *mut i8, n: usize }
+impl Store {
+    fn as_mut_ptr(&mut self) -> *mut i8 { self.data }
+}
+unsafe fn write(mut s: Store, n: usize) {
+    *s.as_mut_ptr().add(n) = 5;
+}
+"#,
+        &["s.as_mut_ptr()"],
+        &[],
+    );
+}
+
+#[test]
+fn generic_deallocator_keeps_generic_type() {
+    run_test(
+        r#"
+extern "C" { fn free(ptr: *mut core::ffi::c_void); }
+struct Store<T> { value: T }
+unsafe fn destroy<T>(s: *mut Store<T>) { free(s.cast()); }
+unsafe fn take_and_free<T: Copy>(s: *mut Store<T>) -> T {
+    let value = (*s).value;
+    free(s.cast());
+    value
+}
+"#,
+        &["free(", "Store<T>", "as *mut crate::Store<T>"],
+        &[],
+    );
+}
+
+#[test]
+fn alignment_checked_before_initialization_keeps_raw_storage() {
+    run_test(
+        r#"
+extern "C" { fn allocate(n: usize) -> *mut i32; }
+unsafe fn init(n: usize) -> *mut i32 {
+    let p = allocate(n);
+    if p.is_null() || !p.is_aligned() { return core::ptr::null_mut(); }
+    for i in 0..n { p.add(i).write(0); }
+    p
+}
+"#,
+        &["p.is_aligned()", "p.add(i).write(0)"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn write_preserves_raw_output_parameter() {
+    run_test(
+        r#"
+unsafe fn set(dst: *mut *mut i8, value: *mut i8) {
+    if !dst.is_null() { dst.write(value); }
+}
+unsafe fn use_slot(slot: *mut *mut i8) { set(slot, core::ptr::null_mut()); }
+"#,
+        &["dst: *mut *mut i8", "dst.write("],
+        &[],
+    );
+}
+
+#[test]
+fn method_receives_raw_pointer_from_promoted_slice() {
+    run_test(
+        r#"
+struct Formatter;
+impl Formatter {
+    unsafe fn write_to(&self, dst: *mut i8) -> i32 { *dst = 1; 0 }
+}
+unsafe fn render(f: &Formatter, d: *mut i8, n: isize) -> i32 {
+    let dst = d.offset(n);
+    f.write_to(dst)
+}
+"#,
+        &[".write_to(", ".as_mut_ptr()"],
+        &[],
+    );
+}
+
+#[test]
+fn diverging_tail_loop_only_converts_explicit_pointer_returns() {
+    run_test(
+        r#"
+unsafe fn find(p: *mut i32, mut count: usize) -> *mut i32 {
+    loop {
+        if count == 0 { return core::ptr::null_mut(); }
+        if *p == count as i32 { return p; }
+        count -= 1;
+    }
+}
+"#,
+        &["loop {", "return "],
+        &[],
+    );
+}
+
+#[test]
+fn pointer_write_keeps_uninitialized_storage_raw() {
+    run_test(
+        r#"
+extern "C" { fn malloc(n: usize) -> *mut core::ffi::c_void; }
+struct Owner { data: *mut u8 }
+unsafe fn allocate(data: *mut u8) -> *mut Owner {
+    let value = malloc(core::mem::size_of::<Owner>()).cast::<Owner>();
+    if value.is_null() { return value; }
+    value.write(Owner { data });
+    value
+}
+"#,
+        &["value: *mut crate::Owner", "value.write("],
+        &[".as_mut()"],
+    );
+}
+
+#[test]
+fn inherent_method_calls_follow_rewritten_signatures_without_promoted_fields() {
+    run_test(
+        r#"
+struct Counter { count: usize }
+unsafe fn clear(p: *mut Counter) {
+    if !p.is_null() { (*p).count = 0; }
+}
+impl Counter {
+    unsafe fn prepare(p: *mut Self) { clear(p); }
+}
+"#,
+        &["Option<&mut crate::Counter>", ".as_mut()"],
+        &["clear(p);"],
+    );
+}
+
+#[test]
 fn pointer_method_cast_uses_the_promoted_offset_receiver() {
     run_test(
         r#"
@@ -3575,6 +3731,67 @@ unsafe fn exercise(n: usize) -> u8 {
     BODY
 }
 "#;
+
+const FREE_VIEW: &str = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_void;
+}
+mod storage {
+    use super::*;
+    pub struct Bytes { data: *mut u8, start: usize }
+    pub unsafe fn resize(p: *mut Bytes, n: usize) {
+        (*p).data = realloc((*p).data as *mut c_void, n) as *mut u8;
+    }
+    pub unsafe fn view(p: *const Bytes) -> *mut u8 {
+        (*p).data.wrapping_add((*p).start)
+    }
+    pub unsafe fn create() -> Bytes {
+        Bytes { data: calloc(4, 1) as *mut u8, start: 1 }
+    }
+    pub unsafe fn fill(p: *mut Bytes) {
+        memset(view(p).cast(), 0, (*p).start);
+    }
+}
+use storage::{view as tail, Bytes};
+unsafe fn clear(p: *mut Bytes, n: usize) {
+    let dst = tail(p);
+    memset(dst.cast(), 0, n);
+}
+unsafe fn first(p: *const Bytes) -> u8 { *tail(p) }
+"#;
+
+#[test]
+fn resized_view_specializes_free_getter_calls_through_imports() {
+    run_test(
+        FREE_VIEW,
+        &[
+            "data: Box<[u8]>",
+            "view_mut(",
+            "-> &[u8]",
+            "dst: &mut [u8]",
+            ".resize(",
+        ],
+        &["from_raw_parts", "dst: *mut u8"],
+    );
+}
+
+#[test]
+fn resized_view_preserves_escaping_free_getter_and_name_collisions() {
+    for extra in [
+        "pub fn view_mut() {}",
+        "pub fn address() { let _getter = view; }",
+        "pub unsafe fn escape(p: *mut Bytes) -> *mut u8 { view(p) }",
+    ] {
+        run_test(
+            &FREE_VIEW.replace("use super::*;", &format!("use super::*; {extra}")),
+            &["data: *mut u8", "-> *mut u8"],
+            &[".resize(", "data: Box<"],
+        );
+    }
+}
 
 #[test]
 fn resized_view_pointer_copy_uses_the_mutable_slice_getter() {

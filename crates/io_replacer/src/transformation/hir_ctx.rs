@@ -308,6 +308,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                                     }
                                 }
                                 hir::Node::ExprField(_)
+                                | hir::Node::Arm(_)
                                 | hir::Node::LetStmt(_)
                                 | hir::Node::Block(_) => {
                                     self.ctx.retval_used_spans.insert(expr.span);

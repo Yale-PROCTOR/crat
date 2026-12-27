@@ -178,6 +178,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         if self.should_remove_generated_copy_clone_impl(&item) {
             return smallvec![];
         }
+        if let Some(functions) = self.view_items(&item, |kind| match kind {
+            ItemKind::Fn(f) => Some(f),
+            _ => None,
+        }) {
+            return functions;
+        }
         mut_visit::walk_flat_map_item(self, item)
     }
 
@@ -186,7 +192,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         item: P<AssocItem>,
         ctxt: visit::AssocCtxt,
     ) -> smallvec::SmallVec<[P<AssocItem>; 1]> {
-        if let Some(methods) = self.view_methods(&item) {
+        if let Some(methods) = self.view_items(&item, |kind| match kind {
+            AssocItemKind::Fn(f) => Some(f),
+            _ => None,
+        }) {
             return methods;
         }
         mut_visit::walk_flat_map_assoc_item(self, item, ctxt)
@@ -198,12 +207,16 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         let mut fn_output_transform: Option<(LocalDefId, PtrKind)> = None;
         match &mut item.kind {
             ItemKind::Impl(box impl_item) => {
-                let Some(struct_did) = self.local_struct_did_for_ast_ty(&impl_item.self_ty) else {
+                let Some(struct_did) = self
+                    .local_struct_did_for_ast_ty(&impl_item.self_ty)
+                    .filter(|&did| self.struct_has_field_rewrite_candidate(did))
+                else {
+                    // Calls in inherent methods can still target rewritten functions.
+                    if impl_item.of_trait.is_none() {
+                        mut_visit::walk_item(self, item);
+                    }
                     return;
                 };
-                if !self.struct_has_field_rewrite_candidate(struct_did) {
-                    return;
-                }
                 let lifetimes = self.ordered_struct_lifetimes(struct_did);
                 if !lifetimes.is_empty() {
                     super::lifetimes::ensure_lifetime_params(&mut impl_item.generics, &lifetimes);
@@ -599,6 +612,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             let hir_body = self.tcx.hir_body(body_id);
             let hir::ExprKind::Block(hir_block, _) = hir_body.value.kind else { return };
             let Some(hir_tail) = hir_block.expr else { return };
+            // A diverging tail (e.g. a loop with explicit returns) has no value to convert.
+            if self.tcx.typeck(def_id).expr_ty(hir_tail).is_never() {
+                return;
+            }
             let return_decl = self
                 .tcx
                 .mir_drops_elaborated_and_const_checked(def_id)
@@ -730,6 +747,13 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             let original_lhs_kind = lhs_kind;
             let mut fallback_events = Vec::new();
+            if is_borrow_like_decision(lhs_kind)
+                && let Some(reason) = raw_storage_method_reason(self.tcx, hir_id)
+            {
+                let raw = PtrKind::Raw(lhs_mutability.is_mut());
+                fallback_events.push((lhs_kind, raw, reason));
+                lhs_kind = raw;
+            }
             if !matches!(lhs_kind, PtrKind::Raw(_)) && self.search_result_address(hir_id) {
                 let raw = PtrKind::Raw(lhs_mutability.is_mut());
                 fallback_events.push((lhs_kind, raw, DecisionReason::SearchResultAddress));
@@ -1163,6 +1187,17 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Call(func, hargs) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                if let Some(&write) = self.array_views.calls.get(&hir_expr.hir_id)
+                    && let Some(getter) = hir_called_local_fn(self.tcx, hir_expr)
+                {
+                    self.transform_rhs(&mut args[0], &hargs[0], PtrKind::Ref(write));
+                    if write {
+                        // The shared getter may have been imported under a local alias.
+                        let path = self.tcx.def_path_str(getter);
+                        **func_ast = utils::expr!("crate::{path}_mut");
+                    }
+                    return;
+                }
                 if let Some(view) = self.boxed_slice_view(hir_expr, args) {
                     *expr = view;
                     return;
@@ -1506,6 +1541,20 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         pprust::expr_to_string(receiver),
                         pprust::expr_to_string(base),
                     );
+                }
+            }
+            ExprKind::MethodCall(call) if !call.args.is_empty() => {
+                // Methods keep their raw parameter types even when the caller
+                // now holds a slice or reference.
+                let Some(method) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let hir::ExprKind::MethodCall(_, _, args, _) = method.kind else { return };
+                let typeck = self.tcx.typeck(method.hir_id.owner);
+                for (arg, hir_arg) in call.args.iter_mut().zip(args) {
+                    if let ty::RawPtr(_, m) = typeck.expr_ty_adjusted(hir_arg).kind()
+                        && self.has_promoted_pointer_base(arg, hir_arg)
+                    {
+                        self.transform_rhs(arg, hir_arg, PtrKind::Raw(m.is_mut()));
+                    }
                 }
             }
             ExprKind::Ret(Some(ret)) => {
@@ -1970,6 +2019,21 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             Some(&mut diagnostics),
         );
         let initial_sig_decs = sig_decs.clone();
+        let tcx = rust_program.tcx;
+        for (&did, sig) in &initial_sig_decs.data {
+            if sig.signature_locked || fn_ptr_groups.fn_to_group.contains_key(&did) {
+                continue;
+            }
+            for (i, dec) in sig.input_decs.iter().enumerate() {
+                if dec.is_some_and(is_borrow_like_decision)
+                    && let Some(id) = callee_input_param_binding(tcx, did, i)
+                    && let Some(reason) = raw_storage_method_reason(tcx, id)
+                    && force_signature_input_raw_for_binding(tcx, &mut sig_decs, id)
+                {
+                    record_signature_input_event(&mut diagnostics, tcx, &sig_decs, did, i, reason);
+                }
+            }
+        }
         let mut ptr_kinds = collect_diffs_with_diagnostics(
             rust_program,
             analysis,
@@ -3992,6 +4056,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             if uses.is_empty()
                 || !uses.iter().all(|&path| {
                     let Some(deref) = parent_expr(tcx, path) else { return false };
+                    if matches!(deref.kind, hir::ExprKind::Call(..)) {
+                        return self.array_views.calls.get(&deref.hir_id) == Some(&false);
+                    }
                     if !matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) {
                         return false;
                     }
@@ -4425,6 +4492,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn forced_local_callee_output_kind(&self, hir_expr: &hir::Expr<'tcx>) -> Option<PtrKind> {
+        if let Some(&write) = self
+            .array_views
+            .calls
+            .get(&hir_unwrap_casts(hir_expr).hir_id)
+        {
+            return Some(PtrKind::Slice(write));
+        }
         let def_id = local_called_fn_def_id(self.tcx, hir_expr)?;
         effective_callee_output_kind(self.tcx, &self.sig_decs, &self.ptr_kinds, def_id)
     }
@@ -8524,7 +8598,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     let mut ptr_expr = self.ptr_expr(&call.receiver, hreceiver)?;
                     ptr_expr.push_offset(&call.args[0]);
                     Some(ptr_expr)
-                } else if name == "as_mut_ptr" || name == "as_ptr" {
+                } else if matches!(name, "as_mut_ptr" | "as_ptr")
+                    && let receiver_ty = typeck.expr_ty(hreceiver)
+                    && (slice_like_container_inner_ty(receiver_ty, self.tcx).is_some()
+                        || utils::ir::c_string_bytes_method(self.tcx, receiver_ty).is_some())
+                {
                     let mut ptr_expr = self.ptr_expr(&call.receiver, hreceiver)?;
                     if ptr_expr.as_ptr {
                         None
@@ -8922,15 +9000,9 @@ fn slice_like_container_inner_ty<'tcx>(
     match ty.kind() {
         ty::TyKind::Ref(_, inner, _) => slice_like_container_inner_ty(*inner, tcx),
         ty::TyKind::Slice(ty) | ty::TyKind::Array(ty, _) => Some(*ty),
-        ty::TyKind::Adt(adt_def, gargs) => {
-            let name = tcx.item_name(adt_def.did());
-            if name == rustc_span::sym::Vec {
-                let ty::GenericArgKind::Type(ty) = gargs[0].kind() else { panic!() };
-                Some(ty)
-            } else {
-                None
-            }
-        }
+        ty::TyKind::Adt(adt_def, gargs) => tcx
+            .is_diagnostic_item(rustc_span::sym::Vec, adt_def.did())
+            .then(|| gargs.type_at(0)),
         _ => None,
     }
 }
@@ -11206,6 +11278,27 @@ fn downgrade_foreign_mutable_local_struct_call_bindings<'tcx>(
         }
     }
     (changed, bindings)
+}
+
+// A reference requires aligned and initialized storage. Keep the raw pointer
+// where the caller is still checking alignment or initializing its pointee.
+fn raw_storage_method_reason(tcx: TyCtxt<'_>, hir_id: HirId) -> Option<DecisionReason> {
+    if !tcx.typeck(hir_id.owner).node_type(hir_id).is_raw_ptr() {
+        return None;
+    }
+    path_uses(tcx, Res::Local(hir_id)).iter().find_map(|&id| {
+        let hir::ExprKind::MethodCall(method, base, args, _) = parent_expr(tcx, id)?.kind else {
+            return None;
+        };
+        if base.hir_id != id {
+            return None;
+        }
+        match (method.ident.as_str(), args) {
+            ("write", [_]) => Some(DecisionReason::RawPointerWrite),
+            ("is_aligned", []) => Some(DecisionReason::RawAlignmentCheck),
+            _ => None,
+        }
+    })
 }
 
 fn is_borrow_like_decision(kind: PtrKind) -> bool {

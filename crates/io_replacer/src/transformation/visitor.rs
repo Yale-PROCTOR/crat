@@ -674,6 +674,19 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
         mut_visit::walk_flat_map_item(self, item)
     }
 
+    fn visit_fn(&mut self, kind: mut_visit::FnKind<'_>, _: Span, id: NodeId) {
+        // Both free and associated functions can contain explicit returns.
+        if matches!(kind, mut_visit::FnKind::Fn(..))
+            && let Some(&def_id) = self.ast_to_hir.global_map.get(&id)
+        {
+            self.current_fns.push(def_id);
+            mut_visit::walk_fn(self, kind);
+            self.current_fns.pop();
+        } else {
+            mut_visit::walk_fn(self, kind);
+        }
+    }
+
     fn visit_item(&mut self, item: &mut Item) {
         if let ItemKind::Fn(box Fn { ident, .. }) = item.kind
             && self.api_ident_spans.contains(&ident.span)
@@ -681,20 +694,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
             return;
         }
 
-        let is_fn = if let ItemKind::Fn(box Fn { ident, .. }) = item.kind
-            && let Some(HirLoc::Global(def_id)) = self.hir.binding_span_to_loc.get(&ident.span)
-        {
-            self.current_fns.push(*def_id);
-            true
-        } else {
-            false
-        };
-
         mut_visit::walk_item(self, item);
-
-        if is_fn {
-            self.current_fns.pop();
-        }
 
         match &mut item.kind {
             ItemKind::Static(box item) => {

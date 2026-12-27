@@ -30,6 +30,11 @@ pub(crate) fn borrow_stored_outside_statement<'tcx>(
             .any(|arg| arg.as_region().is_some())
     };
     for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
+        if let hir::Node::Block(block) = node
+            && block.expr.is_some_and(|tail| tail.hir_id == expr.hir_id)
+        {
+            continue;
+        }
         let hir::Node::Expr(parent) = node else {
             return matches!(node, hir::Node::LetStmt(_)) && has_lifetime(expr);
         };
@@ -39,7 +44,10 @@ pub(crate) fn borrow_stored_outside_statement<'tcx>(
             ExprKind::Unary(hir::UnOp::Deref, _)
             | ExprKind::AddrOf(..)
             | ExprKind::DropTemps(..)
+            | ExprKind::Block(..)
             | ExprKind::Field(..) => {}
+            ExprKind::If(condition, ..)
+                if condition.hir_id != expr.hir_id && has_lifetime(parent) => {}
             ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => {}
             ExprKind::Call(..) | ExprKind::MethodCall(..) if has_lifetime(parent) => {}
             _ => return false,

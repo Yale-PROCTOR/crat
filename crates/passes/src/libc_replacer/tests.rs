@@ -674,6 +674,25 @@ pub unsafe fn update(mut dst: SliceCursorMut<'_, u32>, src: SliceCursor<'_, u32>
 }
 
 #[test]
+fn memory_calls_recover_cast_pointer_methods_on_byte_slices() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn memcpy(dst: *mut c_void, src: *const c_void, len: usize) -> *mut c_void;
+    fn memset(dst: *mut c_void, c: i32, len: usize) -> *mut c_void;
+}
+unsafe fn copy(dst: &mut [i8], src: &[u8]) {
+    memcpy(dst.as_mut_ptr().cast(), src.as_ptr().cast(), src.len());
+    memset(dst.as_mut_ptr().cast::<c_void>(), 0, 1);
+}
+"#,
+        &["copy_from_slice", ".fill("],
+        &["memcpy(dst.", "memset(dst."],
+    );
+}
+
+#[test]
 fn memcpy_reborrows_the_destination_through_a_mutable_reference() {
     run_test(
         r#"

@@ -1,5 +1,5 @@
 //! Borrow individual elements or suffixes of a resized array. Choose shared
-//! or mutable access at each use of a pointer-returning method.
+//! or mutable access at each use of a pointer-returning getter.
 use super::*;
 
 pub(super) struct View {
@@ -15,12 +15,25 @@ pub(super) struct ArrayViews {
     pub(super) calls: FxHashMap<HirId, bool>,
 }
 
+fn view_receiver<'a>(call: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
+    match call.kind {
+        hir::ExprKind::MethodCall(_, owner, [], _) | hir::ExprKind::Call(_, [owner]) => Some(owner),
+        _ => None,
+    }
+}
+
 // A scalar field read can precede the mutable view borrow in a fill.
 // Keep this check shared by the owner analysis and the call rewrite.
 pub(super) fn fill_view(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<HirId> {
     let hir::ExprKind::Call(_, [dst, value, count]) = expr.kind else { return None };
-    let view = hir_unwrap_casts(dst);
-    let hir::ExprKind::MethodCall(_, base, [], _) = view.kind else { return None };
+    let mut view = hir_unwrap_casts(dst);
+    if let hir::ExprKind::MethodCall(seg, base, [], _) = view.kind
+        && seg.ident.as_str() == "cast"
+        && hir_expr_ty_is_raw_ptr(tcx, base)
+    {
+        view = base;
+    }
+    let base = view_receiver(view)?;
     let count = hir_unwrap_casts(count);
     let (owner, _) = hir_top_level_field_projection_use(count)?;
     (hir_whole_ptr_root(base) == Some(owner)
@@ -49,7 +62,8 @@ fn tail<'a>(mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
     }
 }
 
-// A function item use (including UFCS) would keep the old signature alive.
+// The getter may be a method or a free function. Taking its address
+// (or calling the method via UFCS) would keep the old signature alive.
 struct Calls<'tcx> {
     tcx: TyCtxt<'tcx>,
     method: LocalDefId,
@@ -79,7 +93,15 @@ impl<'tcx> Visitor<'tcx> for Calls<'tcx> {
                     .opt_def_id()
                     == Some(did)
                 {
-                    self.escapes = true;
+                    if let Some(call) = parent_expr(self.tcx, e.hir_id)
+                        && let hir::ExprKind::Call(callee, [_]) = call.kind
+                        && callee.hir_id == e.hir_id
+                        && self.tcx.def_kind(did) == DefKind::Fn
+                    {
+                        self.calls.push(call);
+                    } else {
+                        self.escapes = true;
+                    }
                 }
             }
             _ => {}
@@ -122,17 +144,33 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     pub(super) fn array_view(&self, slot: StructFieldSlot, field: HirId) -> Option<View> {
         let tcx = self.tcx;
         let method = field.owner.def_id;
-        let hir::Node::ImplItem(item) = tcx.hir_node_by_def_id(method) else { return None };
-        let hir::ImplItemKind::Fn(sig, _) = item.kind else { return None };
-        if tcx
-            .trait_id_of_impl(tcx.impl_of_method(method.to_def_id())?)
-            .is_some()
-            || item
-                .generics
-                .params
-                .iter()
-                .any(|p| !matches!(p.kind, hir::GenericParamKind::Lifetime { .. }))
-            || !sig.decl.implicit_self.has_implicit_self()
+        let (sig, generics) = match tcx.hir_node_by_def_id(method) {
+            hir::Node::ImplItem(item) => {
+                let hir::ImplItemKind::Fn(sig, _) = item.kind else { return None };
+                if !sig.decl.implicit_self.has_implicit_self()
+                    || tcx
+                        .trait_id_of_impl(tcx.impl_of_method(method.to_def_id())?)
+                        .is_some()
+                {
+                    return None;
+                }
+                (sig, item.generics)
+            }
+            hir::Node::Item(item) => {
+                let hir::ItemKind::Fn { sig, generics, .. } = item.kind else { return None };
+                if self.sig_decs.data.get(&method)?.signature_locked
+                    || tcx.def_kind(tcx.local_parent(method)) != DefKind::Mod
+                {
+                    return None;
+                }
+                (sig, generics)
+            }
+            _ => return None,
+        };
+        if generics
+            .params
+            .iter()
+            .any(|p| !matches!(p.kind, hir::GenericParamKind::Lifetime { .. }))
             || sig.header.abi != rustc_abi::ExternAbi::Rust
             || sig.header.is_const()
             || tcx.codegen_fn_attrs(method).contains_extern_indicator()
@@ -143,12 +181,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let [param] = body.params else { return None };
         let hir::PatKind::Binding(_, receiver, _, _) = param.pat.kind else { return None };
         let typeck = tcx.typeck(method);
-        if !matches!(
-            typeck.node_type(receiver).kind(),
-            ty::Ref(_, _, Mutability::Not)
-        ) {
-            return None;
-        }
+        let is_method = sig.decl.implicit_self.has_implicit_self();
+        let receiver_id = match typeck.node_type(receiver).kind() {
+            ty::Ref(_, _, Mutability::Not) if is_method => hir_unwrapped_local_id,
+            ty::RawPtr(ty, _) if hir_local_struct_did_from_ty(*ty) == Some(slot.struct_did) => {
+                hir_direct_raw_deref_local_id
+            }
+            _ => return None,
+        };
         let expr = tail(body.value)?;
         let hir::ExprKind::MethodCall(seg, ptr, [offset], _) = expr.kind else { return None };
         let hir::ExprKind::Field(a, base) = ptr.kind else { return None };
@@ -159,8 +199,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         };
         let hir::ExprKind::Field(b, index) = offset.kind else { return None };
         if ptr.hir_id != field
-            || hir_unwrapped_local_id(a) != Some(receiver)
-            || hir_unwrapped_local_id(b) != Some(receiver)
+            || receiver_id(a) != Some(receiver)
+            || receiver_id(b) != Some(receiver)
             || !typeck.expr_ty(offset).is_usize()
             || !matches!(seg.ident.as_str(), "add" | "offset" | "wrapping_add")
         {
@@ -181,7 +221,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let mut calls = vec![];
         for call in uses.calls {
-            let hir::ExprKind::MethodCall(_, receiver, [], _) = call.kind else { return None };
+            let receiver = view_receiver(call)?;
             if !local_def_id_has_fn_body(tcx, tcx.hir_enclosing_body_owner(call.hir_id)) {
                 return None;
             }
@@ -193,12 +233,19 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             calls.push((call.hir_id, write, alias));
         }
         if calls.iter().any(|(_, write, _)| *write) {
-            let name = Symbol::intern(&format!("{}_mut", item.ident));
-            if tcx.inherent_impls(slot.struct_did).iter().any(|&did| {
-                tcx.associated_items(did)
-                    .in_definition_order()
-                    .any(|item| item.name() == name)
-            }) {
+            let name = Symbol::intern(&format!("{}_mut", tcx.item_name(method.to_def_id())));
+            let conflict = if is_method {
+                tcx.inherent_impls(slot.struct_did).iter().any(|&did| {
+                    tcx.associated_items(did)
+                        .in_definition_order()
+                        .any(|item| item.name() == name)
+                })
+            } else {
+                tcx.module_children_local(tcx.local_parent(method))
+                    .iter()
+                    .any(|item| item.ident.name == name)
+            };
+            if conflict {
                 return None;
             }
         }
@@ -226,6 +273,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             let hir::Node::Expr(e) = node else { return None };
             match e.kind {
                 hir::ExprKind::Cast(..) if hir_expr_ty_is_raw_ptr(tcx, e) => id = e.hir_id,
+                hir::ExprKind::MethodCall(seg, base, [], _)
+                    if base.hir_id == id
+                        && seg.ident.as_str() == "cast"
+                        && hir_expr_ty_is_raw_ptr(tcx, base)
+                        && hir_expr_ty_is_raw_ptr(tcx, e) =>
+                {
+                    id = e.hir_id
+                }
                 hir::ExprKind::MethodCall(seg, base, [offset], _)
                     if base.hir_id == id
                         && matches!(seg.ident.as_str(), "offset" | "add")
@@ -358,35 +413,47 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         self.array_views.methods.insert(view.method, view);
     }
 
-    pub(super) fn view_methods(
+    pub(super) fn view_items<K: Clone>(
         &self,
-        item: &AssocItem,
-    ) -> Option<smallvec::SmallVec<[P<AssocItem>; 1]>> {
+        item: &Item<K>,
+        function: fn(&mut K) -> Option<&mut rustc_ast::Fn>,
+    ) -> Option<smallvec::SmallVec<[P<Item<K>>; 1]>> {
         let method = self.ast_to_hir.global_map.get(&item.id)?;
         let view = self.array_views.methods.get(method)?;
         let name = self.tcx.item_name(method.to_def_id());
         let base = view.base;
         let index = view.index;
-        let output = self
+        let sig = self
             .tcx
             .fn_sig(*method)
             .instantiate_identity()
-            .skip_binder()
-            .output();
-        let ty::RawPtr(elem, _) = output.kind() else { return None };
+            .skip_binder();
+        let ty::RawPtr(elem, _) = sig.output().kind() else { return None };
+        let free = self.tcx.def_kind(*method) == DefKind::Fn;
         let mut items = smallvec![];
         for write in [false, true] {
-            if !view.calls.iter().any(|(_, m, _)| *m == write) {
+            // Keep the original name for imports of a free getter.
+            if (!free || write) && !view.calls.iter().any(|(_, m, _)| *m == write) {
                 continue;
             }
             let suffix = if write { "_mut" } else { "" };
             let borrow = if write { "&mut " } else { "&" };
             let mut new = P(item.clone());
-            let AssocItemKind::Fn(f) = &mut new.kind else { return None };
+            let f = function(&mut new.kind)?;
             f.ident.name = Symbol::intern(&format!("{name}{suffix}"));
-            f.sig.decl.inputs[0] = utils::param!("{borrow}self");
+            let owner = if free {
+                let ty::RawPtr(owner, _) = sig.inputs()[0].kind() else { return None };
+                let param = &mut f.sig.decl.inputs[0];
+                let PatKind::Ident(_, ident, _) = param.pat.kind else { return None };
+                param.ty = P(utils::ty!("{borrow}{}", self.ty_name(*owner)));
+                ident.name
+            } else {
+                f.sig.decl.inputs[0] = utils::param!("{borrow}self");
+                rustc_span::kw::SelfLower
+            };
             f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("{borrow}[{elem}]")));
-            f.body.as_mut()?.stmts = [utils::stmt!("{borrow}self.{base}[self.{index}..]")].into();
+            f.body.as_mut()?.stmts =
+                [utils::stmt!("{borrow}{owner}.{base}[{owner}.{index}..]")].into();
             items.push(new);
         }
         Some(items)

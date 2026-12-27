@@ -303,6 +303,9 @@ where
             write!(out, ")").map_err(Into::into)
         }
         TyKind::Alias(..) => unsupported("alias, projection, or opaque type"),
+        TyKind::Param(param) if policy == MirTypeFormatPolicy::Legacy => {
+            write!(out, "{}", param.name).map_err(Into::into)
+        }
         TyKind::Param(..) => unsupported("type parameter"),
         TyKind::Bound(..) => unsupported("bound type"),
         TyKind::Placeholder(..) => unsupported("placeholder type"),

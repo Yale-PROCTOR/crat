@@ -305,8 +305,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     let binding = &borrow.binding;
                     *expr = match (kind, mutability) {
                         (BorrowKind::Ref, _) => expr!("{binding}"),
-                        (BorrowKind::Raw, Mutability::Not) => expr!("({binding} as *const _)"),
-                        (BorrowKind::Raw, Mutability::Mut) => expr!("({binding} as *mut _)"),
+                        (BorrowKind::Raw, Mutability::Not) => expr!("(&raw const *{binding})"),
+                        (BorrowKind::Raw, Mutability::Mut) => expr!("(&raw mut *{binding})"),
                     };
                 }
             }
@@ -889,6 +889,46 @@ fn update(_: i32, _: *mut i32) {}
     }
 
     #[test]
+    fn test_conditional_fallback_borrow_escapes_the_statement() {
+        let code = r#"
+static mut DEFAULT: [u8; 4] = [0; 4];
+unsafe fn f(input: Option<&mut [u8; 4]>) {
+    let p = (if input.is_some() { input } else { Some(&mut DEFAULT) }).unwrap().first_mut();
+    *p.unwrap() = 1;
+}
+"#;
+        run_test(code, &["static mut DEFAULT"], &["with_borrow_mut"]);
+    }
+
+    #[test]
+    fn test_raw_pointer_conditional_does_not_carry_a_borrow() {
+        let code = r#"
+static mut DEFAULT: [u8; 4] = [0; 4];
+unsafe fn f(input: *mut [u8; 4]) {
+    let p = (*(if input.is_null() { &raw mut DEFAULT } else { input })).first_mut();
+    *p.unwrap() = 1;
+}
+"#;
+        run_test(code, &["DEFAULT.with_borrow_mut("], &["static mut DEFAULT"]);
+    }
+
+    #[test]
+    fn test_raw_static_address_retains_pointee_for_method_call() {
+        let code = r#"
+static mut BUF: [u8; 4] = [0; 4];
+unsafe fn f() {
+    let p = (&raw mut BUF).cast::<u8>();
+    *p = 1;
+}
+"#;
+        run_test(
+            code,
+            &["BUF.with_borrow_mut(", ".cast::<u8>()"],
+            &["static mut"],
+        );
+    }
+
+    #[test]
     fn test_borrow_in_call_survives_sibling_block() {
         let code = r#"
 static mut SIZE: i32 = 0;
@@ -899,7 +939,7 @@ fn update(_: *mut i32, _: i32) {}
 "#;
         run_test(
             code,
-            &["SIZE.with_borrow_mut(", "update((SIZE_ref as *mut _)"],
+            &["SIZE.with_borrow_mut(", "update((&raw mut *SIZE_ref)"],
             &["static mut"],
         );
     }

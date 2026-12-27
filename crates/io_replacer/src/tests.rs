@@ -28,6 +28,39 @@ fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn io_result_used_as_match_arm() {
+    run_test(
+        r#"
+unsafe fn read(enabled: bool) -> i32 {
+    match enabled {
+        true => fgetc(stdin),
+        false => -1,
+    }
+}
+"#,
+        &["::proctor_libc::fgetc"],
+        &[],
+    );
+}
+
+#[test]
+fn inherent_method_return_keeps_its_function_context() {
+    run_test(
+        r#"
+struct Reader;
+impl Reader {
+    unsafe fn read(&self, enabled: bool) -> i32 {
+        if !enabled { return -1; }
+        return fgetc(stdin);
+    }
+}
+"#,
+        &["return -1", "::proctor_libc::fgetc"],
+        &[],
+    );
+}
+
+#[test]
 fn local_constructor_keeps_its_rewritten_io_argument() {
     run_test(
         "enum Input { Byte(i32) } unsafe fn read() -> Input { Input::Byte(fgetc(stdin)) }",
