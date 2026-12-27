@@ -24,7 +24,9 @@ use utils::{
     bytemuck::{
         BytemuckDerivePlan, BytemuckDeriveVisitor, BytemuckRequirement, BytemuckTypeClassifier,
     },
-    ir::{AstToHir, is_option, mir_ty_to_string, path_uses},
+    ir::{
+        AstToHir, MirTypeFormatPolicy, is_option, mir_ty_to_string, path_uses, rendered_adt_args,
+    },
 };
 
 use super::{
@@ -707,6 +709,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 local.kind = LocalKind::Init(P(utils::expr!("&[]")));
                 return;
             }
+            if let Some(init) = stmt.init
+                && let LocalKind::Init(box rhs) = &mut local.kind
+                && let ty::Ref(_, _, m) = self.tcx.typeck(id.owner).node_type(id).kind()
+            {
+                self.rewrite_native_reborrow(rhs, init, m.is_mut());
+            }
         }
 
         if let PatKind::Ident(BindingMode(ByRef::Yes(m), _), ..) = local.pat.kind
@@ -1335,18 +1343,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         && !sig_dec
                             .is_some_and(|sig| matches!(sig.input_lifetimes.get(i), Some(Some(_))))
                     {
-                        // A native reference argument can reborrow a pointer
-                        // that is now an optional owner.
-                        let base = hir_unwrap_addr_of_deref(harg);
-                        if base.hir_id != harg.hir_id
-                            && let Some(id) = hir_unwrapped_local_id(base)
-                            && matches!(
-                                self.effective_ptr_kind(id),
-                                Some(PtrKind::OptBox | PtrKind::OptRef(_))
-                            )
-                        {
-                            self.transform_rhs(arg, harg, PtrKind::Ref(m.is_mut()));
-                        }
+                        self.rewrite_native_reborrow(arg, harg, m.is_mut());
                         continue;
                     }
                     let param_kind = sig_dec
@@ -1588,7 +1585,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 // Methods keep their raw parameter types even when the caller
                 // now holds a slice or reference.
                 let Some(method) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
-                let hir::ExprKind::MethodCall(_, _, args, _) = method.kind else { return };
+                let hir::ExprKind::MethodCall(_, receiver, args, _) = method.kind else { return };
                 let typeck = self.tcx.typeck(method.hir_id.owner);
                 for (arg, hir_arg) in call.args.iter_mut().zip(args) {
                     if let ty::RawPtr(_, m) = typeck.expr_ty_adjusted(hir_arg).kind()
@@ -1596,6 +1593,18 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     {
                         self.transform_rhs(arg, hir_arg, PtrKind::Raw(m.is_mut()));
                     }
+                }
+                if call.seg.ident.as_str() == "replace"
+                    && let [value] = &call.args[..]
+                    && let ty::RawPtr(_, Mutability::Mut) = typeck.expr_ty(receiver).kind()
+                    && self.has_promoted_pointer_base(&call.receiver, receiver)
+                {
+                    self.transform_rhs(&mut call.receiver, receiver, PtrKind::Ref(true));
+                    *expr = utils::expr!(
+                        "::core::mem::replace({}, {})",
+                        pprust::expr_to_string(&call.receiver),
+                        pprust::expr_to_string(value),
+                    );
                 }
             }
             ExprKind::Ret(Some(ret)) => {
@@ -3448,16 +3457,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     fn promoted_mir_ty_name(&self, ty: ty::Ty<'tcx>, use_named_struct_lifetimes: bool) -> String {
         match ty.kind() {
             ty::TyKind::Adt(adt_def, args) => {
-                let mut args = args
-                    .iter()
-                    .map(|arg| match arg.kind() {
-                        ty::GenericArgKind::Type(ty) => {
-                            self.promoted_mir_ty_name(ty, use_named_struct_lifetimes)
-                        }
-                        ty::GenericArgKind::Const(cnst) => cnst.to_string(),
-                        ty::GenericArgKind::Lifetime(_) => "'_".to_string(),
-                    })
-                    .collect::<Vec<_>>();
+                let mut args =
+                    rendered_adt_args(self.tcx, *adt_def, args, MirTypeFormatPolicy::Legacy)
+                        .iter()
+                        .map(|arg| match arg.kind() {
+                            ty::GenericArgKind::Type(ty) => {
+                                self.promoted_mir_ty_name(ty, use_named_struct_lifetimes)
+                            }
+                            ty::GenericArgKind::Const(cnst) => cnst.to_string(),
+                            ty::GenericArgKind::Lifetime(_) => "'_".to_string(),
+                        })
+                        .collect::<Vec<_>>();
                 let lifetimes = self.lifetimes_for_ty(ty);
                 if !lifetimes.is_empty() {
                     let promoted_lifetime_args = if use_named_struct_lifetimes {
@@ -4643,6 +4653,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         };
         visitor.visit_body(body);
         visitor.found
+    }
+
+    // Native `&*p` still borrows one element when the pointer becomes
+    // a slice, and must unwrap a nullable pointer before borrowing.
+    fn rewrite_native_reborrow(&self, expr: &mut Expr, original: &hir::Expr<'tcx>, mutable: bool) {
+        let base = hir_unwrap_addr_of_deref(original);
+        if base.hir_id != original.hir_id
+            && let Some(id) = hir_unwrapped_local_id(base)
+            && self.tcx.typeck(id.owner).node_type(id).is_raw_ptr()
+            && let Some(kind) = self.effective_ptr_kind(id)
+            && !matches!(kind, PtrKind::Raw(_) | PtrKind::Ref(_) | PtrKind::Box)
+        {
+            self.transform_rhs(expr, original, PtrKind::Ref(mutable));
+        }
     }
 
     fn transform_rhs(
@@ -8735,6 +8759,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let hir::Node::Expr(parent) = parent_node else { return ExprCtx::Rvalue };
             match parent.kind {
                 hir::ExprKind::Field(..) if self.mutable_array_borrow(parent) => {
+                    return ExprCtx::Lvalue;
+                }
+                hir::ExprKind::Match(_, arms, _)
+                    if arms.iter().any(|arm| {
+                        arm.pat.contains_explicit_ref_binding() == Some(Mutability::Mut)
+                    }) =>
+                {
                     return ExprCtx::Lvalue;
                 }
                 hir::ExprKind::Cast(..) | hir::ExprKind::Field(..) => {}
@@ -14960,15 +14991,21 @@ fn collect_raw_local_assignment_bindings(
 
     impl<'tcx> Visitor<'tcx> for RawLocalBindingVisitor<'_, 'tcx> {
         fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
-            // Destructuring binds the pointer stored in the original tuple field.
-            if let hir::PatKind::Tuple(fields, _) = pat.kind {
-                for field in fields {
+            // Tuple and enum payloads keep their original pointer types.
+            if matches!(
+                pat.kind,
+                hir::PatKind::Tuple(..) | hir::PatKind::TupleStruct(..)
+            ) || matches!(pat.kind, hir::PatKind::Struct(..))
+                && self.tcx.typeck(pat.hir_id.owner).pat_ty(pat).is_enum()
+            {
+                pat.walk_always(|field| {
                     if let hir::PatKind::Binding(_, id, ..) = field.kind
                         && self.tcx.typeck(id.owner).node_type(id).is_raw_ptr()
                     {
                         self.bindings.insert(id);
                     }
-                }
+                });
+                return;
             }
             intravisit::walk_pat(self, pat);
         }

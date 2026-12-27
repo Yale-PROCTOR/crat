@@ -132,6 +132,23 @@ pub unsafe extern "C" fn dynamic(mut s: *mut st) -> libc::c_int {
 }
 
 #[test]
+fn forwarded_vec_field_cast_omits_the_default_allocator() {
+    run_param_field_test(
+        r#"
+struct Record { values: Vec<u8>, count: [u32; 2] }
+unsafe fn grow(p: *mut Record, count: *mut u32) {
+    if !p.is_null() { (*p).values.push(1); }
+    *count.offset(0) += 1;
+}
+unsafe fn caller(p: *mut Record) { grow(p, (*p).count.as_mut_ptr()); }
+unsafe fn forward(p: *mut Record, count: *mut u32) { grow(p, count); }
+"#,
+        &["0 as *mut Vec<u8>"],
+        &["Global"],
+    );
+}
+
+#[test]
 fn test_struct_param_field_no_trigger_no_rewrite() {
     // no call site aliases the struct-pointer arg with a sibling field
     // pointer, so build never becomes a trigger and the 2-field struct stays
@@ -1123,6 +1140,75 @@ unsafe fn forward(record: *mut Record) -> *mut i32 {
 "#,
         &["Option<&'a mut crate::Record>", ".unwrap()"],
         &["&mut *record"],
+    );
+}
+
+#[test]
+fn promoted_vec_parameter_omits_default_allocators_recursively() {
+    run_test(
+        r#"
+unsafe fn grow(p: *mut Vec<Box<i32>>) {
+    (*p).push(Box::new(1));
+}
+"#,
+        &["&mut Vec<Box<i32>>"],
+        &["Global"],
+    );
+}
+
+#[test]
+fn native_reborrows_of_promoted_slices_select_one_element() {
+    run_test(
+        r#"
+struct Cell { value: i32 }
+fn edit(x: &mut Cell) { x.value += 1; }
+unsafe fn use_first(p: *mut Cell) -> i32 {
+    (*p.add(1)).value = 1;
+    let first = &*p;
+    let old = first.value;
+    edit(&mut *p);
+    old
+}
+"#,
+        &["&mut [crate::Cell]", ".first()", ".first_mut()"],
+        &[],
+    );
+}
+
+#[test]
+fn pointer_replace_returns_the_old_element_of_a_slice() {
+    run_test(
+        r#"
+unsafe fn replace_first(p: *mut i32, value: i32) -> i32 {
+    *p.add(1) = value;
+    p.replace(value)
+}
+"#,
+        &["::core::mem::replace", ".first_mut()"],
+        &["p.replace("],
+    );
+}
+
+#[test]
+fn match_reborrows_a_mutable_payload_and_keeps_raw_pointer_fields_raw() {
+    run_test(
+        r#"
+enum Slots { Single(i32), Allocated { entries: *mut i32, count: usize } }
+static mut TABLE: Slots = Slots::Single(0);
+unsafe fn select(i: usize) -> *mut i32 {
+    let table = &raw mut TABLE;
+    let (entries, count) = match *table {
+        Slots::Single(ref mut one) if i == 0 => return one,
+        Slots::Single(_) => (core::ptr::null_mut(), 1),
+        Slots::Allocated { entries, count } => (entries, count),
+    };
+    if i < count { return entries.add(i); }
+    table.replace(Slots::Allocated { entries, count });
+    entries
+}
+"#,
+        &["::core::mem::replace", "entries.add(i)"],
+        &["(entries).as_", "entries.as_mut_ptr()"],
     );
 }
 
@@ -12385,6 +12471,22 @@ pub unsafe fn foo(mut p: *mut i32) -> i32 {
     assert!(s.contains("q_idx"), "{s}");
     assert!(!s.contains("let mut q: *mut i32"), "{s}");
     assert!(s.contains("(&mut ((p)[(q_idx) as usize..]))[0] = 3"), "{s}");
+}
+
+#[test]
+fn array_local_raw_base_behind_a_type_alias_uses_direct_offsets() {
+    let code = r#"
+type Ptr = *mut i32;
+pub unsafe fn read(p: Ptr, n: isize) -> i32 {
+    let q = p.offset(n);
+    if q > p { *q } else { 0 }
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("(p).offset(q_idx)"), "{s}");
+    assert!(!s.contains(".as_ptr()"), "{s}");
 }
 
 #[test]

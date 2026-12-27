@@ -805,41 +805,41 @@ struct BaseBindingTypeVisitor<'a, 'tcx> {
 
 impl AstVisitor<'_> for BaseBindingTypeVisitor<'_, '_> {
     fn visit_param(&mut self, param: &Param) {
-        self.record_ast_pat_type_by_name(&param.pat, &param.ty);
-        if let Some(hir_id) = self.param_binding_hir_id(param)
-            && self.base_hir_ids.contains(&hir_id)
-        {
-            self.base_is_raw_ptr_by_hir_id
-                .insert(hir_id, ast_ty_is_raw_ptr(&param.ty));
-        }
+        self.record_binding(&param.pat, &param.ty, self.param_binding_hir_id(param));
         visit::walk_param(self, param);
     }
 
     fn visit_local(&mut self, local: &rustc_ast::Local) {
         if let Some(ty) = &local.ty {
-            self.record_ast_pat_type_by_name(&local.pat, ty);
-        }
-        if let Some(hir_id) = self.local_binding_hir_id(local)
-            && self.base_hir_ids.contains(&hir_id)
-            && let Some(ty) = &local.ty
-        {
-            self.base_is_raw_ptr_by_hir_id
-                .insert(hir_id, ast_ty_is_raw_ptr(ty));
+            self.record_binding(&local.pat, ty, self.local_binding_hir_id(local));
         }
         visit::walk_local(self, local);
     }
 }
 
 impl BaseBindingTypeVisitor<'_, '_> {
-    fn record_ast_pat_type_by_name(&mut self, pat: &Pat, ty: &Ty) {
+    fn record_binding(&mut self, pat: &Pat, ty: &Ty, id: Option<HirId>) {
         let PatKind::Ident(_, ident, _) = &pat.kind else {
             return;
         };
         let name = ident.name.to_string();
-        if !self.base_names.contains(&name) {
+        let record_by_name = self.base_names.contains(&name);
+        let record_by_id = id.filter(|id| self.base_hir_ids.contains(id));
+        if !record_by_name && record_by_id.is_none() {
             return;
         }
-        let is_raw_ptr = ast_ty_is_raw_ptr(ty);
+        // A type alias can hide a raw pointer. Resolve it before choosing
+        // between a direct offset and calling as_ptr() on a slice.
+        let is_raw_ptr = match id {
+            Some(id) => self.tcx.typeck(id.owner).node_type(id).is_raw_ptr(),
+            None => ast_ty_is_raw_ptr(ty),
+        };
+        if let Some(id) = record_by_id {
+            self.base_is_raw_ptr_by_hir_id.insert(id, is_raw_ptr);
+        }
+        if !record_by_name {
+            return;
+        }
         self.base_is_raw_ptr_by_name
             .entry(name)
             .and_modify(|existing| {

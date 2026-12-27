@@ -143,6 +143,34 @@ pub enum MirTypeFormatPolicy {
     SourceValid,
 }
 
+pub fn rendered_adt_args<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    policy: MirTypeFormatPolicy,
+) -> &'tcx [ty::GenericArg<'tcx>] {
+    // Even legacy output must omit the default allocator. Spelling it
+    // explicitly on a Vec or Box would require the unstable allocator_api.
+    if policy == MirTypeFormatPolicy::Legacy
+        && !def.is_box()
+        && !tcx.is_diagnostic_item(sym::Vec, def.did())
+    {
+        return args;
+    }
+    let defaults = tcx
+        .generics_of(def.did())
+        .own_params
+        .iter()
+        .rev()
+        .take_while(|param| {
+            param
+                .default_value(tcx)
+                .is_some_and(|default| default.instantiate(tcx, args) == args[param.index as usize])
+        })
+        .count();
+    &args[..args.len() - defaults]
+}
+
 pub fn format_mir_ty_with_policy<'tcx, W, F>(
     out: &mut W,
     ty: ty::Ty<'tcx>,
@@ -176,21 +204,7 @@ where
         TyKind::Float(FloatTy::F128) => write!(out, "f128").map_err(Into::into),
         TyKind::Adt(adt_def, args) => {
             write!(out, "{}", nominal_path(adt_def.did())?)?;
-            let defaults = if policy == MirTypeFormatPolicy::SourceValid {
-                tcx.generics_of(adt_def.did())
-                    .own_params
-                    .iter()
-                    .rev()
-                    .take_while(|param| {
-                        param.default_value(tcx).is_some_and(|default| {
-                            default.instantiate(tcx, args) == args[param.index as usize]
-                        })
-                    })
-                    .count()
-            } else {
-                0
-            };
-            let args = &args[..args.len() - defaults];
+            let args = rendered_adt_args(tcx, *adt_def, args, policy);
             if !args.is_empty() {
                 write!(out, "<")?;
                 for (i, arg) in args.iter().enumerate() {
