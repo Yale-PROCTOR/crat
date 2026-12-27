@@ -1024,3 +1024,134 @@ unsafe extern "C" fn f(_: i32, ...) {}
 "#;
     run_extern_c_test(code, &["extern \"C\" fn f"], &[]);
 }
+
+#[test]
+fn context_callbacks_follow_private_forwarding_and_keep_their_abi() {
+    run_extern_c_test(
+        r#"
+struct Config { bias: i32 }
+unsafe fn score(n: i32, c: &Config) -> i32 { n + c.bias }
+unsafe fn apply(f: unsafe fn(i32, &Config) -> i32, c: &Config) -> i32 {
+    f(3, c)
+}
+type Cost = unsafe extern "C" fn(i32, Option<&Config>) -> i32;
+unsafe extern "C" fn plain(n: i32, _: Option<&Config>) -> i32 { n }
+unsafe extern "C" fn scaled(n: i32, c: Option<&Config>) -> i32 { n * c.unwrap().bias }
+unsafe fn invoke(f: Option<Cost>, c: Option<&Config>) -> i32 { f.expect("callback")(2, c) }
+unsafe fn forward(g: Option<Cost>, c: Option<&Config>) -> i32 { invoke(g, c) }
+unsafe fn run(c: &Config) -> i32 {
+    apply(score, c) + forward(Some(plain), None)
+        + forward(Some(scaled as unsafe extern "C" fn(i32, Option<&Config>) -> i32), Some(c))
+}
+"#,
+        &[
+            "fn apply(f: fn(i32, &Config)",
+            "extern \"C\" fn scaled",
+            "extern \"C\" fn plain",
+        ],
+        &["unsafe"],
+    );
+}
+
+#[test]
+fn context_callbacks_require_closed_uses_and_safe_targets() {
+    let code = r#"
+struct Config { bias: i32 }
+type Score = unsafe fn(i32, &Config) -> i32;
+unsafe fn score(n: i32, c: &Config) -> i32 { n + c.bias }
+unsafe fn apply(f: Score, c: &Config) -> i32 { f(3, c) }
+unsafe fn run(c: &Config) -> i32 { apply(score, c) }
+"#;
+    for other in [
+        "unsafe fn other(f: Score, c: &Config) -> i32 { apply(f, c) }",
+        "fn handle() { let _p = apply; }",
+        "struct Slot { f: Score }",
+        r#"extern "C" { static FOREIGN: Score; }"#,
+        "trait Provider { fn load(&self) -> Score; }",
+        "impl Config { unsafe fn invoke(&self, f: Score) -> i32 { apply(f, self) } }",
+        "#[no_mangle] unsafe fn entry(f: Score, c: &Config) -> i32 { apply(f, c) }
+         unsafe fn other(c:&Config) -> i32 { entry(score, c) }",
+        "unsafe fn bad(n: i32, _: &Config) -> i32 { *(n as *const i32) }
+         unsafe fn other(c: &Config) -> i32 { apply(bad, c) }",
+        "fn escape(f: Score) -> Score { f }
+         fn other() { escape(score); }",
+        "unsafe fn other(c: &Config) -> i32 { let f: Score = score; apply(f, c) }",
+    ] {
+        run_extern_c_test(
+            &format!("{code}\n{other}"),
+            &["type Score = unsafe fn", "unsafe fn apply"],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn slice_callbacks_can_return_owned_buffers() {
+    let code = r#"
+unsafe fn copy(s: &[i8]) -> Option<Vec<i8>> { Some(s.to_vec()) }
+unsafe fn none(_: &[i8]) -> Option<Vec<i8>> { None }
+unsafe fn apply(s: &[i8], f: Option<unsafe fn(&[i8]) -> Option<Vec<i8>>>) -> Option<Vec<i8>> {
+    f.expect("missing callback")(s)
+}
+type Buffer = Vec<i8>;
+struct Caller;
+impl Caller {
+    fn run(s: &[i8]) {
+        unsafe {
+            apply(s, Some(copy));
+            apply(s, Some(none as unsafe fn(&[i8]) -> Option<Buffer>));
+        }
+    }
+}
+"#;
+    run_extern_c_test(code, &["Option<fn(&[i8]) -> Option<Vec<i8>>>"], &["unsafe"]);
+    run_extern_c_test(
+        r#"
+type Read = unsafe fn(&[u16]) -> Vec<u16>;
+unsafe fn copy(s: &[u16]) -> Vec<u16> { s.to_vec() }
+unsafe fn boxed(s: &[u16]) -> Box<[u16]> { Box::from(s) }
+unsafe fn apply(read: Read, own: unsafe fn(&[u16]) -> Box<[u16]>, s: &[u16]) {
+    read(s);
+    own(s);
+}
+unsafe fn run() { apply(copy, boxed, &[1]); }
+"#,
+        &[
+            "type Read = fn(&[u16]) -> Vec<u16>",
+            "own: fn(&[u16]) -> Box<[u16]>",
+        ],
+        &["unsafe"],
+    );
+}
+
+#[test]
+fn slice_callbacks_require_closed_uses_and_safe_targets() {
+    let code = r#"
+type Getter = unsafe fn(&[u8]) -> Option<Vec<u8>>;
+unsafe fn copy(s: &[u8]) -> Option<Vec<u8>> { Some(s.to_vec()) }
+unsafe fn apply(get: Getter, s: &[u8]) -> Option<Vec<u8>> { get(s) }
+unsafe fn run(s: &[u8]) { apply(copy, s); }
+"#;
+    run_extern_c_test(
+        &code.replace(
+            "type Getter = unsafe fn(&[u8]) -> Option<Vec<u8>>;",
+            "type Generic<T> = unsafe fn(&[T]) -> Option<Vec<T>>; type Getter = Generic<u8>;",
+        ),
+        &["type Generic<T> = unsafe fn", "unsafe fn apply"],
+        &[],
+    );
+    for other in [
+        "unsafe fn other(s: &[u8]) { apply(bad, s); }
+         unsafe fn bad(s: &[u8]) -> Option<Vec<u8>> { *s.as_ptr(); None }",
+        "pub unsafe fn other(f: Getter, s: &[u8]) { apply(f, s); }",
+        "struct Slot { get: Getter }",
+        "extern \"Rust\" { fn foreign(s: &[u8]) -> Option<Vec<u8>>; }
+         unsafe fn other(s: &[u8]) { apply(foreign, s); }",
+    ] {
+        run_extern_c_test(
+            &format!("{code}\n{other}"),
+            &["type Getter = unsafe fn", "unsafe fn apply"],
+            &[],
+        );
+    }
+}

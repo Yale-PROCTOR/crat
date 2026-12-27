@@ -194,6 +194,7 @@ enum Pass {
     OutParam,
     Lock,
     Union,
+    Void,
     Punning,
     Enum,
     Io,
@@ -660,6 +661,15 @@ fn main() {
                     union_replacer::tag_analysis::analyze(&config.r#union, config.verbose, tcx)
                 })
                 .unwrap();
+            }
+            Pass::Void => {
+                let code = run_compiler_on_path(&file, |tcx| {
+                    void_replacer::recover(tcx, &config.c_exposed_fns)
+                })
+                .unwrap();
+                if let Some(code) = code {
+                    std::fs::write(&file, code).unwrap();
+                }
             }
             Pass::Punning => {
                 let had_bytemuck = utils::has_dependency(&dir, "bytemuck");

@@ -1,7 +1,11 @@
 use points_to::andersen::{self, Var};
 use rustc_abi::FieldIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustc_hir::{HirId, def_id::LocalDefId};
+use rustc_hir::{
+    self as hir, HirId,
+    def::{DefKind, Res},
+    def_id::LocalDefId,
+};
 use rustc_middle::ty;
 use utils::ty_shape::{TyShape, TyShapes};
 
@@ -25,6 +29,22 @@ pub struct FnPtrRewriteDecision {
     pub annotation_decisions: FxHashMap<HirId, Vec<Option<PtrKind>>>,
     /// Struct-field fn-ptr decisions for direct_rewrite functions only.
     pub field_decisions: FxHashMap<(LocalDefId, FieldIdx), Vec<Option<PtrKind>>>,
+}
+
+// A function-pointer parameter can name its type alias inside Option.
+fn callback_alias(tcx: ty::TyCtxt<'_>, ty: &hir::Ty<'_>) -> Option<HirId> {
+    let hir::TyKind::Path(hir::QPath::Resolved(_, path)) = ty.kind else { return None };
+    let Res::Def(kind, def) = path.res else { return None };
+    if tcx.is_lang_item(def, hir::LangItem::Option) {
+        let [hir::GenericArg::Type(inner)] = path.segments.last()?.args?.args else { return None };
+        return callback_alias(tcx, inner.as_unambig_ty());
+    }
+    if kind != DefKind::TyAlias {
+        return None;
+    }
+    let local = def.as_local()?;
+    let hir::ItemKind::TyAlias(_, _, rhs) = tcx.hir_expect_item(local).kind else { return None };
+    callback_alias(tcx, rhs).or_else(|| Some(tcx.local_def_id_to_hir_id(local)))
 }
 
 impl FnPtrRewriteDecision {
@@ -270,7 +290,40 @@ impl FnPtrRewriteDecision {
                 if let Some(&loc) = pre.vars.get(&var)
                     && let Some(decs) = loc_decisions.get(&loc)
                 {
+                    // A transmute may put the same address in callback slots
+                    // of unrelated types. Compare the whole signature before
+                    // propagating the decisions into an optional callback.
+                    let ty = tcx.typeck(fn_did).node_type(*hir_id);
+                    if let ty::Adt(def, args) = ty.kind()
+                        && tcx.is_lang_item(def.did(), hir::LangItem::Option)
+                        && let callback = args.type_at(0)
+                        && callback.is_fn_ptr()
+                        && solutions[loc]
+                            .iter()
+                            .filter_map(|target| pre.inv_fns.get(&target))
+                            .any(|&target| {
+                                tcx.anonymize_bound_vars(callback.fn_sig(tcx))
+                                    != tcx.anonymize_bound_vars(
+                                        tcx.fn_sig(target).instantiate_identity(),
+                                    )
+                            })
+                    {
+                        continue;
+                    }
                     annotation_decisions.insert(*hir_id, decs.clone());
+                }
+            }
+            let hir::ItemKind::Fn { sig, .. } = tcx.hir_expect_item(fn_did).kind else { continue };
+            for (param, ty) in tcx
+                .hir_body_owned_by(fn_did)
+                .params
+                .iter()
+                .zip(sig.decl.inputs)
+            {
+                if let Some(decs) = annotation_decisions.get(&param.pat.hir_id)
+                    && let Some(alias) = callback_alias(tcx, ty)
+                {
+                    annotation_decisions.insert(alias, decs.clone());
                 }
             }
         }

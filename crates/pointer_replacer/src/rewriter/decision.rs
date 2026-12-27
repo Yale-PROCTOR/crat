@@ -334,7 +334,11 @@ impl<'tcx> DecisionMaker<'tcx> {
             ty::TyKind::Adt(adt_def, _) if adt_def.did().is_local() && adt_def.is_struct()
         );
         let (mut decision, reason) =
-            if ty.is_c_void(self.tcx) || utils::file::contains_file_ty(ty, self.tcx) {
+            // An erased allocation wrapper has no evidence for constructing
+            // its payload (e.g. T: Default) or borrowing before a realloc.
+            if matches!(ty.kind(), ty::Param(_)) && decl.ty.is_raw_ptr() {
+                (Some(PtrKind::Raw(m.is_mut())), DecisionReason::GenericPointee)
+            } else if ty.is_c_void(self.tcx) || utils::file::contains_file_ty(ty, self.tcx) {
                 (
                     Some(PtrKind::Raw(m.is_mut())),
                     DecisionReason::CVoidOrFilePointee,

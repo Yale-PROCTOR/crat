@@ -32,6 +32,7 @@ pub mod simplifier;
 pub mod splitter;
 pub mod unexpander;
 pub mod unsafe_resolver;
+pub mod void_replacer;
 
 fn type_check_bodies(tcx: rustc_middle::ty::TyCtxt<'_>) {
     // Lower declared types before checking bodies that may use anonymous const arguments.

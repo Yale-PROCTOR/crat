@@ -1,5 +1,7 @@
 //! utils for working with HIR and MIR
 
+pub mod callbacks;
+
 use rustc_ast as ast;
 use rustc_hir::{
     self as hir, HirId,

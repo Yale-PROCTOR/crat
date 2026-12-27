@@ -47,6 +47,7 @@ use crate::{
 mod array_views;
 mod byte_buffers;
 mod byte_slice_arrays;
+mod callbacks;
 mod endpoints;
 mod nested_borrows;
 mod output_arrays;
@@ -450,7 +451,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             *param.ty = self.mk_opt_boxed_slice_ty(inner_ty);
                         }
                         None => {
-                            if let TyKind::BareFn(bare_fn) = &mut param.ty.kind
+                            if let Some(bare_fn) = find_bare_fn_in_ty_mut(&mut param.ty)
                                 && let Some(hir_id) =
                                     self.ast_to_hir.local_map.get(&param.pat.id).copied()
                                 && let Some(decs) =
@@ -1350,28 +1351,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     None
                 };
 
-                // for indirect calls via a fn-ptr binding, look up joint decisions
-                let fn_ptr_decisions: Option<&Vec<Option<PtrKind>>> = if sig_dec.is_none() {
-                    if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind
-                        && let Res::Local(binding_hir_id) = path.res
-                    {
-                        self.fn_ptr_rewrite
-                            .annotation_decisions
-                            .get(&binding_hir_id)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // for calls via struct-field fn-ptrs (e.g., `(s.field).expect(...)(args)`)
-                let field_fn_ptr_decisions: Option<&Vec<Option<PtrKind>>> =
-                    if sig_dec.is_none() && fn_ptr_decisions.is_none() {
-                        self.field_fn_ptr_decisions_for_call(func)
-                    } else {
-                        None
-                    };
+                let fn_ptr_decisions = sig_dec
+                    .is_none()
+                    .then(|| self.callback_decisions(func))
+                    .flatten();
 
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
 
@@ -1461,11 +1444,6 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                                 .flatten()
                         })
                         .or_else(|| {
-                            field_fn_ptr_decisions
-                                .and_then(|decs| decs.get(i).copied())
-                                .flatten()
-                        })
-                        .or_else(|| {
                             unwrap_ptr_from_mir_ty(ty).map(|(_, m)| {
                                 PtrKind::Raw(
                                     m.is_mut()
@@ -1476,6 +1454,25 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         });
                     let Some(param_kind) = param_kind else { continue };
 
+                    // A native reference (including a method receiver)
+                    // coerced to a raw argument already has a known extent.
+                    if let PtrKind::Slice(m) = param_kind
+                        && let hir::ExprKind::Path(_) = harg.kind
+                        && let ty::Ref(_, inner, borrow) = typeck.expr_ty(harg).kind()
+                        && let ty::RawPtr(target, _) = typeck.expr_ty_adjusted(harg).kind()
+                        && inner == target
+                        && (!m || borrow.is_mut())
+                    {
+                        **arg = self.slice_from_ref(
+                            arg,
+                            m,
+                            borrow.is_mut(),
+                            *target,
+                            *inner,
+                            harg.hir_id.owner.def_id,
+                        );
+                        continue;
+                    }
                     self.transform_rhs(arg, harg, param_kind);
                     if param_kind == PtrKind::OptRef(true)
                         && (hir_path_source_kind(self.tcx, &self.ptr_kinds, harg)
@@ -2780,6 +2777,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             raw_cursor: Cell::new(false),
             diagnostics,
         };
+        visitor.infer_callback_contexts(rust_program, &config.c_exposed_fns);
         visitor.infer_resized_arrays();
         visitor.infer_output_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_recursive_links(rust_program);
@@ -3356,7 +3354,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let TyKind::Ptr(mut_ty) = &field_def.ty.kind else {
                 continue;
             };
-            let inner_ty = self.ast_ty_string_with_promoted_lifetimes(&mut_ty.ty);
+            let inner_ty = if kind == PtrKind::OptRef(false)
+                && let Some(outer) = self.field_lifetime(field)
+                && let Some((did, names)) = self.struct_lifetimes_for_ty(&mut_ty.ty)
+            {
+                let mut ty = mut_ty.ty.clone();
+                let args = vec![format!("'{outer}"); names.len()];
+                self.add_struct_lifetime_args_to_ty_with_args(&mut ty, did, &names, &args);
+                pprust::ty_to_string(&ty)
+            } else {
+                self.ast_ty_string_with_promoted_lifetimes(&mut_ty.ty)
+            };
             match kind {
                 PtrKind::OptRef(mutability) => {
                     let Some(lifetime) = self.field_lifetime(field) else {
@@ -4272,20 +4280,22 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         Some(hir_id)
     }
 
-    /// Returns fn-ptr group decisions for calls via struct-field fn-ptrs like
-    /// `(struct.field).expect("...")(args)`. Checks for the `expect`/`unwrap` unwrap pattern.
-    fn field_fn_ptr_decisions_for_call<'a>(
+    fn callback_decisions<'a>(
         &'a self,
         func: &hir::Expr<'tcx>,
     ) -> Option<&'a Vec<Option<PtrKind>>> {
         let func = utils::hir::unwrap_drop_temps(func);
-        let hir::ExprKind::MethodCall(method_seg, receiver, _, _) = func.kind else {
-            return None;
+        let receiver = match func.kind {
+            hir::ExprKind::MethodCall(m, receiver, _, _)
+                if matches!(m.ident.as_str(), "expect" | "unwrap") =>
+            {
+                utils::hir::unwrap_drop_temps(receiver)
+            }
+            _ => func,
         };
-        if !matches!(method_seg.ident.name.as_str(), "expect" | "unwrap") {
-            return None;
+        if let Some(binding) = hir_unwrapped_local_id(receiver) {
+            return self.fn_ptr_rewrite.annotation_decisions.get(&binding);
         }
-        let receiver = utils::hir::unwrap_drop_temps(receiver);
         let hir::ExprKind::Field(struct_expr, field_ident) = receiver.kind else { return None };
         let typeck = self.tcx.typeck(func.hir_id.owner);
         let struct_ty = typeck.expr_ty_adjusted(struct_expr);
@@ -17860,6 +17870,36 @@ fn collect_struct_shape_demoted_field_reasons(
         }
     }
 
+    // If a wrapper's only borrow is demoted, its fields can no longer
+    // supply a lifetime to a nested record. Propagate through all layers.
+    let mut bound: FxHashSet<_> = promoted_fields
+        .iter()
+        .copied()
+        .filter(|field| !demoted.contains_key(field))
+        .collect();
+    loop {
+        let mut changed = false;
+        for field in unbound_field_lifetimes(tcx, &bound, mutable_fields, lifetime_plans) {
+            if bound.remove(&field) {
+                demoted
+                    .entry(field)
+                    .or_default()
+                    .insert(DecisionReason::BorrowFieldShapeUnboundLifetime);
+                changed = true;
+            }
+        }
+        if !changed {
+            return demoted;
+        }
+    }
+}
+
+fn unbound_field_lifetimes(
+    tcx: TyCtxt<'_>,
+    bound_fields: &FxHashSet<StructFieldSlot>,
+    mutable_fields: &FxHashSet<StructFieldSlot>,
+    lifetime_plans: &super::lifetimes::LifetimePlans,
+) -> FxHashSet<StructFieldSlot> {
     // Nested borrows can only use lifetimes bound by the containing struct.
     // A direct alias can forward the struct's own lifetime parameters.
     let mut unbound = FxHashSet::default();
@@ -17869,7 +17909,7 @@ fn collect_struct_shape_demoted_field_reasons(
             let Some(plan) = lifetime_plans.structs.get(&outer) else { return false };
             plan.field_lifetimes.iter().any(|(&field_index, bound)| {
                 bound == name
-                    && !demoted.contains_key(&StructFieldSlot {
+                    && bound_fields.contains(&StructFieldSlot {
                         struct_did: outer,
                         field_index,
                     })
@@ -17902,7 +17942,13 @@ fn collect_struct_shape_demoted_field_reasons(
         match item.kind {
             hir::ItemKind::TyAlias(..) => {
                 if direct_struct_alias_target(tcx, item.owner_id.def_id).is_none() {
-                    record(tcx.type_of(item.owner_id).instantiate_identity(), None);
+                    let ty = tcx.type_of(item.owner_id).instantiate_identity();
+                    // Function pointer inputs bind their elided lifetimes.
+                    if ty.is_fn_ptr() {
+                        record(ty.fn_sig(tcx).skip_binder().output(), None);
+                    } else {
+                        record(ty, None);
+                    }
                 }
             }
             hir::ItemKind::Struct(_, _, data) | hir::ItemKind::Union(_, _, data) => {
@@ -17911,12 +17957,19 @@ fn collect_struct_shape_demoted_field_reasons(
                         struct_did: item.owner_id.def_id,
                         field_index,
                     };
-                    let container = (promoted_fields.contains(&slot)
-                        && !demoted.contains_key(&slot))
-                    .then_some(slot.struct_did);
+                    let container = bound_fields.contains(&slot).then_some(slot.struct_did);
                     let ty = tcx.type_of(field.def_id).instantiate_identity();
                     // A shared reference to a plain struct can shorten its
                     // nested borrows to the reference's own named lifetime.
+                    if container.is_some()
+                        && !mutable_fields.contains(&slot)
+                        && let ty::RawPtr(inner, Mutability::Not) = ty.kind()
+                        && let ty::Adt(def, args) = inner.kind()
+                        && def.is_struct()
+                        && args.is_empty()
+                    {
+                        continue;
+                    }
                     if matches!(item.kind, hir::ItemKind::Struct(..))
                         && let hir::TyKind::Ref(_, ref_ty) = field.ty.kind
                         && let hir::TyKind::Path(ref path) = ref_ty.ty.kind
@@ -17935,14 +17988,7 @@ fn collect_struct_shape_demoted_field_reasons(
             _ => {}
         }
     }
-    for field in unbound {
-        demoted
-            .entry(field)
-            .or_default()
-            .insert(DecisionReason::BorrowFieldShapeUnboundLifetime);
-    }
-
-    demoted
+    unbound
 }
 
 #[cfg(test)]

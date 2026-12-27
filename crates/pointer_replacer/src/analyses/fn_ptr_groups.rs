@@ -72,6 +72,21 @@ impl FnPtrGroups {
             }
         }
 
+        // Aliases shared across distinct dispatchers need one joint
+        // signature even if their points-to sets are disjoint.
+        let tcx = rust_program.tcx;
+        let signature = |did| tcx.anonymize_bound_vars(tcx.fn_sig(did).instantiate_identity());
+        let contexts = utils::ir::callbacks::input_groups(tcx);
+        let mut seen = FxHashMap::default();
+        for &did in &participants {
+            let sig = signature(did);
+            let idx = did_to_idx[&did];
+            if contexts.get(&sig) == Some(&true)
+                && let Some(first) = seen.insert(sig, idx)
+            {
+                uf.union(first, idx);
+            }
+        }
         let mut fn_to_group: FxHashMap<LocalDefId, LocalDefId> = FxHashMap::default();
         for &did in &participants {
             let idx = did_to_idx[&did];
@@ -90,11 +105,11 @@ impl FnPtrGroups {
 
         let mut group_decisions: FxHashMap<LocalDefId, Vec<Option<PtrKind>>> = FxHashMap::default();
 
-        let tcx = rust_program.tcx;
-        let signature = |did| tcx.anonymize_bound_vars(tcx.fn_sig(did).instantiate_identity());
         for (rep, members) in &group_members {
             let representative = signature(*rep);
-            if members.iter().any(|&did| signature(did) != representative) {
+            if contexts.get(&representative) == Some(&false)
+                || members.iter().any(|&did| signature(did) != representative)
+            {
                 continue;
             }
             let input_len = representative.skip_binder().inputs().len();
@@ -119,7 +134,7 @@ impl FnPtrGroups {
                 all_input_decs.push(member_input_decs);
             }
 
-            // Intersect: position i gets Some(k) only if ALL members agree on k
+            // Require a compatible representation in every target.
             let joint_inputs: Vec<Option<PtrKind>> = (0..input_len)
                 .map(|i| {
                     let mut agreed: Option<PtrKind> = None;
@@ -130,6 +145,11 @@ impl FnPtrGroups {
                             (Some(k), _) | (_, Some(k)) if k.is_owning_box_like() => return None,
                             (None, Some(k)) => agreed = Some(k),
                             (Some(a), Some(b)) if a == b => {}
+                            // One target may ignore a null context while another reads it.
+                            (Some(PtrKind::Ref(false)), Some(PtrKind::OptRef(false)))
+                            | (Some(PtrKind::OptRef(false)), Some(PtrKind::Ref(false))) => {
+                                agreed = Some(PtrKind::OptRef(false));
+                            }
                             _ => return None,
                         }
                     }

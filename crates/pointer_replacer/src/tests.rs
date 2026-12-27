@@ -1352,6 +1352,32 @@ unsafe fn write(mut s: Store, n: usize) {
 }
 
 #[test]
+fn generic_allocation_wrappers_keep_the_payload_raw() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn realloc(p:*mut c_void, size: usize) -> *mut c_void;
+}
+unsafe fn reserve<T>(size: usize) -> *mut T {
+    let ptr: *mut T = malloc(size) as *mut T;
+    if ptr.is_null() { std::process::abort() }
+    ptr
+}
+unsafe fn grow<T>(mut p:*mut T, size:usize) -> *mut T {
+    if p.is_null() { return reserve::<T>(size) }
+    p = realloc(p as *mut c_void, size) as *mut T;
+    p
+}
+unsafe fn elem(p:*const u8, i:usize) -> u8 { *p.add(i) }
+"#,
+        &["fn grow<T>(mut p: *mut T", "ptr: *mut T", "p: &[u8]"],
+        &["Box<[T]>", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn generic_deallocator_keeps_generic_type() {
     run_test(
         r#"
@@ -6582,8 +6608,28 @@ pub unsafe fn read(v: *const View) -> i32 {
     *(*(*v).data).a + *(*(*v).data).b
 }
 "#,
-        &["struct View<'a>", "data: Option<&'a Data", "b: *const i32"],
-        &["Data<'a, 'b>"],
+        &[
+            "struct View<'a>",
+            "data: Option<&'a Data<'a, 'a>>",
+            "b: Option<&'b i32>",
+        ],
+        &["b: *const i32"],
+    );
+}
+
+#[test]
+fn indirect_alias_demotes_unbound_nested_lifetimes() {
+    run_test(
+        r#"
+pub struct Data { pub a: *const i32, pub b: *const i32 }
+pub struct View { pub data: *const Data }
+pub type Wrapper = Option<View>;
+pub unsafe fn read(v: *const View) -> i32 {
+    *(*(*v).data).a + *(*(*v).data).b
+}
+"#,
+        &["data: *const Data", "b: *const i32"],
+        &["struct View<", "struct Data<"],
     );
 }
 
@@ -16904,5 +16950,78 @@ fn split_call_ranges_reject_overlaps_escapes_and_effects() {
     ] {
         let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
         assert!(!changed, "{s}");
+    }
+}
+
+#[test]
+fn callback_contexts_follow_nullable_targets_and_private_forwarders() {
+    run_test(
+        r#"
+struct Config { n: i32 }
+type Score = unsafe extern "C" fn(i32, *mut Config) -> i32;
+unsafe extern "C" fn plain(n: i32, unused: *mut Config) -> i32 { n }
+unsafe extern "C" fn plus(n: i32, p: *mut Config) -> i32 { n + (*p).n }
+unsafe fn call(f: Option<Score>, p: *mut Config) -> i32 { f.expect("f")(1, p) }
+unsafe fn forward(f: Option<Score>, p: *mut Config) -> i32 {
+    f.unwrap()(2, p) + call(f, p)
+}
+unsafe fn run() -> i32 {
+    let mut cfg = Config { n: 3 };
+    forward(Some(plain as unsafe extern "C" fn(i32, *mut Config) -> i32), 0 as *mut Config)
+        + forward(Some(plus as unsafe extern "C" fn(i32, *mut Config) -> i32), &mut cfg)
+}
+"#,
+        &["Option<&Config>", "Option<&crate::Config>", "None"],
+        &[
+            "*mut Config",
+            "*mut crate::Config",
+            ".as_ref()",
+            "from_raw_parts",
+        ],
+    );
+}
+
+#[test]
+fn function_pointer_inputs_bind_borrowed_context_lifetimes() {
+    run_test(
+        r#"
+struct Data { n: i32 }
+struct Config { data: *const Data }
+type Score = unsafe extern "C" fn(*mut Config) -> i32;
+unsafe extern "C" fn read(c: *mut Config) -> i32 { (*(*c).data).n }
+unsafe fn call(f: Option<Score>, c: *mut Config) -> i32 { f.unwrap()(c) }
+unsafe fn run(d: *const Data) -> i32 {
+    let mut c = Config { data: d };
+    call(Some(read as unsafe extern "C" fn(*mut Config) -> i32), &mut c)
+}
+"#,
+        &["struct Config<'a>", "type Score", "fn(&Config)"],
+        &["*mut Config", "*const Data", ".as_ref()", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn shared_callback_aliases_require_all_slots_to_be_closed() {
+    let code = r#"
+struct Context { n: i32 }
+type Score = unsafe extern "C" fn(*const Context) -> i32;
+type Maybe = Option<Score>;
+unsafe extern "C" fn read(c: *const Context) -> i32 { (*c).n }
+unsafe fn apply(f: Maybe, c: *const Context) -> i32 { f.unwrap()(c) }
+unsafe fn run(c: *const Context) -> i32 { apply(Some(read), c) }
+"#;
+    run_test(code, &["fn(&Context)"], &["*const Context"]);
+    for other in [
+        "struct Slot { f: Score }",
+        r#"extern "C" { static F: Score; }"#,
+        r#"extern "C" { fn imported(c: *const Context) -> i32; }
+           unsafe fn use_import(c: *const Context) -> i32 { apply(Some(imported), c) }"#,
+        "impl Context { unsafe fn invoke(&self, f: Maybe) -> i32 { apply(f, self) } }",
+    ] {
+        run_test(
+            &format!("{code}\n{other}"),
+            &["fn(*const Context)", "fn read(c: *const Context)"],
+            &["(self).is_null()"],
+        );
     }
 }
