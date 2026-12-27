@@ -42,6 +42,7 @@ use crate::{
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
 
+mod array_views;
 mod byte_buffers;
 mod byte_slice_arrays;
 mod recursive_links;
@@ -67,6 +68,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     recursive_links: recursive_links::RecursiveLinks,
     resized_arrays: resized_arrays::ResizedArrays,
+    array_views: array_views::ArrayViews,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
     demoted_fields: FxHashSet<StructFieldSlot>,
@@ -177,6 +179,17 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             return smallvec![];
         }
         mut_visit::walk_flat_map_item(self, item)
+    }
+
+    fn flat_map_assoc_item(
+        &mut self,
+        item: P<AssocItem>,
+        ctxt: visit::AssocCtxt,
+    ) -> smallvec::SmallVec<[P<AssocItem>; 1]> {
+        if let Some(methods) = self.view_methods(&item) {
+            return methods;
+        }
+        mut_visit::walk_flat_map_assoc_item(self, item, ctxt)
     }
 
     fn visit_item(&mut self, item: &mut Item) {
@@ -869,6 +882,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         }
         mut_visit::walk_expr(self, expr);
         let expr_id = expr.id;
+        if let ExprKind::MethodCall(call) = &mut expr.kind
+            && let Some(id) = self.ast_to_hir.local_map.get(&expr_id)
+            && let Some(write) = self.array_views.calls.get(id)
+        {
+            if *write {
+                call.seg.ident.name = Symbol::intern(&format!("{}_mut", call.seg.ident));
+            }
+            return;
+        }
 
         match &mut expr.kind {
             ExprKind::Index(..)
@@ -2370,6 +2392,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             byte_pointers: FxHashMap::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             resized_arrays: resized_arrays::ResizedArrays::default(),
+            array_views: array_views::ArrayViews::default(),
             alloc_wrappers,
             free_like_wrappers,
             demoted_fields,
@@ -3929,10 +3952,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                         hir::ExprKind::MethodCall(_, receiver, _, _)
                             if receiver.hir_id == deref.hir_id =>
                         {
-                            matches!(
-                                typeck.expr_ty_adjusted(deref).kind(),
-                                ty::Ref(_, _, Mutability::Not)
-                            )
+                            self.array_views.calls.get(&access.hir_id) != Some(&true)
+                                && matches!(
+                                    typeck.expr_ty_adjusted(deref).kind(),
+                                    ty::Ref(_, _, Mutability::Not)
+                                )
                         }
                         hir::ExprKind::Field(_, _)
                             if self.effective_ptr_kind(id) == Some(PtrKind::Ref(true)) =>
@@ -6192,6 +6216,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         if let PtrExprBaseKind::Path(Res::Local(hir_id)) = pe.base_kind {
             return self.effective_ptr_kind(hir_id);
         }
+        if let Some(&write) = self.array_views.calls.get(&pe.hir_base.hir_id) {
+            return Some(PtrKind::Slice(write));
+        }
         if let Some(field) = self.promoted_field_slot_for_hir_field(pe.hir_base) {
             return self.field_ptr_kind(field);
         }
@@ -6334,6 +6361,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn boxed_slice_view_expr(&self, e: &Expr, m: bool) -> Expr {
+        if let ExprKind::Field(base, _) = &unwrap_paren(e).kind
+            && let Some(hir_base) = self.ast_to_hir.get_expr(unwrap_paren(base).id, self.tcx)
+            && let Some(id) = hir_direct_raw_deref_local_id(hir_base)
+            && matches!(self.effective_ptr_kind(id), Some(PtrKind::Raw(_)) | None)
+        {
+            // Indexing through a raw receiver must not implicitly borrow the box.
+            let borrow = if m { "&mut" } else { "&" };
+            return utils::expr!("{borrow} *({})", pprust::expr_to_string(e));
+        }
         utils::expr!(
             "&{}({})[..]",
             if m { "mut " } else { "" },
@@ -8529,6 +8565,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     let name = seg.ident.name.as_str();
                     if curr_id != receiver.hir_id {
                         return ExprCtx::Rvalue;
+                    } else if let Some(&write) = self.array_views.calls.get(&parent_id) {
+                        return ExprCtx::AddrTaken(write);
                     } else if let ty::Ref(_, _, m) = self
                         .tcx
                         .typeck(receiver.hir_id.owner)

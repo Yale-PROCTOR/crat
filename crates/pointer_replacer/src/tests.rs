@@ -3501,6 +3501,122 @@ unsafe fn example() -> u8 {
     );
 }
 
+const RESIZED_VIEW: &str = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+}
+struct Bytes { storage: *mut u8, start: usize }
+impl Bytes {
+    fn remaining(&self) -> *mut u8 { self.storage.wrapping_add(self.start) }
+}
+unsafe fn exercise(n: usize) -> u8 {
+    let mut b = Bytes { storage: calloc(8, 1) as *mut u8, start: 1 };
+    b.storage = realloc(b.storage as *mut c_void, n) as *mut u8;
+    BODY
+}
+"#;
+
+#[test]
+fn resized_view_selects_borrows_per_call_and_tracks_local_writes() {
+    for position in [
+        "wrapping_add(self.start)",
+        "add(self.start)",
+        "offset(self.start as isize)",
+    ] {
+        let code = RESIZED_VIEW
+            .replace(
+                "self.storage.wrapping_add(self.start)",
+                &format!("unsafe {{ self.storage.{position} }}"),
+            )
+            .replace(
+                "BODY",
+                "let out = b.remaining(); *out.add(1) = 9; *b.remaining().add(1)",
+            );
+        run_test(
+            &code,
+            &[
+                "storage: Box<[u8]>",
+                "fn remaining(&self) -> &[u8]",
+                "fn remaining_mut(&mut self) -> &mut [u8]",
+                "b.remaining_mut()",
+                "b.remaining()",
+                ".resize(",
+            ],
+            &[
+                ".as_ptr()",
+                ".as_mut_ptr()",
+                "from_raw_parts",
+                ".add(",
+                ".offset(",
+            ],
+        );
+    }
+}
+
+#[test]
+fn resized_view_splits_object_receiver_and_handles_ffi_outputs() {
+    let code = RESIZED_VIEW.replace("BODY", "put(&mut b); get(&b)");
+    run_test(
+        &format!(
+            r#"{code}
+        extern "C" {{ fn memset(p: *mut c_void, c: i32, n: usize) -> *mut c_void; }}
+        unsafe fn put(b: *mut Bytes) {{
+            let mut p: *mut u8 = 0 as *mut u8;
+            p = (*b).remaining().offset(1);
+            memset(p as *mut c_void, 4, 2);
+        }}
+        unsafe fn get(b: *const Bytes) -> u8 {{ *(*b).remaining() }}
+    "#
+        ),
+        &[
+            "storage: Box<[u8]>",
+            "remaining_mut()",
+            "remaining()",
+            ".as_mut_ptr()",
+        ],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn resized_view_preserves_name_collisions_and_shared_only_receivers() {
+    let code = RESIZED_VIEW.replace("BODY", "*b.remaining() = 2; *b.remaining()");
+    run_test(
+        &format!("{code} impl Bytes {{ fn remaining_mut(&self) {{ }} }}"),
+        &["storage: *mut u8"],
+        &[".resize("],
+    );
+    let code = RESIZED_VIEW.replace("BODY", "let s = &b; *s.remaining() = 2; *s.remaining()");
+    run_test(&code, &["storage: *mut u8"], &[".resize("]);
+    let code = RESIZED_VIEW.replace("BODY", "*b.remaining()");
+    run_test(
+        &code,
+        &["remaining(&self) -> &[u8]"],
+        &["remaining_mut", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn resized_view_rejects_escapes_and_overlapping_borrows() {
+    for body in [
+        "let p = b.remaining(); b.storage = realloc(b.storage as *mut c_void, n + 1) as *mut u8; *p",
+        "let f = Bytes::remaining; *f(&b) + *b.remaining()",
+        "extern \"C\" { fn save(ptr: *mut u8); } save(b.remaining()); *b.remaining()",
+        "let p = b.remaining(); let q = b.remaining(); *p = *q; 0",
+        "*b.remaining().offset(-1)",
+        "let p = b.remaining().offset(-1); *p",
+        "let owned = b; *owned.remaining() = 1; *owned.remaining()",
+    ] {
+        run_test(
+            &RESIZED_VIEW.replace("BODY", body),
+            &["storage: *mut u8", "-> *mut u8"],
+            &["fn remaining_mut", ".resize("],
+        );
+    }
+}
+
 #[test]
 fn realloc_field_uses_slice_accessors_and_cleanup() {
     run_test(

@@ -158,9 +158,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
                 _ => {}
             }
-            if !array.uses.iter().all(|&id| self.array_use(id, Some(array))) {
-                continue;
-            }
             let mut sources = Vec::new();
             let mut kind = PtrKind::BoxedSlice;
             for &init in &array.initializers {
@@ -186,6 +183,23 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 } else {
                     continue 'owner;
                 }
+            }
+            let mut views = Vec::new();
+            for &id in &array.uses {
+                if self.array_use(id, Some(array)) {
+                    continue;
+                }
+                let Place::Field(slot) = owner else { continue 'owner };
+                let Some(view) = self
+                    .array_view(slot, id)
+                    .filter(|_| kind == PtrKind::BoxedSlice)
+                else {
+                    continue 'owner;
+                };
+                views.push(view);
+            }
+            for view in views {
+                self.install_view(view);
             }
             for id in sources {
                 self.raw_bridge_bindings.remove(&id);
