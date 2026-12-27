@@ -25,6 +25,16 @@ pub mod mutability;
 #[cfg(test)]
 mod tests;
 
+fn is_raw_pointer_method(tcx: TyCtxt<'_>, callee: DefId) -> bool {
+    tcx.impl_of_method(callee).is_some_and(|implementation| {
+        tcx.trait_id_of_impl(implementation).is_none()
+            && tcx
+                .type_of(implementation)
+                .instantiate_identity()
+                .is_raw_ptr()
+    })
+}
+
 pub struct StructFields {
     fields: encoding::StructFields<Var>,
     carriers: PointerCarriers,

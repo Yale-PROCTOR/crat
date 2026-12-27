@@ -9,6 +9,7 @@ use super::{EnsureNoDeref, MutCtxt, Mutability, conservative_call, place_vars};
 use crate::analyses::type_qualifier::foster::{
     StructFields, Var,
     constraint_system::{BooleanSystem, ConstraintSystem},
+    is_raw_pointer_method,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -91,65 +92,50 @@ pub fn library_call<'tcx>(
         );
     }
 
-    // if it is a library call in core::ptr
-    if def_path
-        .data
-        .first()
-        .map(|d| matches!(d.data, rustc_hir::definitions::DefPathData::TypeNs(s) if s.as_str() == "ptr"))
-        .is_some()
-    {
-        // if it is core::ptr::<..>::..
-        if let Some(d) = def_path.data.get(3)
-            && let rustc_hir::definitions::DefPathData::ValueNs(s) = d.data
-        {
-            match s.as_str() {
-                "is_null" => {
-                    return call_is_null(
-                        destination,
-                        args,
-                        local_decls,
-                        locals,
-                        struct_fields,
-                        database,
-                    );
-                }
-                "offset" => {
-                    return call_offset(
-                        destination,
-                        args,
-                        local_decls,
-                        locals,
-                        struct_fields,
-                        database,
-                    );
-                }
-                "offset_from" => {
-                    return call_offset_from(
-                        destination,
-                        args,
-                        local_decls,
-                        locals,
-                        struct_fields,
-                        database,
-                    );
-                }
-                "addr" => {
-                    // no constraint
-                    return;
-                }
-                _ => {}
+    if is_raw_pointer_method(tcx, callee) {
+        match tcx.item_name(callee).as_str() {
+            "is_null" => {
+                return call_is_null(
+                    destination,
+                    args,
+                    local_decls,
+                    locals,
+                    struct_fields,
+                    database,
+                );
             }
+            "offset" | "add" => {
+                return call_offset(
+                    destination,
+                    args,
+                    local_decls,
+                    locals,
+                    struct_fields,
+                    database,
+                );
+            }
+            "offset_from" => {
+                return call_offset_from(
+                    destination,
+                    args,
+                    local_decls,
+                    locals,
+                    struct_fields,
+                    database,
+                );
+            }
+            "addr" => return,
+            _ => {}
         }
-
-        conservative_call(
-            destination,
-            args,
-            local_decls,
-            locals,
-            struct_fields,
-            database,
-        );
     }
+    conservative_call(
+        destination,
+        args,
+        local_decls,
+        locals,
+        struct_fields,
+        database,
+    );
 }
 
 fn call_is_null<'tcx>(

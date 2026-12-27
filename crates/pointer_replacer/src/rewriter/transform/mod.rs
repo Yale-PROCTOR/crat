@@ -1382,7 +1382,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     panic!("{hir_expr:?}")
                 };
                 let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
-                if let ty::RawPtr(_, raw_mut) = typeck.expr_ty_adjusted(hir_receiver).kind() {
+                if let ty::RawPtr(_, raw_mut) = typeck.expr_ty_adjusted(hir_receiver).kind()
+                    && !self.parent_rewrites_pointer(hir_expr)
+                {
                     self.transform_ptr(
                         receiver,
                         hir_receiver,
@@ -8196,13 +8198,44 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         utils::ir::ty_size(ty1, def_id, self.tcx) == utils::ir::ty_size(ty2, def_id, self.tcx)
     }
 
+    // The visitor runs bottom up. Leave the original base intact when a
+    // consumer will project the whole offset chain. Other uses such as
+    // p.add(i).write(x) still need a raw receiver.
+    fn parent_rewrites_pointer(&self, expr: &hir::Expr<'tcx>) -> bool {
+        for (_, node) in self.tcx.hir_parent_iter(expr.hir_id) {
+            if let hir::Node::LetStmt(stmt) = node
+                && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
+            {
+                return self.effective_ptr_kind(id).is_some();
+            }
+            let hir::Node::Expr(parent) = node else { return false };
+            return match parent.kind {
+                hir::ExprKind::Cast(..) if hir_expr_ty_is_raw_ptr(self.tcx, parent) => continue,
+                hir::ExprKind::MethodCall(method, ..) => match method.ident.as_str() {
+                    "offset" => continue,
+                    "add" | "offset_from" => true,
+                    _ => false,
+                },
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
+                    !matches!(self.expr_ctx(parent), ExprCtx::ImmediatelyAddrTaken)
+                }
+                hir::ExprKind::Call(..)
+                | hir::ExprKind::Assign(..)
+                | hir::ExprKind::Binary(..)
+                | hir::ExprKind::Ret(..) => true,
+                _ => false,
+            };
+        }
+        false
+    }
+
     fn get_mutability_decision(&self, hexpr: &hir::Expr<'tcx>) -> Option<bool> {
         // find the root of this hir expr and if it's a path, get its decision from ptr_kinds and return its mutability
         let mut curr_expr = hexpr;
         loop {
             match &curr_expr.kind {
                 hir::ExprKind::MethodCall(seg, receiver, ..)
-                    if seg.ident.name.as_str() == "offset" =>
+                    if matches!(seg.ident.as_str(), "offset" | "add") =>
                 {
                     curr_expr = receiver;
                 }

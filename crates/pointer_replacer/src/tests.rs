@@ -3326,15 +3326,60 @@ extern "C" {
 pub unsafe fn fill() -> *mut i32 {
     let mut p: *mut i32 = realloc(std::ptr::null_mut(), 4 * std::mem::size_of::<i32>());
     *p.add(1usize) = 5;
+    p.add(2usize).write(6);
     p
 }
 "#,
         &[
             "pub unsafe fn fill() -> Option<Box<[i32]>>",
-            "Option<Box<[i32]>>",
-            ".as_mut_ptr().add(1usize)",
+            "[(1usize) as usize..]",
+            ".as_mut_ptr().add(2usize).write(6)",
         ],
-        &["Box::leak(", "Box::into_raw("],
+        &[".add(1usize)", "Box::leak(", "Box::into_raw("],
+    );
+}
+
+#[test]
+fn add_dereferences_borrow_promoted_parameters() {
+    run_test(
+        r#"
+unsafe fn copy(dst: *mut u8, src: *mut u8, i: usize) {
+    *dst.add(i) = *src.add(i).add(1);
+}
+"#,
+        &["dst: &mut [u8]", "src: &[u8]"],
+        &[".as_mut_ptr()", ".as_ptr()", ".add(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn realloc_field_add_reads_and_writes_use_the_boxed_slice() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+struct Buffer { data: *mut u8, next: usize }
+unsafe fn load(p: *const u8) -> u8 { *p.add(0) }
+unsafe fn take(b: *mut Buffer) -> u8 {
+    let next = (*b).next;
+    (*b).next += 1;
+    *(*b).data.add(next)
+}
+unsafe fn example(i: usize) -> u8 {
+    let mut b = Buffer { data: malloc(2) as *mut u8, next: i };
+    b.data = realloc(b.data as *mut c_void, 4) as *mut u8;
+    *b.data.add(i) = 7;
+    let value = take(&mut b) ^ load(b.data.add(i));
+    free(b.data as *mut c_void);
+    value
+}
+"#,
+        &["data: Box<[u8]>", ".resize(", "b.next += 1", "= 7;"],
+        &[".as_mut_ptr()", ".as_ptr()", ".add(", ".offset("],
     );
 }
 

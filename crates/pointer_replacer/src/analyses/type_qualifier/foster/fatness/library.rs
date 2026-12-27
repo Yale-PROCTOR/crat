@@ -9,6 +9,7 @@ use super::{Fatness, place_vars};
 use crate::analyses::type_qualifier::foster::{
     StructFields, Var,
     constraint_system::{BooleanSystem, ConstraintSystem},
+    is_raw_pointer_method,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -32,43 +33,27 @@ pub fn library_call<'tcx>(
         database.bottom(var);
         return;
     }
-    let def_path = tcx.def_path(callee);
-    // if it is a library call in core::ptr
-    if def_path
-        .data.first()
-        .map(|d| matches!(d.data, rustc_hir::definitions::DefPathData::TypeNs(s) if s.as_str() == "ptr"))
-        .is_some()
-    {
-        // if it is core::ptr::<..>::..
-        if let Some(d) = def_path.data.get(3)
-            && let rustc_hir::definitions::DefPathData::ValueNs(s) = d.data {
-                match s.as_str() {
-                    "offset" => {
-                        call_offset(
-                            destination,
-                            args,
-                            local_decls,
-                            locals,
-                            struct_fields,
-                            database,
-                        )
-                    }
-                    "offset_from" => {
-                        call_offset_from(
-                            destination,
-                            args,
-                            local_decls,
-                            locals,
-                            struct_fields,
-                            database,
-                        )
-                    }
-                    "addr" => {
-                        // no constraint
-                    }
-                    _ => {}
-                }
-            }
+    if !is_raw_pointer_method(tcx, callee) {
+        return;
+    }
+    match tcx.item_name(callee).as_str() {
+        "offset" | "add" => call_offset(
+            destination,
+            args,
+            local_decls,
+            locals,
+            struct_fields,
+            database,
+        ),
+        "offset_from" => call_offset_from(
+            destination,
+            args,
+            local_decls,
+            locals,
+            struct_fields,
+            database,
+        ),
+        _ => {}
     }
 }
 
