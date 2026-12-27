@@ -152,15 +152,20 @@ impl super::TransformVisitor<'_> {
             let base = local_id(receiver)?;
             if method.ident.as_str() != "as_ptr"
                 || distances.iter().any(|&(_, other)| other != base)
-                || !ty.peel_refs().is_slice()
             {
                 return None;
             }
+            let input = tcx.hir_name(base);
+            let bytes = if ty.peel_refs().is_slice() {
+                input.to_string()
+            } else {
+                let method = utils::ir::c_string_bytes_method(tcx, ty)?;
+                format!("{input}.{method}()")
+            };
             for (id, _) in distances {
-                let input = tcx.hir_name(base);
                 self.replacements.insert(
                     id,
-                    utils::expr!("(({input}.len() - {name}.len()) as isize)"),
+                    utils::expr!("(({bytes}.len() - {name}.len()) as isize)"),
                 );
             }
             for position in positions {

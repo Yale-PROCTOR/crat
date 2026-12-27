@@ -12,7 +12,7 @@ tempfile = "3.19"
 bytemuck = { version = "1.24.0", features = ["derive", "min_const_generics", "must_cast"] }
 xj_scanf = "0.3.0"
 proctor-libc = "0.4.0"
-nix = { version = "0.31.3", features = ["user", "signal", "resource", "fs"] }
+nix = { version = "0.31.3", features = ["user", "signal", "resource", "fs", "inotify", "poll"] }
 rustix = { version = "1", features = ["fs", "param", "process", "system", "termios", "thread", "time"] }
 fastrand = "2"
 lexopt = "0.3.2"

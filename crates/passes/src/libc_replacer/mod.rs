@@ -40,6 +40,7 @@ pub struct TransformationResult {
     pub xj_scanf: bool,
     pub nix: bool,
     pub nix_fs: bool,
+    pub nix_signal: bool,
     pub rustix_features: Vec<&'static str>,
     pub fastrand: bool,
     pub socket2: bool,
@@ -93,6 +94,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         env_captures: FxHashMap::default(),
         nix: false,
         nix_fs: false,
+        nix_signal: false,
         rustix_features: Default::default(),
         fastrand: false,
         errno_calls,
@@ -122,6 +124,7 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
         nix_fs: visitor.nix_fs,
+        nix_signal: visitor.nix_signal,
         rustix_features: visitor.rustix_features.into_iter().collect(),
         fastrand: visitor.fastrand,
         socket2: !visitor.sockets.is_empty(),
@@ -145,6 +148,7 @@ struct TransformVisitor<'tcx> {
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
     nix_fs: bool,
+    nix_signal: bool,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
     errno_calls: errno::ErrnoCalls,
@@ -727,6 +731,7 @@ impl TransformVisitor<'_> {
                 self.rustix_features.insert("param");
                 return Some(expr!("::rustix::param::page_size() as i32"));
             }
+            "kill" | "raise" | "pause" => return self.signal_call(name, args),
             "clock_gettime" | "gettimeofday" | "nanosleep" => return self.clock_call(name, args),
             "clock" if args.is_empty() => {
                 self.rustix_features.insert("time");
@@ -746,8 +751,8 @@ impl TransformVisitor<'_> {
                 ));
             }
             "uname" => return self.system_name(args),
-            "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fcntl"
-            | "posix_fadvise" | "copy_file_range" => {
+            "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fstatfs"
+            | "fcntl" | "posix_fadvise" | "copy_file_range" => {
                 let call = self.ast_to_hir.get_expr(id, self.tcx)?;
                 let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
                 return self.descriptor_call(name, args, ty);
@@ -799,7 +804,7 @@ impl TransformVisitor<'_> {
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,
             "sprintf" | "snprintf" => self.transform_string_print(name, args)?,
             "perror" => return self.transform_perror(args.first()?),
-            "stat" => return self.stat_metadata(args),
+            "stat" | "lstat" => return self.stat_metadata(name, args),
             "eaccess" => return self.effective_access(args),
             "getcwd" => return self.current_directory(args),
             // Point lookups do not need a persistent password database cursor.

@@ -596,16 +596,19 @@ fn main() {
             Pass::Libc => {
                 let res = run_compiler_on_path(&file, libc_replacer::replace_libc).unwrap();
                 publish_stdio_dependencies(&dir, res.proctor_libc, res.xj_scanf);
-                if res.nix || res.nix_fs {
+                if res.nix || res.nix_fs || res.nix_signal {
+                    let mut features = vec!["user"];
+                    if res.nix_fs {
+                        features.push("fs");
+                    }
+                    if res.nix_signal {
+                        features.push("signal");
+                    }
                     utils::dependency::ensure_crates_io_dependency_with_features(
                         &dir.join("Cargo.toml"),
                         "nix",
                         "0.31.3",
-                        if res.nix_fs {
-                            &["user", "fs"]
-                        } else {
-                            &["user"]
-                        },
+                        &features,
                     )
                     .unwrap();
                 }

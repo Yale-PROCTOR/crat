@@ -272,6 +272,88 @@ unsafe fn inspect(fd: BorrowedFd<'_>) -> u64 {
 }
 
 #[test]
+fn metadata_keeps_both_parts_of_the_modification_time() {
+    let code = r#"
+#[derive(Default)]
+struct Timespec { tv_sec: i64, tv_nsec: i64 }
+#[derive(Default)]
+struct Info { st_mtim: Timespec, st_mode: u32 }
+extern "C" {
+    fn fstat(fd: i32, out: *mut Info) -> i32;
+    fn lstat(path: *const i8, out: *mut Info) -> i32;
+}
+unsafe fn inspect(path: &std::ffi::CStr) -> bool {
+    let mut a = Info::default();
+    let mut b = Info::default();
+    fstat(0, &mut a) == 0 && lstat(path.as_ptr(), &mut b) == 0 &&
+        a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "___stat.st_mtime as",
+            "___stat.st_mtime_nsec as",
+            "::std::fs::symlink_metadata(",
+            "MetadataExt::mtime(",
+            "MetadataExt::mtime_nsec(",
+        ],
+        &["::std::fs::metadata(", ".st_mode =", "lstat(path.as_ptr()"],
+    );
+    assert!(result.nix_fs);
+}
+
+#[test]
+fn fstatfs_requires_exclusive_use_of_the_filesystem_type() {
+    let code = r#"
+#[derive(Default)]
+struct Info { f_type: i64, f_bsize: i64 }
+extern "C" { fn fstatfs(fd: i32, out: *mut Info) -> i32; }
+unsafe fn inspect() -> i64 {
+    let mut fs = Info::default();
+    if fstatfs(0, &mut fs) != 0 { return -1; }
+    fs.f_type
+}
+"#;
+    let result = run_test(
+        code,
+        &["fs.f_type =", "filesystem_type().0"],
+        &["fstatfs(0,"],
+    );
+    assert!(result.nix_fs);
+    run_test(
+        &code.replace("fs.f_type", "fs.f_type + fs.f_bsize"),
+        &["fstatfs(0,"],
+        &["filesystem_type()"],
+    );
+}
+
+#[test]
+fn signal_rewrites_only_cover_process_probes_and_broken_pipes() {
+    let result = run_test(
+        r#"
+extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn raise(signal: i32) -> i32;
+    fn pause() -> i32;
+}
+unsafe fn probe(pid: i32, signal: i32) -> i32 {
+    kill(pid, 0) + raise(13) + pause() + kill(pid, 1) + raise(signal)
+}
+"#,
+        &[
+            "Pid::from_raw(pid)",
+            "Signal::SIGPIPE",
+            "::nix::unistd::pause()",
+            "kill(pid, 1)",
+            "raise(signal)",
+        ],
+        &["kill(pid, 0)", "raise(13)"],
+    );
+    assert!(result.nix_signal);
+}
+
+#[test]
 fn borrowed_descriptors_keep_unbuffered_io_and_metadata() {
     let result = run_test(
         r#"
@@ -292,7 +374,8 @@ unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8], mode: i32) -> i64 {
     let mut info = Info { st_dev: 0, st_ino: 0 };
     fstat(fd.as_raw_fd(), &raw mut info);
     if info.st_dev == info.st_ino { return -1; }
-    fcntl(1, 3);
+    let flags = fcntl(1, 3);
+    fcntl(fd.as_raw_fd(), 4, flags | 2048);
     ftruncate(fd.as_raw_fd(), 0);
     lseek(fd.as_raw_fd(), 0, 1);
     lseek(fd.as_raw_fd(), -7, mode);
@@ -308,6 +391,8 @@ unsafe fn inspect(fd: BorrowedFd<'_>, buf: &mut [u8], mode: i32) -> i64 {
             "info.st_dev =",
             "info.st_ino =",
             "FcntlArg::F_GETFL",
+            "FcntlArg::F_SETFL",
+            "OFlag::from_bits_retain",
             "::nix::unistd::ftruncate(",
             "Whence::SeekCur",
             "match mode",
@@ -490,6 +575,23 @@ unsafe fn other(mut t: timespec, tz: *mut i8, tv: *mut timeval, id: i32) {
     assert_eq!(
         result.rustix_features,
         ["param", "process", "thread", "time"]
+    );
+}
+
+#[test]
+fn print_reads_conditional_byte_strings_with_different_lengths() {
+    run_test(
+        r#"
+extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
+unsafe fn report(active: bool, p: *const i8) {
+    error(1, 0, b"%s\0" as *const u8 as *const i8,
+        if active { b"msg\0" as *const u8 as *const i8 } else { b"\0" as *const u8 as *const i8 });
+    error(0, 0, b"%s\0" as *const u8 as *const i8,
+        if active { p } else { b"\0" as *const u8 as *const i8 });
+}
+"#,
+        &["Argument::String", "if active", "error(0, 0,"],
+        &["error(1, 0,", "from_ptr"],
     );
 }
 
@@ -1700,6 +1802,33 @@ pub unsafe fn parse(s: &[i8], other: &[i8]) -> isize {
         &code.replace("offset_from(s.", "offset_from(other."),
         &["end.offset_from(other."],
         &["end.len()"],
+    );
+}
+
+#[test]
+fn strtod_borrows_the_remainder_from_a_c_string_including_its_terminator() {
+    let code = r#"
+extern "C" { fn strtod(s: *const i8, end: *mut *mut i8) -> f64; }
+pub unsafe fn parse(s: &std::ffi::CStr) -> isize {
+    let mut end = std::ptr::null_mut();
+    strtod(s.as_ptr(), &raw mut end);
+    if end == s.as_ptr().cast_mut() || *end != 0 { return -1; }
+    end.offset_from(s.as_ptr().cast_mut())
+}
+"#;
+    run_test(
+        code,
+        &[
+            "end: &[i8]",
+            "s.to_bytes_with_nul().len() - end.len()",
+            "end.as_ptr()",
+        ],
+        &["*end", "offset_from", "from_ptr"],
+    );
+    run_test(
+        &code.replace("&std::ffi::CStr", "std::ffi::CString"),
+        &["s.as_bytes_with_nul().len() - end.len()"],
+        &["*end", "offset_from", "from_ptr"],
     );
 }
 

@@ -116,6 +116,26 @@ impl TransformVisitor<'_> {
         errno::eval_to_int(e, self.tcx)
     }
 
+    pub(super) fn signal_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
+        let result = match (name, args) {
+            ("kill", [pid, sig]) if self.constant_int(sig) == Some(0) => {
+                let pid = pprust::expr_to_string(pid);
+                expr!(
+                    "::nix::sys::signal::kill(::nix::unistd::Pid::from_raw({pid}), None).map_or(-1, |_| 0)"
+                )
+            }
+            ("raise", [sig]) if self.constant_int(sig) == Some(13) => {
+                expr!(
+                    "::nix::sys::signal::raise(::nix::sys::signal::Signal::SIGPIPE).map_or(-1, |_| 0)"
+                )
+            }
+            ("pause", []) => expr!("{{ ::nix::unistd::pause(); -1i32 }}"),
+            _ => return None,
+        };
+        self.nix_signal = true;
+        Some(result)
+    }
+
     fn descriptor(&self, fd: &Expr) -> Option<String> {
         match self.constant_int(fd) {
             Some(0) => Some("&::std::io::stdin()".to_owned()),
@@ -186,6 +206,7 @@ impl TransformVisitor<'_> {
         // Linux ioctl and fcntl request numbers.
         const FIONREAD: i32 = 0x541b;
         const F_GETFL: i32 = 3;
+        const F_SETFL: i32 = 4;
         let result = match (op, args) {
             ("ioctl", [request, dst]) => {
                 if self.constant_int(request) != Some(FIONREAD) {
@@ -231,12 +252,52 @@ impl TransformVisitor<'_> {
                 let name = self.tcx.hir_name(binding);
                 let stores = fields
                     .into_iter()
-                    .map(|(field, _)| format!("{name}.{field} = ___stat.{field} as _;"))
+                    .map(|(field, _)| match field {
+                        "st_mtim" => format!(
+                            "{name}.st_mtim.tv_sec = ___stat.st_mtime as _;
+                             {name}.st_mtim.tv_nsec = ___stat.st_mtime_nsec as _;"
+                        ),
+                        _ => format!("{name}.{field} = ___stat.{field} as _;"),
+                    })
                     .collect::<String>();
                 expr!("::nix::sys::stat::fstat({file}).map_or(-1, |___stat| {{ {stores} 0 }})")
             }
+            ("fstatfs", [dst]) => {
+                let dst = self.ast_to_hir.get_expr(unwrap_paren(dst).id, self.tcx)?;
+                let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else {
+                    return None;
+                };
+                let binding = local_id(record)?;
+                let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
+                let uses = self.uses.get(&binding)?;
+                if uses.len() < 2 {
+                    return None;
+                }
+                for &id in uses {
+                    if id != record.hir_id
+                        && !matches!(parent_expr(self.tcx, id)?.kind,
+                        hir::ExprKind::Field(_, field) if field.as_str() == "f_type")
+                    {
+                        return None;
+                    }
+                }
+                let name = self.tcx.hir_name(binding);
+                expr!(
+                    "::nix::sys::statfs::fstatfs({file}).map_or(-1, |___fs| {{
+                    {name}.f_type = ___fs.filesystem_type().0 as _;
+                    0
+                }})"
+                )
+            }
             ("fcntl", [action]) if self.constant_int(action) == Some(F_GETFL) => {
                 expr!("::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::F_GETFL).unwrap_or(-1)")
+            }
+            ("fcntl", [action, flags]) if self.constant_int(action) == Some(F_SETFL) => {
+                let flags = pprust::expr_to_string(flags);
+                expr!(
+                    "::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::F_SETFL(
+                    ::nix::fcntl::OFlag::from_bits_retain(({flags}) as i32))).unwrap_or(-1)"
+                )
             }
             ("posix_fadvise", [offset, len, advice]) => {
                 let advice = match self.constant_int(advice)? {
@@ -394,11 +455,16 @@ impl TransformVisitor<'_> {
         ))
     }
 
-    pub(super) fn stat_metadata(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn stat_metadata(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
         let [path, dst] = args else { return None };
         let bytes = self.c_byte_slice(path)?;
+        let op = if name == "lstat" {
+            "symlink_metadata"
+        } else {
+            "metadata"
+        };
         let source = format!(
-            "::std::fs::metadata(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+            "::std::fs::{op}(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
                 ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes()))"
         );
         self.metadata_output(dst, &source)
@@ -496,8 +562,12 @@ impl TransformVisitor<'_> {
     pub(super) fn metadata_output(&self, dst: &Expr, source: &str) -> Option<Expr> {
         let (binding, fields) = self.metadata_fields(dst)?;
         let name = self.tcx.hir_name(binding);
-        let stores = fields.into_iter().map(|(field, method)| {
-            format!("{name}.{field} = ::std::os::unix::fs::MetadataExt::{method}(&___metadata) as _;")
+        let stores = fields.into_iter().map(|(field, method)| match field {
+            "st_mtim" => format!(
+                "{name}.st_mtim.tv_sec = ::std::os::unix::fs::MetadataExt::mtime(&___metadata) as _;
+                 {name}.st_mtim.tv_nsec = ::std::os::unix::fs::MetadataExt::mtime_nsec(&___metadata) as _;"
+            ),
+            _ => format!("{name}.{field} = ::std::os::unix::fs::MetadataExt::{method}(&___metadata) as _;"),
         }).collect::<String>();
         // std can probe more than one system call. Use the returned error
         // even if a later probe changed errno.
@@ -525,6 +595,7 @@ fn metadata_field(e: &hir::Expr<'_>) -> Option<(&'static str, &'static str)> {
         "st_dev" => Some(("st_dev", "dev")),
         "st_ino" => Some(("st_ino", "ino")),
         "st_mode" => Some(("st_mode", "mode")),
+        "st_mtim" => Some(("st_mtim", "mtime")),
         "st_size" => Some(("st_size", "size")),
         "st_blksize" => Some(("st_blksize", "blksize")),
         _ => None,

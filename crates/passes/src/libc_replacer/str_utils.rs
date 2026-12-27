@@ -10,6 +10,18 @@ use rustc_hir::{
 };
 use rustc_middle::ty;
 
+fn byte_literal(expr: &Expr) -> Option<String> {
+    let lit = utils::ast::unwrap_cast_and_paren(expr);
+    matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
+        .then(|| pprust::expr_to_string(lit))
+}
+
+fn literal_block(block: &Block) -> Option<String> {
+    let [stmt] = block.stmts.as_slice() else { return None };
+    let StmtKind::Expr(expr) = &stmt.kind else { return None };
+    byte_literal(expr)
+}
+
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn c_byte_slice(&mut self, s: &Expr) -> Option<String> {
         self.byte_slice(s, false, false)
@@ -64,11 +76,20 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         {
             let code = pprust::expr_to_string(&call.receiver);
             (format!("({code}).{method}()"), self.tcx.types.u8)
+        } else if !mutable && let Some(lit) = byte_literal(s) {
+            (lit, self.tcx.types.u8)
         } else if !mutable
-            && let lit = utils::ast::unwrap_cast_and_paren(s)
-            && matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
+            && let ExprKind::If(cond, yes, Some(no)) = &utils::ast::unwrap_cast_and_paren(s).kind
+            && let ExprKind::Block(no, None) = &no.kind
         {
-            (pprust::expr_to_string(lit), self.tcx.types.u8)
+            // The two byte strings can have different array lengths.
+            let cond = pprust::expr_to_string(cond);
+            let yes = literal_block(yes)?;
+            let no = literal_block(no)?;
+            (
+                format!("(if {cond} {{ &{yes}[..] }} else {{ &{no}[..] }})"),
+                self.tcx.types.u8,
+            )
         } else {
             return None;
         };
