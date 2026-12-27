@@ -365,7 +365,13 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                                         .any(|&id| self.mutating_calls.contains(&(call, id)))
                                 })
                         }
-                        hir::ExprKind::Match(scrutinee, ..) => scrutinee.hir_id == hir_expr.hir_id,
+                        // A match can copy fields without moving the whole scrutinee.
+                        // Keep that match inside the borrow for non-Copy values.
+                        hir::ExprKind::Match(scrutinee, ..) => {
+                            scrutinee.hir_id == hir_expr.hir_id
+                                && (!scrutinee.is_syntactic_place_expr()
+                                    || is_copy_expr(self.tcx, scrutinee))
+                        }
                         _ => false,
                     }
                     && !self.hir_expr_type_contains_ref_or_raw_ptr(hir_expr)
@@ -457,6 +463,60 @@ fn get_static_from_hir_expr(expr: &hir::Expr<'_>) -> Option<LocalDefId> {
     }
 }
 
+fn is_copy_expr<'tcx>(tcx: TyCtxt<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
+    let owner = expr.hir_id.owner;
+    tcx.type_is_copy_modulo_regions(
+        ty::TypingEnv::post_analysis(tcx, owner),
+        tcx.typeck(owner).expr_ty(expr),
+    )
+}
+
+// Keep the borrow across a match only for scalar results computed without
+// control transfers or callbacks that could re-enter the borrowed static.
+fn simple_match_value<'tcx>(tcx: TyCtxt<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
+    let typeck = tcx.typeck(expr.hir_id.owner);
+    let ty = typeck.expr_ty(expr);
+    if !ty.is_primitive() && !ty.is_raw_ptr() {
+        return false;
+    }
+    let simple = |value| simple_match_value(tcx, value);
+    let (callee, args) = match expr.kind {
+        hir::ExprKind::Path(_) | hir::ExprKind::Lit(_) => return true,
+        hir::ExprKind::Cast(value, _) => return simple(value),
+        hir::ExprKind::Block(block, _) => {
+            return block.stmts.is_empty() && block.expr.is_some_and(simple);
+        }
+        hir::ExprKind::MethodCall(_, recv, args, _) if simple(recv) => {
+            (typeck.type_dependent_def_id(expr.hir_id), args)
+        }
+        hir::ExprKind::Call(func, args) if matches!(func.kind, hir::ExprKind::Path(_)) => {
+            let ty::FnDef(def, _) = typeck.expr_ty(func).kind() else { return false };
+            (Some(*def), args)
+        }
+        _ => return false,
+    };
+    callee.is_some_and(|def| !def.is_local() && tcx.crate_name(def.krate) == sym::core)
+        && args.iter().all(simple)
+}
+
+fn can_borrow_tail_match<'tcx>(tcx: TyCtxt<'tcx>, id: HirId, arms: &[hir::Arm<'tcx>]) -> bool {
+    let owner = tcx.hir_enclosing_body_owner(id);
+    let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(owner).value.kind else {
+        return false;
+    };
+    block.expr.is_some_and(|tail| tail.hir_id == id)
+        && arms.iter().all(|arm| {
+            arm.guard.is_none()
+                && arm.pat.walk_short(|p| {
+                    !matches!(
+                        p.kind,
+                        hir::PatKind::Binding(BindingMode(ByRef::Yes(_), _), ..)
+                    )
+                })
+                && simple_match_value(tcx, arm.body)
+        })
+}
+
 fn find_context<'a, 'tcx>(
     mut expr: &'a hir::Expr<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -493,10 +553,7 @@ fn find_context<'a, 'tcx>(
                             _ => {
                                 // A method taking a copy by value only reads the static.
                                 if !typeck.expr_adjustments(receiver).is_empty()
-                                    || !tcx.type_is_copy_modulo_regions(
-                                        ty::TypingEnv::post_analysis(tcx, owner),
-                                        typeck.expr_ty(receiver),
-                                    )
+                                    || !is_copy_expr(tcx, receiver)
                                 {
                                     return None;
                                 }
@@ -513,6 +570,15 @@ fn find_context<'a, 'tcx>(
                 hir::ExprKind::AddrOf(_, mutability, _) => {
                     mutated |= mutability.is_mut();
                     expr = parent;
+                    break;
+                }
+                hir::ExprKind::Match(scrutinee, arms, _)
+                    if scrutinee.hir_id == expr.hir_id && !is_copy_expr(tcx, expr) =>
+                {
+                    // Keep the borrow's boundary at the match itself.
+                    if !can_borrow_tail_match(tcx, parent.hir_id, arms) {
+                        return None;
+                    }
                     break;
                 }
                 hir::ExprKind::Assign(lhs, _, _) | hir::ExprKind::AssignOp(_, lhs, _) => {
@@ -701,6 +767,29 @@ unsafe fn f() -> usize {
     }
 
     #[test]
+    fn stored_raw_reborrows_keep_the_array_but_not_the_index() {
+        run_test(
+            r#"
+static mut SRC: [i8; 4] = [0; 4];
+static mut DST: [i8; 4] = [0; 4];
+static mut POS: usize = 0;
+unsafe fn write(x: i8) {
+    let buf = &mut *&raw mut DST;
+    buf[POS] = x;
+    SRC[POS] = x;
+    POS += 1;
+}
+unsafe fn read() -> i8 {
+    let buf = &*&raw const SRC;
+    buf[POS]
+}
+"#,
+            &["static mut SRC:", "static mut DST:", "POS.get()"],
+            &["static mut POS:", "with_borrow"],
+        );
+    }
+
+    #[test]
     fn test_existing_features_and_qualified_statics() {
         let code = r#"
 #![feature(never_type, thread_local_internals, as_array_of_cells)]
@@ -851,6 +940,64 @@ unsafe fn f() {
 fn hit() {}
 "#;
         run_test(code, &["match FLAG.with_borrow("], &["static mut"]);
+    }
+
+    #[test]
+    fn tail_match_borrows_non_copy_scrutinee_to_read_copy_fields() {
+        run_test(
+            r#"
+struct Entry { data: *const u8, index: usize }
+static mut ENTRY: Option<Entry> = None;
+unsafe fn set(data: *const u8) { ENTRY = Some(Entry { data, index: 1 }); }
+unsafe fn get() -> *const u8 {
+    match ENTRY {
+        Some(Entry { data, index }) => data.add(index),
+        None => std::ptr::null(),
+    }
+}
+"#,
+            &["ENTRY.with_borrow(", "match *ENTRY_ref"],
+            &["static mut ENTRY:", "match ENTRY.with_borrow("],
+        );
+    }
+
+    #[test]
+    fn non_copy_match_with_early_return_keeps_its_control_flow() {
+        run_test(
+            r#"
+struct Entry(usize);
+static mut ENTRY: Option<Entry> = None;
+unsafe fn update(n: usize) -> usize {
+    match ENTRY {
+        Some(Entry(i)) => return i,
+        None => {}
+    }
+    ENTRY = Some(Entry(n));
+    n
+}
+"#,
+            &["static mut ENTRY:", "match ENTRY"],
+            &["ENTRY.with_borrow"],
+        );
+    }
+
+    #[test]
+    fn non_copy_match_does_not_hold_a_borrow_across_a_call() {
+        run_test(
+            r#"
+struct Entry(usize);
+static mut ENTRY: Option<Entry> = None;
+unsafe fn init() -> usize { ENTRY = Some(Entry(1)); 1 }
+unsafe fn get() -> usize {
+    match ENTRY {
+        Some(Entry(i)) => i,
+        None => init(),
+    }
+}
+"#,
+            &["static mut ENTRY:", "match ENTRY"],
+            &["ENTRY.with_borrow"],
+        );
     }
 
     #[test]

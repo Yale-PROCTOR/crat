@@ -942,6 +942,29 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             ExprKind::Struct(se) => {
                 self.rewrite_struct_literal_fields(expr.id, se);
             }
+            ExprKind::Tup(elems) => {
+                let Some(tuple) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let hir::ExprKind::Tup(fields) = tuple.kind else { return };
+                let typeck = self.tcx.typeck(tuple.hir_id.owner);
+                let owner = tuple.hir_id.owner.def_id;
+                let returned =
+                    matches!(
+                        parent_expr(self.tcx, tuple.hir_id).map(|e| e.kind),
+                        Some(hir::ExprKind::Ret(_))
+                    ) || (matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
+                        && last_fn_expr(self.tcx, owner).is_some_and(|e| e.hir_id == tuple.hir_id));
+                // Tuple types stay unchanged, even when an element's source is promoted.
+                for (elem, field) in elems.iter_mut().zip(fields) {
+                    if let ty::RawPtr(inner, m) = typeck.expr_ty_adjusted(field).kind() {
+                        let raw = PtrKind::Raw(m.is_mut());
+                        if returned {
+                            self.transform_return_rhs(elem, field, raw, *inner);
+                        } else if self.has_promoted_pointer_base(elem, field) {
+                            self.transform_rhs(elem, field, raw);
+                        }
+                    }
+                }
+            }
             ExprKind::MethodCall(call)
                 if call.seg.ident.name.as_str() == "map_or" && call.args.len() == 2 =>
             {
@@ -1393,6 +1416,20 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     }
                 }
             }
+            ExprKind::MethodCall(call)
+                if matches!(call.seg.ident.as_str(), "cast" | "cast_const" | "cast_mut")
+                    && call.args.is_empty() =>
+            {
+                let Some(method) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let hir::ExprKind::MethodCall(_, receiver, _, _) = method.kind else { return };
+                let typeck = self.tcx.typeck(method.hir_id.owner);
+                if let ty::RawPtr(_, m) = typeck.expr_ty(receiver).kind()
+                    && self.has_promoted_pointer_base(&call.receiver, receiver)
+                {
+                    // Apply offsets in the source element type before the pointer cast.
+                    self.transform_rhs(&mut call.receiver, receiver, PtrKind::Raw(m.is_mut()));
+                }
+            }
             ExprKind::MethodCall(box MethodCall {
                 seg,
                 receiver,
@@ -1461,24 +1498,6 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         .and_then(|sd| sd.output_dec)
                         .unwrap_or(PtrKind::Raw(m.is_mut()));
                     self.transform_return_rhs(ret, hir_ret, kind, lhs_inner_ty);
-                } else if let ty::TyKind::Tuple(tys) = sig.output().kind() {
-                    let ExprKind::Tup(elems) = &mut ret.kind else {
-                        panic!("expected tuple expr for tuple return type")
-                    };
-                    let hir::ExprKind::Tup(hir_elems) = hir_ret.kind else {
-                        panic!("expected HIR tuple expr for tuple return type")
-                    };
-                    for (i, elem_ty) in tys.iter().enumerate() {
-                        if let ty::TyKind::RawPtr(_, m) = elem_ty.kind() {
-                            let (lhs_inner_ty, _) = unwrap_ptr_from_mir_ty(elem_ty).unwrap();
-                            self.transform_return_rhs(
-                                &mut elems[i],
-                                &hir_elems[i],
-                                PtrKind::Raw(m.is_mut()),
-                                lhs_inner_ty,
-                            );
-                        }
-                    }
                 }
             }
             ExprKind::Unary(UnOp::Deref, e) => {
@@ -6212,6 +6231,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
     }
 
+    fn has_promoted_pointer_base(&self, expr: &Expr, hir_expr: &hir::Expr<'tcx>) -> bool {
+        self.ptr_expr(unwrap_cast_and_paren(expr), hir_unwrap_cast(hir_expr))
+            .and_then(|pe| self.ptr_source_kind(&pe))
+            .is_some_and(|kind| !matches!(kind, PtrKind::Raw(_)))
+    }
+
     fn ptr_source_kind(&self, pe: &PtrExpr<'_, 'tcx>) -> Option<PtrKind> {
         if let PtrExprBaseKind::Path(Res::Local(hir_id)) = pe.base_kind {
             return self.effective_ptr_kind(hir_id);
@@ -8249,13 +8274,14 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 hir::ExprKind::Cast(..) if hir_expr_ty_is_raw_ptr(self.tcx, parent) => continue,
                 hir::ExprKind::MethodCall(method, ..) => match method.ident.as_str() {
                     "offset" => continue,
-                    "add" | "offset_from" => true,
+                    "add" | "offset_from" | "cast" | "cast_const" | "cast_mut" => true,
                     _ => false,
                 },
                 hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
                     !matches!(self.expr_ctx(parent), ExprCtx::ImmediatelyAddrTaken)
                 }
                 hir::ExprKind::Call(..)
+                | hir::ExprKind::Tup(..)
                 | hir::ExprKind::Assign(..)
                 | hir::ExprKind::Binary(..)
                 | hir::ExprKind::Ret(..) => true,
@@ -14783,6 +14809,20 @@ fn collect_raw_local_assignment_bindings(
     }
 
     impl<'tcx> Visitor<'tcx> for RawLocalBindingVisitor<'_, 'tcx> {
+        fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+            // Destructuring binds the pointer stored in the original tuple field.
+            if let hir::PatKind::Tuple(fields, _) = pat.kind {
+                for field in fields {
+                    if let hir::PatKind::Binding(_, id, ..) = field.kind
+                        && self.tcx.typeck(id.owner).node_type(id).is_raw_ptr()
+                    {
+                        self.bindings.insert(id);
+                    }
+                }
+            }
+            intravisit::walk_pat(self, pat);
+        }
+
         fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) -> Self::Result {
             if let hir::StmtKind::Let(let_stmt) = stmt.kind
                 && let hir::PatKind::Binding(_, hir_id, _, _) = let_stmt.pat.kind
@@ -14865,7 +14905,7 @@ fn collect_raw_local_assignment_bindings(
             ptr_kinds,
             bindings: FxHashSet::default(),
         };
-        visitor.visit_expr(body.value);
+        visitor.visit_body(body);
         bindings.extend(visitor.bindings);
     }
     bindings

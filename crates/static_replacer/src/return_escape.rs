@@ -35,7 +35,11 @@ pub(crate) fn borrow_stored_outside_statement<'tcx>(
         };
         match parent.kind {
             ExprKind::Assign(_, rhs, _) if rhs.hir_id == expr.hir_id => return has_lifetime(expr),
-            ExprKind::AddrOf(..) | ExprKind::DropTemps(..) | ExprKind::Field(..) => {}
+            // A raw address can be reborrowed as a reference via `&*p` or `&mut *p`.
+            ExprKind::Unary(hir::UnOp::Deref, _)
+            | ExprKind::AddrOf(..)
+            | ExprKind::DropTemps(..)
+            | ExprKind::Field(..) => {}
             ExprKind::Index(base, ..) if base.hir_id == expr.hir_id => {}
             ExprKind::Call(..) | ExprKind::MethodCall(..) if has_lifetime(parent) => {}
             _ => return false,

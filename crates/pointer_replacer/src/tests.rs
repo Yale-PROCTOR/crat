@@ -1108,6 +1108,64 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn pointer_method_cast_uses_the_promoted_offset_receiver() {
+    run_test(
+        r#"
+        use core::ffi::c_void;
+        extern "C" { fn memcmp(x: *const c_void, y: *const c_void, n: usize) -> i32; }
+        pub unsafe fn compare(data: *const c_void, n: usize) -> i32 {
+            let bytes = data.cast::<i8>();
+            memcmp(bytes.offset(n as isize).cast(), bytes.add(n + 1).cast(), n)
+        }
+        "#,
+        &["bytes: &[i8]", ".as_ptr()", ".cast()"],
+        &["bytes.offset(", "bytes.add("],
+    );
+}
+
+#[test]
+fn tuple_stores_and_destructures_raw_pointers_from_promoted_slices() {
+    run_test(
+        r#"
+        static mut POSITION: (*const i8, usize) = (core::ptr::null(), 0);
+        pub unsafe fn save(base: *const i8, index: usize) {
+            if *base.add(index) != 0 {
+                POSITION = (base, index);
+            }
+        }
+        pub unsafe fn restore() -> *const i8 {
+            let (base, index) = POSITION;
+            base.wrapping_add(index)
+        }
+        "#,
+        &["base: &[i8]", "(base).as_ptr()", "base.wrapping_add(index)"],
+        &[".as_deref()"],
+    );
+}
+
+#[test]
+fn tuple_return_and_parameter_keep_projected_pointer_raw() {
+    run_test(
+        r#"
+        pub unsafe fn pair(base: *mut u16, index: usize) -> (*const u16, *mut u16) {
+            *base.add(index) = 1;
+            (base.add(index).cast_const(), base)
+        }
+        pub unsafe fn read((ptr, _): (*const u16, *mut u16)) -> u16 {
+            *ptr
+        }
+        "#,
+        &[
+            "base: &mut [u16]",
+            ".cast_const()",
+            "(base).as_mut_ptr()",
+            "*ptr",
+        ],
+        &["base.add(", "ptr.unwrap()"],
+    );
+}
+
+#[test]
 fn destructuring_assignment_preserves_the_rewritten_call() {
     run_test(
         r#"
