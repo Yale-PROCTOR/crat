@@ -8533,7 +8533,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             let hir::Node::Expr(parent) = parent_node else { return ExprCtx::Rvalue };
             match parent.kind {
-                hir::ExprKind::Field(..) if self.mutable_array_argument(parent) => {
+                hir::ExprKind::Field(..) if self.mutable_array_borrow(parent) => {
                     return ExprCtx::Lvalue;
                 }
                 hir::ExprKind::Cast(..) | hir::ExprKind::Field(..) => {}

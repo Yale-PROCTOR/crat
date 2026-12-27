@@ -3519,6 +3519,82 @@ unsafe fn exercise(n: usize) -> u8 {
 "#;
 
 #[test]
+fn resized_array_element_borrow_coexists_with_a_slice_getter() {
+    let code = RESIZED_VIEW.replace("BODY", "clear(&mut b, n); *b.remaining()");
+    let code = format!(
+        r#"{code}
+unsafe fn clear(b: *mut Bytes, mut end: usize) {{
+    while end > 0 {{
+        end -= 1;
+        let element = (*b).storage.add(end);
+        if *element != 32 {{ break; }}
+        *element = 0;
+    }}
+}}"#
+    );
+    let (preprocessed, changed) =
+        rewrite_array_local_provenance_with_config(&code, &Config::default());
+    assert!(changed);
+    for input in [&code, &preprocessed] {
+        run_test(
+            input,
+            &[
+                "storage: Box<[u8]>",
+                "remaining(&self) -> &[u8]",
+                ".resize(",
+                ".first_mut()",
+            ],
+            &[
+                ".as_mut_ptr()",
+                ".as_ptr()",
+                "from_raw_parts",
+                ".add(",
+                ".offset(",
+            ],
+        );
+    }
+}
+
+#[test]
+fn resized_array_element_borrow_ends_before_the_next_resize() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+}
+unsafe fn read(i: usize) -> u32 {
+    let mut values = calloc(8, 4) as *mut u32;
+    let elem = values.offset(i as isize);
+    let saved = *elem;
+    values = realloc(values as *mut c_void, 64) as *mut u32;
+    *values.add(i) = saved + 1;
+    saved
+}
+"#,
+        &["Box<[u32]>", ".resize(", ".first()"],
+        &[".as_ptr()", "from_raw_parts", ".add(", ".offset("],
+    );
+}
+
+#[test]
+fn resized_array_rejects_escaping_or_conflicting_element_pointers() {
+    for body in [
+        "let p = b.storage.add(1); b.storage = realloc(b.storage as *mut c_void, n + 1) as *mut u8; *p",
+        "let p = b.storage.add(1); *b.storage.add(1) = 1; *p",
+        "let p = b.storage.add(1); let q = b.storage.add(2); *p = *q; 0",
+        "extern \"C\" { fn save(p: *mut u8); } let p = b.storage.add(1); save(p); *p",
+        "let p = b.storage.offset(-1); *p",
+        "let s = &b; let p = s.storage.add(1); *p = 2; *p",
+        "let p = b.storage.add(1); let old = *p; let read = || *p; *b.storage.add(1) = 3; old + read()",
+    ] {
+        let code = RESIZED_VIEW.replace("BODY", &format!("let _ = *b.remaining(); {body}"));
+        run_test(&code, &["storage: *mut u8", "-> *mut u8"], &[".resize("]);
+    }
+}
+
+#[test]
 fn resized_view_selects_borrows_per_call_and_tracks_local_writes() {
     for position in [
         "wrapping_add(self.start)",

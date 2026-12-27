@@ -1,5 +1,5 @@
-//! A method that rebuilds a pointer into a resized array can instead borrow
-//! the corresponding suffix. Decide the borrow at each use of the method.
+//! Borrow individual elements or suffixes of a resized array. Choose shared
+//! or mutable access at each use of a pointer-returning method.
 use super::*;
 
 pub(super) struct View {
@@ -70,6 +70,36 @@ impl<'tcx> Visitor<'tcx> for Calls<'tcx> {
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    fn mutable_array_owner(&self, owner: HirId) -> bool {
+        match self.tcx.typeck(owner.owner).node_type(owner).kind() {
+            ty::Ref(_, _, m) | ty::RawPtr(_, m) => {
+                m.is_mut()
+                    && self
+                        .effective_ptr_kind(owner)
+                        .is_none_or(|kind| kind.is_mut())
+            }
+            _ => matches!(self.tcx.hir_node(owner), hir::Node::Pat(pat)
+                if matches!(pat.kind, hir::PatKind::Binding(BindingMode(_, Mutability::Mut), ..))),
+        }
+    }
+
+    // For `let p = base.add(i)`, keep the existing element reference decision
+    // only if the borrow ends before the owner is used again.
+    pub(super) fn borrowed_array_element(&self, id: HirId) -> bool {
+        let Some(init) = parent_expr(self.tcx, id) else { return false };
+        let hir::ExprKind::MethodCall(_, base, _, _) = init.kind else { return false };
+        let initializer = self.skip_identity_casts(init.hir_id);
+        if base.hir_id != id
+            || !matches!(self.tcx.parent_hir_node(initializer), hir::Node::LetStmt(_))
+        {
+            return false;
+        }
+        let Some(owner) = hir_projection_root_local_id(base) else { return false };
+        let Some((write, Some(binding))) = self.view_use(id, Some(owner)) else { return false };
+        matches!(self.effective_ptr_kind(binding), Some(PtrKind::Ref(m) | PtrKind::OptRef(m)) if m == write)
+            && (!write || self.mutable_array_owner(owner))
+    }
+
     pub(super) fn array_view(&self, slot: StructFieldSlot, field: HirId) -> Option<View> {
         let tcx = self.tcx;
         let method = field.owner.def_id;
@@ -138,20 +168,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             let owner = hir_projection_root_local_id(receiver)?;
             let (write, alias) = self.view_use(call.hir_id, Some(owner))?;
-            if write {
-                let mutable = match tcx.typeck(owner.owner).node_type(owner).kind() {
-                    ty::Ref(_, _, m) | ty::RawPtr(_, m) => {
-                        m.is_mut()
-                            && self
-                                .effective_ptr_kind(owner)
-                                .is_none_or(|kind| kind.is_mut())
-                    }
-                    _ => matches!(tcx.hir_node(owner), hir::Node::Pat(pat)
-                        if matches!(pat.kind, hir::PatKind::Binding(BindingMode(_, Mutability::Mut), ..))),
-                };
-                if !mutable {
-                    return None;
-                }
+            if write && !self.mutable_array_owner(owner) {
+                return None;
             }
             calls.push((call.hir_id, write, alias));
         }
@@ -258,9 +276,19 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         };
         let owner = owner?;
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(alias) else { return None };
-        if tcx.typeck(alias.owner).node_type(alias) != source_ty
+        let typeck = tcx.typeck(alias.owner);
+        if typeck.node_type(alias) != source_ty
             || (assignment.is_some()
                 && stmt.init.is_some_and(|e| !hir_is_null_like_ptr_arg(tcx, e)))
+        {
+            return None;
+        }
+        // path_uses visits the enclosing body only. A captured pointer may
+        // still be in use when the owner is borrowed again outside the closure.
+        if typeck
+            .closure_min_captures
+            .items()
+            .any(|(_, captures)| captures.contains_key(&alias) || captures.contains_key(&owner))
         {
             return None;
         }

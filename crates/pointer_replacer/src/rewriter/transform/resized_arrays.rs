@@ -186,7 +186,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             let mut views = Vec::new();
             for &id in &array.uses {
-                if self.array_use(id, Some(array)) {
+                if self.array_use(id, Some(array)) || self.borrowed_array_element(id) {
                     continue;
                 }
                 let Place::Field(slot) = owner else { continue 'owner };
@@ -326,7 +326,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         })
     }
 
-    pub(super) fn mutable_array_argument(&self, field: &'tcx hir::Expr<'tcx>) -> bool {
+    pub(super) fn mutable_array_borrow(&self, field: &'tcx hir::Expr<'tcx>) -> bool {
         if self.resized_arrays.fields.is_empty()
             || !hir_struct_field_slot(self.tcx, field)
                 .is_some_and(|slot| self.resized_arrays.fields.contains_key(&slot))
@@ -349,7 +349,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 _ => return false,
             }
         }
-        false
+        // A local element reference must also reborrow the enclosing
+        // object mutably, e.g. through Option<&mut T>::as_deref_mut.
+        let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(arg.hir_id) else { return false };
+        let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return false };
+        matches!(
+            self.effective_ptr_kind(id),
+            Some(PtrKind::Ref(true) | PtrKind::OptRef(true))
+        )
     }
 
     pub(super) fn boxed_slice_view(
