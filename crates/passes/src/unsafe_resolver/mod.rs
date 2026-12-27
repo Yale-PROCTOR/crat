@@ -392,7 +392,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
             && matches!(block.rules, ast::BlockCheckMode::Unsafe(..))
             && let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let owner = id.owner.def_id
-            && self.tcx.def_kind(owner) == DefKind::Fn
+            && matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
             && !self.unsafe_fns.contains(&owner)
         {
             block.rules = ast::BlockCheckMode::Default;
@@ -734,10 +734,10 @@ impl unsafety::UnsafetyHandler for UnsafetyHandler {
 fn find_unsafe_fns(tcx: TyCtxt<'_>, callbacks: &Callbacks) -> FxHashSet<LocalDefId> {
     let mut call_graph = FxHashMap::default();
     let mut self_unsafe_fns = FxHashSet::default();
-    for item_id in tcx.hir_free_items() {
-        let def_id = item_id.owner_id.def_id;
-        let item = tcx.hir_item(item_id);
-        let hir::ItemKind::Fn { sig, .. } = item.kind else { continue };
+    for def_id in tcx.hir_body_owners() {
+        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+            continue;
+        }
         let mut handler = UnsafetyHandler::default();
         unsafety::check_unsafety(def_id, &mut handler, tcx);
         for span in handler.indirect {
@@ -748,7 +748,7 @@ fn find_unsafe_fns(tcx: TyCtxt<'_>, callbacks: &Callbacks) -> FxHashSet<LocalDef
             }
         }
         call_graph.insert(def_id, handler.callees);
-        if handler.is_unsafe || sig.decl.c_variadic {
+        if handler.is_unsafe || tcx.fn_sig(def_id).skip_binder().c_variadic() {
             self_unsafe_fns.insert(def_id);
         }
     }

@@ -3339,6 +3339,211 @@ pub unsafe fn fill() -> *mut i32 {
 }
 
 #[test]
+fn realloc_field_moves_allocation_and_preserves_index() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+#[derive(Copy, Clone)]
+struct Reader { bytes: *mut u8, next: usize }
+unsafe fn grow(r: *mut Reader, n: usize) {
+    (*r).bytes = realloc((*r).bytes as *mut c_void, n) as *mut u8;
+}
+unsafe fn read(r: *mut Reader) -> u8 {
+    let i = (*r).next;
+    (*r).next += 1;
+    *(*r).bytes.offset(i as isize)
+}
+unsafe fn example() -> u8 {
+    let ptr = malloc(2) as *mut u8;
+    *ptr.offset(1) = 5;
+    let mut r = Reader { bytes: ptr, next: 1 };
+    grow(&mut r, 20);
+    let result = read(&mut r);
+    free(r.bytes as *mut c_void);
+    result
+}
+"#,
+        &[
+            "bytes: Box<[u8]>",
+            ".into_vec()",
+            ".resize(",
+            ".into_boxed_slice()",
+        ],
+        &["= realloc(", "Box::from_raw", ".offset("],
+    );
+}
+
+#[test]
+fn realloc_local_uses_element_count_and_evaluates_size_once() {
+    let code = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn new_size() -> usize;
+}
+unsafe fn example() -> u32 {
+    let mut p = calloc(4, 4) as *mut u32;
+    *p.offset(2) = 3;
+    p = realloc(p as *mut c_void, new_size()) as *mut u32;
+    let result = *p.offset(2);
+    free(p as *mut c_void);
+    result
+}
+"#;
+    let (s, _) = rewrite_with_config(code, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("Box<[u32]>") && s.contains(".resize("), "{s}");
+    assert!(s.contains("size_of::<u32>()"), "{s}");
+    assert_eq!(s.matches("new_size()").count(), 2, "{s}");
+    assert!(!s.contains("= realloc("), "{s}");
+}
+
+#[test]
+fn realloc_local_accepts_initially_null_storage() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+unsafe fn example() {
+    let mut p: *mut i8 = std::ptr::null_mut();
+    for n in 1..5usize {
+        p = realloc(p as *mut c_void, n) as *mut i8;
+        *p.offset(n as isize - 1) = 1;
+    }
+    free(p as *mut c_void);
+}
+"#,
+        &[
+            "Option<Box<[i8]>>",
+            ".take().unwrap_or_default()",
+            ".resize(",
+        ],
+        &["= realloc(", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn realloc_field_accepts_initially_null_storage() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+struct Bytes { data: *mut u8 }
+unsafe fn example() -> u8 {
+    let mut b = Bytes { data: std::ptr::null_mut() };
+    b.data = realloc(b.data as *mut c_void, 4) as *mut u8;
+    *b.data = 1;
+    let first = *b.data;
+    free(b.data as *mut c_void);
+    first
+}
+"#,
+        &["data: Option<Box<[u8]>>", ".resize(", ".take()"],
+        &["= realloc(", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn realloc_field_uses_slice_accessors_and_cleanup() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+struct Bytes { data: *mut i8, len: usize }
+impl Bytes {
+    fn view(&self) -> &[i8] {
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+    fn view_mut(&mut self) -> &mut [i8] {
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+impl Drop for Bytes {
+    fn drop(&mut self) { unsafe { free(self.data as *mut c_void); } }
+}
+unsafe fn example(n: usize) -> i8 {
+    let data = calloc(2, 1) as *mut i8;
+    let mut b = Bytes { data, len: 2 };
+    b.view_mut()[0] = 1;
+    b.data = realloc(b.data as *mut c_void, n) as *mut i8;
+    b.len = n;
+    b.view()[0]
+}
+"#,
+        &["data: Box<[i8]>", ".resize(", "mem::take"],
+        &["from_raw_parts", "= realloc(", "free(self."],
+    );
+}
+
+#[test]
+fn realloc_rejects_escaping_storage_and_saved_aliases() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn consume(ptr: *mut u8);
+}
+unsafe fn escape() {
+    let mut p = malloc(2) as *mut u8;
+    p = realloc(p as *mut c_void, 4) as *mut u8;
+    consume(p);
+}
+struct Reader { data: *mut u8, next: *mut u8 }
+unsafe fn alias() -> Reader {
+    let p = malloc(2) as *mut u8;
+    let mut r = Reader { data: p, next: p };
+    r.data = realloc(r.data as *mut c_void, 4) as *mut u8;
+    r.next = r.data;
+    r
+}
+"#,
+        &["data: *mut u8", "realloc("],
+        &[".resize(", ".into_vec()"],
+    );
+}
+
+#[test]
+fn realloc_preserves_failure_path_that_keeps_original_owner() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+unsafe fn example(n: usize) {
+    let mut p = malloc(2) as *mut u8;
+    let q = realloc(p as *mut c_void, n) as *mut u8;
+    if !q.is_null() { p = q; }
+    free(p as *mut c_void);
+}
+"#,
+        &["realloc(", "is_null()"],
+        &[".resize("],
+    );
+}
+
+#[test]
 fn test_rewriter_rewrites_realloc_null_char_ptr_to_boxed_slice() {
     run_test(
         r#"

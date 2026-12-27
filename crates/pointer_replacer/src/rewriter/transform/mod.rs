@@ -45,6 +45,7 @@ use crate::{
 mod byte_buffers;
 mod byte_slice_arrays;
 mod recursive_links;
+mod resized_arrays;
 
 // Fallback for raw pointers when the allocation length is unknown.
 const ASSUMED_RAW_SLICE_LEN: &str = "2_000_000";
@@ -65,6 +66,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     recursive_links: recursive_links::RecursiveLinks,
+    resized_arrays: resized_arrays::ResizedArrays,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
     demoted_fields: FxHashSet<StructFieldSlot>,
@@ -934,6 +936,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     // Destructuring assignments lower to a block with no single target.
                     return;
                 };
+                if let Some(value) = self.resize_rhs(hir_expr, lhs, rhs) {
+                    **rhs = value;
+                    return;
+                }
                 if let Some(field) = self.promoted_field_slot_for_hir_field(hir_lhs)
                     && let Some(kind) = self.field_ptr_kind(field)
                 {
@@ -1112,6 +1118,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Call(func, hargs) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                if let Some(view) = self.boxed_slice_view(hir_expr, args) {
+                    *expr = view;
+                    return;
+                }
                 if let Some(swap) = self.slice_swap(hir_expr, args, hargs) {
                     *expr = swap;
                     return;
@@ -1499,7 +1509,11 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             PtrKind::OptBox => {
                                 utils::expr!("*({field_str}).as_deref().unwrap()")
                             }
-                            PtrKind::Slice(_) => {
+                            PtrKind::OptBoxedSlice => {
+                                let method = if m { "as_deref_mut" } else { "as_deref" };
+                                utils::expr!("({field_str}).{method}().unwrap()[0]")
+                            }
+                            PtrKind::Slice(_) | PtrKind::BoxedSlice => {
                                 utils::expr!("({field_str})[0]")
                             }
                             PtrKind::SliceCursor(_) => {
@@ -2353,6 +2367,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             byte_pointers: FxHashMap::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
+            resized_arrays: resized_arrays::ResizedArrays::default(),
             alloc_wrappers,
             free_like_wrappers,
             demoted_fields,
@@ -2369,6 +2384,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             slice_cursor: Cell::new(false),
             diagnostics,
         };
+        visitor.infer_resized_arrays();
         visitor.infer_recursive_links(rust_program);
         for &did in &rust_program.functions {
             if !is_c_exposed_fn(visitor.tcx, did, &config.c_exposed_fns) {
@@ -2420,7 +2436,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn field_ptr_kind(&self, field: StructFieldSlot) -> Option<PtrKind> {
-        let kind = if self.recursive_links.fields.contains(&field) {
+        let kind = if let Some(&kind) = self.resized_arrays.fields.get(&field) {
+            Some(kind)
+        } else if self.recursive_links.fields.contains(&field) {
             Some(PtrKind::OptBox)
         } else if struct_field_is_exactly_owning(self.analysis, field) {
             self.ownership_field_kind(field)
@@ -2534,7 +2552,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 field_index: field.field_index,
             };
             let start_len = self.diagnostics.events().len();
-            let pre_gate_kind = if self.recursive_links.fields.contains(&field) {
+            let pre_gate_kind = if let Some(&kind) = self.resized_arrays.fields.get(&field) {
+                self.diagnostics.record(
+                    subject,
+                    DecisionStage::OwnershipAnalysis,
+                    None,
+                    Some(kind),
+                    DecisionReason::OwningArrayBoxedSlice,
+                    None,
+                );
+                Some(kind)
+            } else if self.recursive_links.fields.contains(&field) {
                 self.diagnostics.record(
                     subject,
                     DecisionStage::OwnershipAnalysis,
@@ -2869,7 +2897,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 self.field_ptr_kind(StructFieldSlot {
                     struct_did,
                     field_index: field_index.index(),
-                }) == Some(PtrKind::OptBox)
+                })
+                .is_some_and(|k| k.is_owning_box_like())
             })
     }
 
@@ -2931,6 +2960,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                         inner_ty, mutability, lifetime,
                     ));
                 }
+                PtrKind::BoxedSlice => field_def.ty = P(utils::ty!("Box<[{inner_ty}]>")),
+                PtrKind::OptBoxedSlice => field_def.ty = P(utils::ty!("Option<Box<[{inner_ty}]>>")),
                 PtrKind::OptBox => {
                     field_def.ty = P(utils::ty!("Option<Box<{inner_ty}>>"));
                 }
@@ -3159,6 +3190,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             else {
                 continue;
             };
+            if kind == PtrKind::BoxedSlice
+                && let Some(id) = hir_unwrapped_local_id(hir_field.expr)
+                && self.effective_ptr_kind(id) == Some(kind)
+            {
+                continue;
+            }
+            if kind == PtrKind::OptBoxedSlice {
+                ast_field.is_shorthand = false;
+            }
             self.transform_promoted_field_rhs(&mut ast_field.expr, hir_field.expr, kind, None);
         }
     }
@@ -3770,12 +3810,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let [arg] = args else { return None };
         let hir_field = hir_unwrap_casts(hir_arg);
         let field = hir_struct_field_slot(self.tcx, hir_field)?;
-        if !matches!(self.field_ptr_kind(field), Some(PtrKind::OptBox)) {
-            return None;
+        let field_expr = pprust::expr_to_string(unwrap_cast_and_paren(arg));
+        match self.field_ptr_kind(field)? {
+            PtrKind::OptBox => {
+                let original = hir_field_access_expr_string(self.tcx, hir_field)?;
+                Some(utils::expr!("drop(({original}).take())"))
+            }
+            PtrKind::OptBoxedSlice => Some(utils::expr!("drop(({field_expr}).take())")),
+            PtrKind::BoxedSlice => Some(utils::expr!("drop(::std::mem::take(&mut {field_expr}))")),
+            _ => None,
         }
-        let _ = arg;
-        let field_expr = hir_field_access_expr_string(self.tcx, hir_field)?;
-        Some(utils::expr!("drop(({}).take())", field_expr))
     }
 
     fn hir_id_of_path(&self, id: NodeId) -> Option<HirId> {
@@ -4007,6 +4051,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return None;
         }
         let param_kind = match &sig.input_decs[..] {
+            [Some(PtrKind::Raw(true))] if self.frees_resized_field(did) => PtrKind::Box,
             [Some(PtrKind::Ref(true))] => PtrKind::Box,
             [Some(PtrKind::OptRef(true))] => PtrKind::OptBox,
             _ => return None,
@@ -4378,6 +4423,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = lhs.kind
                     && let Res::Local(lhs_hir_id) = path.res
                     && lhs_hir_id == self.target_hir_id
+                    && !self
+                        .transform
+                        .resized_arrays
+                        .assignments
+                        .contains_key(&expr.hir_id)
                     && !self.transform.rhs_supports_box_target(
                         rhs,
                         self.target_kind,
@@ -4549,7 +4599,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                         self.transform.promoted_field_slot_for_hir_field(field_expr)
                     && matches!(
                         self.transform.field_ptr_kind(field),
-                        Some(PtrKind::OptRef(true) | PtrKind::OptBox)
+                        Some(
+                            PtrKind::OptRef(true)
+                                | PtrKind::OptBox
+                                | PtrKind::BoxedSlice
+                                | PtrKind::OptBoxedSlice
+                        )
                     )
                 {
                     self.found = true;
@@ -4591,7 +4646,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 {
                     let field_expr = hir_unwrap_casts(arg);
                     if let Some(field) = hir_struct_field_slot(self.transform.tcx, field_expr)
-                        && self.transform.field_ptr_kind(field) == Some(PtrKind::OptBox)
+                        && self
+                            .transform
+                            .field_ptr_kind(field)
+                            .is_some_and(|k| k.is_owning_box_like())
                         && hir_projection_root_local_id(field_expr) == Some(self.target_hir_id)
                     {
                         self.found = true;
@@ -6211,7 +6269,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                             field_index,
                         };
                         let field_expr = match self.field_ptr_kind(field_slot) {
-                            Some(PtrKind::OptRef(_) | PtrKind::OptBox) => utils::expr!("None"),
+                            Some(PtrKind::OptRef(_) | PtrKind::OptBox | PtrKind::OptBoxedSlice) => {
+                                utils::expr!("None")
+                            }
+                            Some(PtrKind::BoxedSlice) => utils::expr!("Box::default()"),
                             Some(PtrKind::Slice(m)) => self.empty_slice_expr(m),
                             Some(PtrKind::SliceCursor(m)) => {
                                 self.slice_cursor.set(true);
@@ -8403,6 +8464,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             let hir::Node::Expr(parent) = parent_node else { return ExprCtx::Rvalue };
             match parent.kind {
+                hir::ExprKind::Field(..) if self.mutable_array_argument(parent) => {
+                    return ExprCtx::Lvalue;
+                }
                 hir::ExprKind::Cast(..) | hir::ExprKind::Field(..) => {}
                 hir::ExprKind::DropTemps(..) => {
                     if curr_id == init_id {

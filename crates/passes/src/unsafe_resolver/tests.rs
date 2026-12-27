@@ -49,6 +49,25 @@ fn deref(p: *const i32) -> i32 { unsafe { *p } }
 }
 
 #[test]
+fn methods_drop_redundant_unsafe_blocks_and_keep_needed_ones() {
+    run_transformation_test(
+        r#"
+struct Bytes(Box<[u8]>);
+impl Bytes {
+    fn view(&self) -> &[u8] { unsafe { &self.0 } }
+    fn read(&self, p: *const u8) -> u8 { unsafe { *p } }
+}
+impl Drop for Bytes {
+    fn drop(&mut self) { unsafe { drop(std::mem::take(&mut self.0)) } }
+}
+"#,
+        false,
+        &["unsafe { *p }", "&self.0", "drop(std::mem::take"],
+        &["unsafe { &self", "unsafe { drop"],
+    );
+}
+
+#[test]
 fn main_wrapper_with_cast_exit_status() {
     let code = r#"
 unsafe fn run(n: i64) -> i64 { n }
