@@ -1322,6 +1322,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     }
                 }
 
+                if let Some(view) = array_views::fill_view(self.tcx, hir_expr)
+                    && self.array_views.calls.get(&view) == Some(&true)
+                {
+                    let mut names = hir_local_ids_in_expr(hir_expr)
+                        .into_iter()
+                        .map(|id| self.tcx.hir_name(id).to_string())
+                        .collect();
+                    let name = super::epoch_split::fresh_name("__crat_len", &mut names);
+                    let len = pprust::expr_to_string(&args[2]);
+                    args[2] = P(utils::expr!("{name}"));
+                    *expr = utils::expr!(
+                        "{{ let {name} = {len}; {}; }}",
+                        pprust::expr_to_string(expr)
+                    );
+                    return;
+                }
+
                 // when this is a transmute call and an argument casts a fn-ptr group function,
                 // replace the first explicit type arg with `_` to match the rewritten cast type
                 if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind
@@ -1413,6 +1430,18 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             seg.ident.name = Symbol::intern("is_empty");
                         }
                         PtrKind::Raw(_) => {}
+                    }
+                }
+            }
+            ExprKind::MethodCall(call) if call.seg.ident.as_str() == "copy_from_nonoverlapping" => {
+                let Some(method) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let hir::ExprKind::MethodCall(_, dst, [src, _], _) = method.kind else { return };
+                if hir_expr_ty_is_raw_ptr(self.tcx, dst) {
+                    if self.has_promoted_pointer_base(&call.receiver, dst) {
+                        self.transform_rhs(&mut call.receiver, dst, PtrKind::Raw(true));
+                    }
+                    if self.has_promoted_pointer_base(&call.args[0], src) {
+                        self.transform_rhs(&mut call.args[0], src, PtrKind::Raw(false));
                     }
                 }
             }
@@ -8274,7 +8303,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 hir::ExprKind::Cast(..) if hir_expr_ty_is_raw_ptr(self.tcx, parent) => continue,
                 hir::ExprKind::MethodCall(method, ..) => match method.ident.as_str() {
                     "offset" => continue,
-                    "add" | "offset_from" | "cast" | "cast_const" | "cast_mut" => true,
+                    "add"
+                    | "offset_from"
+                    | "cast"
+                    | "cast_const"
+                    | "cast_mut"
+                    | "copy_from_nonoverlapping" => true,
                     _ => false,
                 },
                 hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
@@ -10516,7 +10550,9 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
             };
             // memmove explicitly allows overlap. Its raw arguments don't
             // borrow each other, and libc snapshots the source before writing.
-            if hir_call_matches_foreign_name(self.tcx, expr, "memmove") {
+            if hir_call_matches_foreign_name(self.tcx, expr, "memmove")
+                || array_views::fill_view(self.tcx, expr).is_some()
+            {
                 return;
             }
             let arg_local_ids = args

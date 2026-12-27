@@ -683,7 +683,7 @@ impl<'tcx> Visitor<'tcx> for NameCollector<'_, 'tcx> {
 
 // `x` -> `x_0`, `x_1`, ...; skips names already present. modeled on
 // `fresh_index_name` in pointer_replacer's array_local_index_rewriter.
-fn fresh_name(stem: &str, existing: &mut FxHashSet<String>) -> Symbol {
+pub(super) fn fresh_name(stem: &str, existing: &mut FxHashSet<String>) -> Symbol {
     let mut n = 0usize;
     loop {
         let candidate = format!("{stem}_{n}");

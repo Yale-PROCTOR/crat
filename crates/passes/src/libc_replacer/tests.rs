@@ -1298,6 +1298,68 @@ pub unsafe fn initialize_locale() {
 }
 
 #[test]
+fn pointer_byte_copy_preserves_the_source_cast_and_count() {
+    run_test(
+        r#"
+unsafe fn append(dst: &mut [i8], bytes: Vec<u8>, n: usize) {
+    dst.as_mut_ptr().copy_from_nonoverlapping(bytes.as_ptr().cast(), n);
+    dst[n] = 0;
+}
+"#,
+        &[
+            ".copy_from_slice(",
+            "bytemuck::cast_slice_mut",
+            "dst[n] = 0",
+        ],
+        &["copy_from_nonoverlapping", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn pointer_byte_copy_does_not_duplicate_a_count_with_side_effects() {
+    run_test(
+        r#"
+unsafe fn copy(dst: &mut [u8], src: &[u8], n: &mut usize) {
+    dst.as_mut_ptr().copy_from_nonoverlapping(src.as_ptr(), std::mem::take(n));
+}
+"#,
+        &[".copy_from_nonoverlapping("],
+        &["copy_from_slice"],
+    );
+}
+
+#[test]
+fn pointer_copy_element_count_is_not_a_byte_count() {
+    run_test(
+        r#"
+unsafe fn append(dst: &mut [u32], src: &[u32], n: usize) {
+    dst.as_mut_ptr().copy_from_nonoverlapping(src.as_ptr(), n);
+}
+"#,
+        &[".copy_from_nonoverlapping("],
+        &["copy_from_slice"],
+    );
+}
+
+#[test]
+fn ctype_direct_mask_preserves_unsigned_result() {
+    run_test(
+        r#"
+const _ISspace: u32 = 8192;
+extern "C" { fn __ctype_b_loc() -> *mut *const u16; }
+unsafe fn space(c: i8) -> bool {
+    c != 0 && *(*__ctype_b_loc()).offset(c as isize) & _ISspace as u16 != 0
+}
+unsafe fn mask(c: i8) -> u16 {
+    *(*__ctype_b_loc()).offset(c as isize) & _ISspace as u16
+}
+"#,
+        &["matches!", "0x0b", "_ISspace as u16"],
+        &[".offset(", "(*__ctype_b_loc())"],
+    );
+}
+
+#[test]
 fn test_ctype_masks_use_ascii_classification() {
     run_test(
         r#"

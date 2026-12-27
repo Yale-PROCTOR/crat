@@ -3577,6 +3577,70 @@ unsafe fn exercise(n: usize) -> u8 {
 "#;
 
 #[test]
+fn resized_view_pointer_copy_uses_the_mutable_slice_getter() {
+    let code = RESIZED_VIEW.replace(
+        "BODY",
+        r#"
+    let bytes = Vec::from([3i8, 4]);
+    let dst = b.remaining().add(1);
+    dst.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
+    *dst.add(bytes.len()) = 0;
+    *dst"#,
+    );
+    run_test(
+        &code,
+        &[
+            "storage: Box<[u8]>",
+            "remaining_mut()",
+            "dst: &mut [u8]",
+            ".as_mut_ptr().copy_from_nonoverlapping(",
+        ],
+        &["from_raw_parts", "dst.copy_from_nonoverlapping("],
+    );
+}
+
+#[test]
+fn resized_view_pointer_copy_reads_a_shared_source_offset() {
+    let code = RESIZED_VIEW.replace(
+        "BODY",
+        r#"
+    let mut out = [0u8; 2];
+    out.as_mut_ptr().copy_from_nonoverlapping(b.remaining().add(1), 2);
+    out[0]"#,
+    );
+    run_test(
+        &code,
+        &[
+            "storage: Box<[u8]>",
+            "remaining(&self) -> &[u8]",
+            ".as_ptr()",
+        ],
+        &["remaining_mut()", "from_raw_parts", "remaining().add("],
+    );
+}
+
+#[test]
+fn resized_view_fill_reads_the_count_before_borrowing_the_owner() {
+    let code = RESIZED_VIEW.replace("BODY", "clear(&mut b, 1); *b.remaining()");
+    run_test(
+        &format!(
+            r#"{code}
+extern "C" {{ fn memset(p: *mut c_void, value: i32, n: usize) -> *mut c_void; }}
+unsafe fn clear(__crat_len_0: *mut Bytes, __crat_len_1: i32) {{
+    memset((*__crat_len_0).remaining() as *mut c_void, __crat_len_1, (*__crat_len_0).start);
+}}"#
+        ),
+        &[
+            "storage: Box<[u8]>",
+            "remaining_mut()",
+            "__crat_len_0: &mut crate::Bytes",
+            "let __crat_len_2 = __crat_len_0.start",
+        ],
+        &["__crat_len_0: *mut crate::Bytes", "__crat_borrowed_"],
+    );
+}
+
+#[test]
 fn resized_array_element_borrow_coexists_with_a_slice_getter() {
     let code = RESIZED_VIEW.replace("BODY", "clear(&mut b, n); *b.remaining()");
     let code = format!(

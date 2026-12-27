@@ -304,6 +304,14 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
 
+        if let ExprKind::MethodCall(call) = &expr.kind
+            && call.seg.ident.as_str() == "copy_from_nonoverlapping"
+            && let Some(copy) = self.transform_pointer_copy(call)
+        {
+            *expr = copy;
+            return;
+        }
+
         // Preserve explicit errno resets and reads where a conversion does
         // not already provide a local error value.
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id) {
@@ -504,10 +512,10 @@ impl MutVisitor for TransformVisitor<'_> {
                     }
                 }
             }
-        } else if let ExprKind::Binary(op, lhs, rhs) = &expr.kind
+        } else if let ExprKind::Binary(op, table, rhs) = &expr.kind
             && op.node == BinOpKind::BitAnd
-            && let ExprKind::Cast(lhs, _) = &lhs.kind
-            && let ExprKind::Unary(UnOp::Deref, box lhs) = &unwrap_paren(lhs).kind
+            && let ExprKind::Unary(UnOp::Deref, box lhs) =
+                &utils::ast::unwrap_cast_and_paren(table).kind
             && let ExprKind::MethodCall(box MethodCall {
                 seg,
                 receiver,
@@ -521,11 +529,15 @@ impl MutVisitor for TransformVisitor<'_> {
             && let ExprKind::Path(None, path) = &func.kind
             && let [seg] = path.segments.as_slice()
             && seg.ident.as_str() == "__ctype_b_loc"
+            && let Some(loc) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
+            && foreign_name(self.tcx, loc).is_some()
             && let [arg] = args.as_slice()
             && let ExprKind::Path(None, path) = &unwrap_cast(rhs).kind
             && let [flag] = path.segments.as_slice()
         {
             let arg = expr_to_parenthesized_string(unwrap_cast(arg));
+            let direct_mask = (!matches!(unwrap_paren(table).kind, ExprKind::Cast(..)))
+                .then(|| pprust::expr_to_string(rhs));
             match flag.ident.as_str() {
                 "_ISalnum" => {
                     *expr = expr!("(({arg} as u8 as char).is_ascii_alphanumeric() as i32)");
@@ -567,7 +579,15 @@ impl MutVisitor for TransformVisitor<'_> {
                 "_ISpunct" => {
                     *expr = expr!("((({arg} as u8 as char).is_ascii_punctuation()) as i32)");
                 }
-                _ => {}
+                _ => return,
+            }
+            // Without integer promotion the caller may consume the u16
+            // mask itself, including bits other than the low bit.
+            if let Some(mask) = direct_mask {
+                *expr = expr!(
+                    "(if {} != 0 {{ {mask} }} else {{ 0 }})",
+                    pprust::expr_to_string(expr)
+                );
             }
         }
     }

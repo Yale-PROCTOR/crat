@@ -15,6 +15,25 @@ pub(super) struct ArrayViews {
     pub(super) calls: FxHashMap<HirId, bool>,
 }
 
+// A scalar field read can precede the mutable view borrow in a fill.
+// Keep this check shared by the owner analysis and the call rewrite.
+pub(super) fn fill_view(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<HirId> {
+    let hir::ExprKind::Call(_, [dst, value, count]) = expr.kind else { return None };
+    let view = hir_unwrap_casts(dst);
+    let hir::ExprKind::MethodCall(_, base, [], _) = view.kind else { return None };
+    let count = hir_unwrap_casts(count);
+    let (owner, _) = hir_top_level_field_projection_use(count)?;
+    (hir_whole_ptr_root(base) == Some(owner)
+        && tcx.typeck(expr.hir_id.owner).expr_ty(count).is_integral()
+        && matches!(
+            hir_unwrap_casts(value).kind,
+            hir::ExprKind::Path(_) | hir::ExprKind::Lit(_)
+        )
+        && matches!(tcx.parent_hir_node(expr.hir_id), hir::Node::Stmt(_))
+        && hir_call_matches_foreign_name(tcx, expr, "memset"))
+    .then_some(view.hir_id)
+}
+
 fn tail<'a>(mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
     loop {
         e = match e.kind {
@@ -218,6 +237,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     if arg.hir_id == id && seg.ident.as_str() == "offset_from" =>
                 {
                     return Some((false, None));
+                }
+                hir::ExprKind::MethodCall(seg, dst, [src, _], _)
+                    if seg.ident.as_str() == "copy_from_nonoverlapping"
+                        && (dst.hir_id == id || src.hir_id == id)
+                        && hir_expr_ty_is_raw_ptr(tcx, dst) =>
+                {
+                    return Some((dst.hir_id == id, None));
                 }
                 hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
                     let write = match self.expr_ctx(e) {

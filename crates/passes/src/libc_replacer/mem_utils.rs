@@ -6,6 +6,45 @@ use rustc_span::{Symbol, sym};
 use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
 
 impl<'tcx> super::TransformVisitor<'tcx> {
+    pub(super) fn transform_pointer_copy(&mut self, call: &MethodCall) -> Option<Expr> {
+        let [src, count] = call.args.as_slice() else { return None };
+        let dst = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)?;
+        let typeck = self.tcx.typeck(dst.hir_id.owner);
+        let ty::RawPtr(elem, Mutability::Mut) = *typeck.expr_ty(dst).kind() else { return None };
+        // This method counts elements, whereas memcpy counts bytes. The
+        // slice rewrite also uses the count once for each operand.
+        if !is_i8_or_u8(elem, self.tcx) {
+            return None;
+        }
+        if utils::ast::has_side_effects(count) {
+            let ExprKind::MethodCall(c) = &count.kind else { return None };
+            let base = self.ast_to_hir.get_expr(c.receiver.id, self.tcx)?;
+            let ty = typeck.expr_ty(base).peel_refs();
+            if c.seg.ident.as_str() != "len"
+                || !c.args.is_empty()
+                || utils::ast::has_side_effects(&c.receiver)
+                || !(ty.is_slice()
+                    || ty.is_array()
+                    || matches!(ty.kind(), ty::Adt(adt, _) if self.tcx.is_diagnostic_item(sym::Vec, adt.did())))
+            {
+                return None;
+            }
+        }
+        let src = match &src.kind {
+            ExprKind::MethodCall(c)
+                if c.seg.ident.as_str() == "cast"
+                    && c.args.is_empty()
+                    && typeck
+                        .expr_ty(self.ast_to_hir.get_expr(c.receiver.id, self.tcx)?)
+                        .is_raw_ptr() =>
+            {
+                &c.receiver
+            }
+            _ => src,
+        };
+        self.transform_memcpy(&call.receiver, src, count)
+    }
+
     pub fn transform_memcpy(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
         let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
         if let Some(ptr2) = self.array_of_ptr_or_offset(s2, false) {
