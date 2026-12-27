@@ -34,6 +34,19 @@ pub mod unexpander;
 pub mod unsafe_resolver;
 pub mod void_replacer;
 
+fn exposed(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    id: rustc_span::def_id::LocalDefId,
+    names: &[String],
+) -> bool {
+    use rustc_span::sym;
+    let name = tcx.item_name(id.to_def_id());
+    names.iter().any(|n| n == name.as_str())
+        || [sym::no_mangle, sym::export_name]
+            .iter()
+            .any(|&attr| tcx.get_attrs(id.to_def_id(), attr).next().is_some())
+}
+
 fn type_check_bodies(tcx: rustc_middle::ty::TyCtxt<'_>) {
     // Lower declared types before checking bodies that may use anonymous const arguments.
     let _ = tcx.ensure_ok().check_type_wf(());

@@ -86,6 +86,7 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     }
 
     let mut visitor = AstVisitor {
+        startup: constant_startup(tcx, &cells),
         tcx,
         ast_to_hir,
         immutables,
@@ -99,7 +100,91 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     pprust::crate_to_string_for_macros(&krate)
 }
 
+// C2Rust sometimes registers a constructor just to assign a scalar constant.
+// Move that value into the cell before removing the registration. A second
+// constructor could observe the old value, so leave ordered startup alone.
+struct Startup {
+    registration: LocalDefId,
+    target: LocalDefId,
+    value: String,
+}
+
+fn constant_startup(tcx: TyCtxt<'_>, cells: &FxHashSet<LocalDefId>) -> Option<Startup> {
+    let mut arrays = tcx.hir_body_owners().filter(|&id| {
+        matches!(tcx.def_kind(id), DefKind::Static { .. })
+            && tcx
+                .codegen_fn_attrs(id)
+                .link_section
+                .is_some_and(|s| s.as_str().starts_with(".init_array"))
+    });
+    let registration = arrays.next()?;
+    if arrays.next().is_some()
+        || tcx.codegen_fn_attrs(registration).link_section?.as_str() != ".init_array"
+        || tcx.visibility(registration).is_public()
+        || tcx
+            .codegen_fn_attrs(registration)
+            .contains_extern_indicator()
+        || !tcx.has_attr(registration, sym::used)
+    {
+        return None;
+    }
+    let hir::ExprKind::Array([callback]) = tcx.hir_body_owned_by(registration).value.kind else {
+        return None;
+    };
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callback.kind else { return None };
+    let Res::Def(DefKind::Fn, init) = path.res else { return None };
+    let init = init.as_local()?;
+    let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(init).value.kind else {
+        return None;
+    };
+    let [statement] = block.stmts else { return None };
+    let hir::StmtKind::Semi(expr) = statement.kind else { return None };
+    let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind else { return None };
+    let target = get_static_from_hir_expr(lhs)?;
+    if block.expr.is_some()
+        || !cells.contains(&target)
+        || tcx.local_parent(init) != tcx.local_parent(target)
+        || tcx.visibility(target).is_public()
+        || tcx.codegen_fn_attrs(target).contains_extern_indicator()
+        || !matches!(
+            tcx.hir_body_owned_by(target).value.kind,
+            hir::ExprKind::Lit(_)
+        )
+        || !constant_scalar(tcx, rhs)
+    {
+        return None;
+    }
+    let value = tcx.sess.source_map().span_to_snippet(rhs.span).ok()?;
+    Some(Startup {
+        registration,
+        target,
+        value,
+    })
+}
+
+fn constant_scalar(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
+    use hir::ExprKind as E;
+    if let E::DropTemps(x) = e.kind {
+        return constant_scalar(tcx, x);
+    }
+    let ty = tcx.typeck(e.hir_id.owner).expr_ty(e);
+    if e.span.from_expansion() || !(ty.is_integral() || ty.is_bool()) {
+        return false;
+    }
+    let scalar = |value| constant_scalar(tcx, value);
+    match e.kind {
+        E::Lit(_) => true,
+        E::Path(hir::QPath::Resolved(_, path)) => matches!(path.res, Res::Def(DefKind::Const, _)),
+        E::Unary(UnOp::Neg, x) => matches!(x.kind, E::Lit(_)),
+        E::Binary(op, a, b) => op.node.is_comparison() && scalar(a) && scalar(b),
+        E::If(test, a, Some(b)) => scalar(test) && scalar(a) && scalar(b),
+        E::Block(block, _) => block.stmts.is_empty() && block.expr.is_some_and(scalar),
+        _ => false,
+    }
+}
+
 struct AstVisitor<'tcx> {
+    startup: Option<Startup>,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     immutables: FxHashSet<LocalDefId>,
@@ -170,6 +255,14 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         if let ItemKind::Static(box static_item) = &mut item.kind
             && let Some(def_id) = self.ast_to_hir.global_map.get(&item.id)
         {
+            if let Some(init) = &self.startup {
+                if *def_id == init.registration {
+                    item.attrs
+                        .retain(|a| !a.has_name(sym::used) && !a.has_name(sym::link_section));
+                } else if *def_id == init.target {
+                    static_item.expr = Some(ptr::P(expr!("{}", init.value)));
+                }
+            }
             if self.immutables.contains(def_id) {
                 static_item.mutability = Mutability::Not;
             } else if self.cells.contains(def_id) || self.refcells.contains(def_id) {
@@ -643,6 +736,40 @@ mod tests {
             assert!(
                 !s.contains(exclude),
                 "Expected not to find `{exclude}` in:\n{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_private_constant_startup_into_cell() {
+        let code = r#"
+            const ENABLED: i32 = 1;
+            static mut STATE: i32 = 0;
+            unsafe extern "C" fn setup() { STATE = if ENABLED != 0 { -1 } else { 0 }; }
+            #[used] #[link_section = ".init_array"]
+            static HOOK: [unsafe extern "C" fn(); 1] = [setup];
+            unsafe fn read() -> i32 { STATE }
+        "#;
+        run_test(
+            code,
+            &["Cell::new(if ENABLED", "STATE.get()"],
+            &["link_section", "#[used]"],
+        );
+        for extra in [
+            code.replace("if ENABLED != 0 { -1 } else { 0 }", "read()"),
+            code.replace("STATE = if", "read(); STATE = if"),
+            code.replace("static mut STATE", "pub static mut STATE"),
+            code.replace(".init_array", ".other"),
+            code.replace("static HOOK", "#[no_mangle] static HOOK"),
+            code.replace("ENABLED != 0", "STATE != 0"),
+            format!(
+                "{code} #[used] #[link_section = \".init_array\"] static SECOND: [unsafe extern \"C\" fn(); 1] = [setup];"
+            ),
+        ] {
+            run_test(
+                &extra,
+                &["link_section", "#[used]"],
+                &["Cell::new(if ENABLED"],
             );
         }
     }

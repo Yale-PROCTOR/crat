@@ -51,6 +51,29 @@ pub(crate) fn array_dimensions<'tcx>(
     (element == array).then_some(dimensions)
 }
 
+// Only interpret a local variadic tail when the final fixed argument
+// is actually forwarded as the format of a C printing function.
+fn forwards_format(tcx: TyCtxt<'_>, callee: rustc_span::def_id::LocalDefId, index: usize) -> bool {
+    use rustc_hir::{self as hir, def::Res};
+    let pat = tcx.hir_body_owned_by(callee).params[index].pat;
+    let hir::PatKind::Binding(_, id, ..) = pat.kind else { return false };
+    utils::ir::path_uses(tcx, Res::Local(id))
+        .into_iter()
+        .any(|path| {
+            let hir::Node::Expr(call) = tcx.parent_hir_node(path) else { return false };
+            let hir::ExprKind::Call(f, args) = call.kind else { return false };
+            let TyKind::FnDef(def, _) = tcx.typeck(callee).expr_ty(f).kind() else { return false };
+            let Some(symbol) = mir::foreign_c_symbol(tcx, *def) else { return false };
+            let format = match symbol.as_str() {
+                "vprintf" => args.first(),
+                "vfprintf" => args.get(1),
+                "vsnprintf" => args.get(2),
+                _ => None,
+            };
+            format.is_some_and(|arg| arg.hir_id == path)
+        })
+}
+
 pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
     let mut result = FatnessResult::new_empty(rust_program);
     let mut database = BooleanSystem::new(&result.model);
@@ -297,11 +320,23 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
         {
             match func {
                 CallKind::FreeStanding(callee) => {
-                    let callee_body = &*tcx.mir_drops_elaborated_and_const_checked(callee).borrow();
-                    let mut callee_vars = fn_locals
-                        .0
-                        .contents_iter(callee)
-                        .take(callee_body.arg_count + 1);
+                    let sig = tcx.fn_sig(callee).skip_binder();
+                    let fixed = sig.inputs().skip_binder().len();
+                    if sig.c_variadic()
+                        && fixed > 0
+                        && args.len() > fixed
+                        && forwards_format(tcx, callee, fixed - 1)
+                    {
+                        libc::call_printf(
+                            &args[fixed - 1..],
+                            local_decls,
+                            locals,
+                            struct_fields,
+                            &self.string_literals,
+                            database,
+                        );
+                    }
+                    let mut callee_vars = fn_locals.0.contents_iter(callee).take(fixed + 1);
 
                     let dest = place_vars(destination, local_decls, locals, struct_fields);
                     let ret = callee_vars.next().unwrap();
@@ -309,13 +344,7 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                     let matches = dest.clone().count() == ret.clone().count()
                         && args
                             .iter()
-                            .zip(
-                                fn_locals
-                                    .0
-                                    .contents_iter(callee)
-                                    .skip(1)
-                                    .take(callee_body.arg_count),
-                            )
+                            .zip(fn_locals.0.contents_iter(callee).skip(1).take(fixed))
                             .all(|(argument, parameter)| {
                                 struct_fields.count_ptr(argument.node.ty(local_decls, tcx))
                                     == parameter.count()

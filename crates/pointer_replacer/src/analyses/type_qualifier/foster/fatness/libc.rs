@@ -62,6 +62,14 @@ pub fn libc_call<'tcx>(
         "read" | "write" | "recv" | "send" if args.len() >= 3 => {
             mark_args_bottom(&args[1..2], local_decls, locals, struct_fields, database);
         }
+        // The va_list is opaque. Only the buffer and format need string extents.
+        "vsnprintf" if args.len() == 4 => {
+            mark_args_bottom(&args[..1], local_decls, locals, struct_fields, database);
+            mark_args_bottom(&args[2..3], local_decls, locals, struct_fields, database);
+        }
+        "vfprintf" if args.len() == 3 => {
+            mark_args_bottom(&args[1..2], local_decls, locals, struct_fields, database);
+        }
         // first 2 ptr args are fat, no dest effect
         "strncmp" | "strncasecmp" | "memcmp" | "setenv" | "rename" => {
             mark_args_bottom(
@@ -75,7 +83,7 @@ pub fn libc_call<'tcx>(
         // first ptr arg is fat, no dest effect
         "strlen" | "strdup" | "atoi" | "atol" | "atoll" | "atof" | "fgets" | "fputs" | "puts"
         | "fread" | "fwrite" | "fread_unlocked" | "fwrite_unlocked" | "getenv" | "remove"
-        | "chmod" | "mkdir" | "rmdir" | "unlink" | "perror" | "stat" => {
+        | "chmod" | "mkdir" | "rmdir" | "unlink" | "perror" | "stat" | "vprintf" => {
             mark_args_bottom(
                 &args[..1.min(args.len())],
                 local_decls,
@@ -219,7 +227,7 @@ fn mark_args_bottom<'tcx>(
     }
 }
 
-fn call_printf<'tcx>(
+pub(super) fn call_printf<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     local_decls: &impl HasLocalDecls<'tcx>,
     locals: &[Var],
@@ -231,9 +239,20 @@ fn call_printf<'tcx>(
     if let Some(place) = fmt.node.place()
         && let Some(lit) = string_literals.get(&place.local)
     {
-        let specs = fprintf::parse_specs(lit);
-        for (arg, spec) in args.iter().zip(specs) {
-            if spec.conversion != fprintf::Conversion::Str {
+        let lit = lit.split(|&b| b == 0).next().unwrap();
+        let Some(specs) = fprintf::try_parse_specs(lit) else { return };
+        let mut args = args.iter();
+        for spec in specs {
+            for width in [spec.width, spec.precision] {
+                if width == Some(fprintf::Width::Asterisk) {
+                    args.next();
+                }
+            }
+            if spec.conversion == fprintf::Conversion::Percent {
+                continue;
+            }
+            let Some(arg) = args.next() else { break };
+            if spec.conversion != fprintf::Conversion::Str || spec.length.is_some() {
                 continue;
             }
             let Some(ptr) = arg.node.place() else { continue };

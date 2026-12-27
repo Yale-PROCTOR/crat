@@ -823,7 +823,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     *expr = if matches!(msg.kind, ExprKind::Path(..)) {
                         expr!("{text} as *mut i8")
                     } else {
-                        expr!("{text} as *const u8 as *mut i8")
+                        expr!("({text}) as *const u8 as *mut i8")
                     };
                     return;
                 }
@@ -1869,6 +1869,8 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                     match name.as_str() {
                         "gettext"
                             if matches!(args, [msg] if is_byte_string_init(msg)
+                            || matches!(msg.kind, hir::ExprKind::If(_, yes, Some(no)) if
+                                [yes,no].iter().all(|e| matches!(e.kind, hir::ExprKind::Block(b,_) if b.stmts.is_empty() && b.expr.is_some_and(is_byte_string_init))))
                             || (matches!(msg.kind, hir::ExprKind::Path(..))
                                 && matches!(self.tcx.typeck(expr.hir_id.owner).expr_ty(msg).kind(),
                                     ty::RawPtr(t, _) if *t == self.tcx.types.i8))) =>

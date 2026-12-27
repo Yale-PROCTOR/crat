@@ -286,11 +286,13 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for MutabilityAnalysis<
         {
             match func {
                 CallKind::FreeStanding(callee) => {
-                    let callee_body = &*tcx.mir_drops_elaborated_and_const_checked(callee).borrow();
-                    let mut callee_vars = fn_locals
-                        .0
-                        .contents_iter(callee)
-                        .take(callee_body.arg_count + 1);
+                    let fixed = tcx
+                        .fn_sig(callee)
+                        .skip_binder()
+                        .inputs()
+                        .skip_binder()
+                        .len();
+                    let mut callee_vars = fn_locals.0.contents_iter(callee).take(fixed + 1);
 
                     let dest = place_vars::<MutCtxt>(
                         destination,
@@ -304,13 +306,7 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for MutabilityAnalysis<
                     let matches = dest.clone().count() == ret.clone().count()
                         && args
                             .iter()
-                            .zip(
-                                fn_locals
-                                    .0
-                                    .contents_iter(callee)
-                                    .skip(1)
-                                    .take(callee_body.arg_count),
-                            )
+                            .zip(fn_locals.0.contents_iter(callee).skip(1).take(fixed))
                             .all(|(argument, parameter)| {
                                 struct_fields.count_ptr(argument.node.ty(local_decls, tcx))
                                     == parameter.count()

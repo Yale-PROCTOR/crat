@@ -928,6 +928,22 @@ impl<'a, 'tcx> SingleParamAnalyzer<'a, 'tcx> {
             return false;
         }
 
+        // Preparing a va_list cannot unwind. Its synthetic cleanup path
+        // would otherwise hide unconditional uses of fixed arguments.
+        if let CallKind::RustLib(did) = call.func
+            && matches!(self.tcx.item_name(did).as_str(), "clone" | "as_va_list")
+            && let [receiver] = call.args
+            && let ty::Adt(adt, _) = receiver
+                .node
+                .ty(&self.body.local_decls, self.tcx)
+                .peel_refs()
+                .kind()
+            && Some(adt.did()) == self.tcx.lang_items().va_list()
+            && let TerminatorKind::Call { target, .. } = terminator.kind
+        {
+            return self.prove_successors(target.into_iter(), aliases, path);
+        }
+
         self.prove_successors(terminator.successors(), aliases, path)
     }
 

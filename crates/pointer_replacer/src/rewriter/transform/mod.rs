@@ -1505,6 +1505,32 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     && self.endpoint_borrows_first_arg(hargs)
                 {
                     Some((1, "__crat_end", ""))
+                } else if let Some(sig) = sig_dec
+                    && let Some(index) = hargs.windows(2).enumerate().find_map(|(i, pair)| {
+                        // A scalar read must finish before its address is borrowed.
+                        let (id, true) = hir_addr_local(&pair[0])? else { return None };
+                        (matches!(
+                            sig.input_decs.get(i),
+                            Some(Some(PtrKind::Ref(true) | PtrKind::OptRef(true)))
+                        ) && typeck.node_type(id).is_integral()
+                            && typeck.expr_ty(&pair[1]).is_integral()
+                            && hir_local_ids_in_expr(&pair[1]).contains(&id)
+                            && args[..i]
+                                .iter()
+                                .all(|arg| !utils::ast::has_side_effects(arg))
+                            && !utils::ast::has_side_effects(&args[i + 1]))
+                        .then_some(i + 1)
+                    })
+                {
+                    Some((index, "__crat_value", ""))
+                } else if !typeck.expr_ty(hir_expr).is_raw_ptr()
+                    && let Some(index) =
+                        sig_dec.and_then(|sig| mutable_slice_length_arg(self.tcx, sig, hargs))
+                    && !args[..index - 1]
+                        .iter()
+                        .any(|arg| utils::ast::has_side_effects(arg))
+                {
+                    Some((index, "__crat_len", ""))
                 } else {
                     None
                 };
@@ -1596,7 +1622,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 } else if let Some(hir_receiver) = hir_receiver
                     && let Some(pe) = self.ptr_expr(receiver, hir_receiver)
                     && matches!(self.ptr_source_kind(&pe), Some(PtrKind::OptRef(_)))
-                    && !pe.projs.is_empty()
+                    && (!pe.projs.is_empty()
+                        || matches!(hir_receiver.kind, hir::ExprKind::Call(..)))
                 {
                     *expr = utils::expr!("({}).is_none()", pprust::expr_to_string(pe.base));
                 } else if matches!(receiver.kind, ExprKind::Path(_, _))
@@ -1679,7 +1706,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 self.transform_ptr(receiver, hir_receiver, PtrCtx::Rhs(PtrKind::Raw(true)));
                 let [arg] = &mut args[..] else { panic!() };
                 let hir_arg = self.ast_to_hir.get_expr(arg.id, self.tcx).unwrap();
-                self.transform_ptr(arg, hir_arg, PtrCtx::Rhs(PtrKind::Raw(true)));
+                // offset_from takes a const origin even on a mutable receiver.
+                self.transform_ptr(arg, hir_arg, PtrCtx::Rhs(PtrKind::Raw(false)));
                 if let Some(id) = hir_unwrapped_local_id(hir_receiver)
                     && self.search_result_address(id)
                 {
@@ -5357,13 +5385,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         if let ExprKind::Block(block, _) = &mut e.kind {
-            let hir::ExprKind::Block(hir_block, _) = hir_e.kind else {
-                panic!("{}", pprust::expr_to_string(e));
-            };
             let StmtKind::Expr(inner) = &mut block.stmts.last_mut().unwrap().kind else {
                 panic!("{}", pprust::expr_to_string(e));
             };
-            return self.transform_ptr(inner, hir_block.expr.unwrap(), ctx);
+            let original = match hir_e.kind {
+                hir::ExprKind::Block(block, _) => block.expr.unwrap(),
+                // Hoisting a scalar argument wraps a pointer-valued call in a block.
+                hir::ExprKind::Call(..) if matches!(inner.kind, ExprKind::Call(..)) => hir_e,
+                _ => panic!("{}", pprust::expr_to_string(e)),
+            };
+            return self.transform_ptr(inner, original, ctx);
         }
 
         if is_null_ptr_constructor(&original_expr) {
@@ -8303,6 +8334,22 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     ) -> Expr {
         let need_cast = lhs_inner_ty != rhs_inner_ty;
         let cast_mut = if m && !m1 { " as *mut _" } else { "" };
+        // Keep the real extent when advancing a pointer into a borrowed view.
+        if !need_cast
+            && let ExprKind::MethodCall(call) = &e.kind
+            && matches!(call.seg.ident.as_str(), "offset" | "add")
+            && let [index] = call.args.as_slice()
+            && matches!(unwrap_paren(&call.receiver).kind, ExprKind::MethodCall(_))
+            && let Some(slice) =
+                self.plain_slice_from_as_ptr_receiver(&call.receiver, m, lhs_inner_ty)
+        {
+            return utils::expr!(
+                "&{}({})[({}) as usize..]",
+                if m { "mut " } else { "" },
+                pprust::expr_to_string(&slice),
+                pprust::expr_to_string(index)
+            );
+        }
         if let Some(name) = method_call_name(e)
             && let name = name.as_str()
             && (name == "offset" || name == "as_mut_ptr" || name == "as_ptr")
@@ -18656,6 +18703,47 @@ fn opt_ref_receiver_should_borrow(expr: &Expr) -> bool {
         &unwrap_paren(expr).kind,
         ExprKind::Path(..) | ExprKind::Field(..) | ExprKind::Index(..)
     )
+}
+
+// A promoted borrow in f(buf.as_mut_ptr(), buf.len()) lasts through the
+// whole call. Read the length first, before taking that mutable borrow.
+fn mutable_slice_length_arg<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    sig: &SigDecision,
+    args: &[hir::Expr<'tcx>],
+) -> Option<usize> {
+    for (i, kind) in sig.input_decs.iter().enumerate() {
+        if *kind != Some(PtrKind::Slice(true)) {
+            continue;
+        }
+        let [ptr, len, ..] = args.get(i..)? else { break };
+        let (ptr, len) = match (hir_unwrap_casts(ptr).kind, hir_unwrap_casts(len).kind) {
+            // A suffix and its remaining capacity use the same local offset.
+            (
+                hir::ExprKind::MethodCall(m, base, [index], _),
+                hir::ExprKind::Binary(op, length, n),
+            ) if matches!(m.ident.as_str(), "offset" | "add")
+                && op.node == hir::BinOpKind::Sub
+                && hir_unwrapped_local_id(n).is_some()
+                && hir_unwrapped_local_id(n) == hir_unwrapped_local_id(index) =>
+            {
+                (base, length)
+            }
+            _ => (ptr, len),
+        };
+        if let hir::ExprKind::MethodCall(method, buf, [], _) = hir_unwrap_casts(ptr).kind
+            && method.ident.as_str() == "as_mut_ptr"
+            && let Some(id) = hir_unwrapped_local_id(buf)
+            && let hir::ExprKind::MethodCall(method, base, [], _) = hir_unwrap_casts(len).kind
+            && method.ident.as_str() == "len"
+            && hir_unwrapped_local_id(base) == Some(id)
+            && slice_like_container_inner_ty(tcx.typeck(buf.hir_id.owner).expr_ty(buf), tcx)
+                .is_some()
+        {
+            return Some(i + 1);
+        }
+    }
+    None
 }
 
 fn hoist_opt_ref_borrow(expr: &mut Expr) {

@@ -1,12 +1,16 @@
-pub fn parse_specs(mut remaining: &[u8]) -> Vec<ConversionSpec> {
+pub fn parse_specs(format: &[u8]) -> Vec<ConversionSpec> {
+    try_parse_specs(format).unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(format)))
+}
+
+pub fn try_parse_specs(mut remaining: &[u8]) -> Option<Vec<ConversionSpec>> {
     let mut specs = vec![];
     loop {
-        let res = parse_format(remaining);
+        let res = try_parse_format(remaining)?;
         if let Some(rem) = res.remaining {
             remaining = rem;
-            specs.push(res.conversion_spec.unwrap());
+            specs.push(res.conversion_spec?);
         } else {
-            break specs;
+            break Some(specs);
         }
     }
 }
@@ -30,11 +34,11 @@ enum State {
     Conversion,
 }
 
-fn err(s: &[u8], i: Option<usize>) -> ! {
-    panic!("{}", String::from_utf8_lossy(&s[i.unwrap()..]));
+pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
+    try_parse_format(s).unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(s)))
 }
 
-pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
+fn try_parse_format(s: &[u8]) -> Option<ParseResult<'_>> {
     let mut start_idx = None;
     let mut state = State::Percent;
     let mut flags = vec![];
@@ -55,15 +59,17 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                     state = State::Width;
                 }
                 State::Width => {
-                    let Some(Width::Decimal(n)) = &mut width else { unreachable!() };
-                    *n = *n * 10 + (c - b'0') as usize;
+                    let Some(Width::Decimal(n)) = &mut width else { return None };
+                    *n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?;
                 }
                 State::Precision => match &mut precision {
                     None => precision = Some(Width::Decimal((c - b'0') as usize)),
-                    Some(Width::Decimal(n)) => *n = *n * 10 + (c - b'0') as usize,
-                    _ => unreachable!(),
+                    Some(Width::Decimal(n)) => {
+                        *n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?
+                    }
+                    _ => return None,
                 },
-                _ => err(s, start_idx),
+                _ => return None,
             }
         } else if let Some(flag) = FlagChar::from_u8(*c) {
             flags.push(flag);
@@ -77,13 +83,13 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                     precision = Some(Width::Asterisk);
                     state = State::Length;
                 }
-                _ => err(s, start_idx),
+                _ => return None,
             }
         } else if *c == b'.' {
             if matches!(state, State::Flag | State::Width | State::Period) {
                 state = State::Precision;
             } else {
-                err(s, start_idx);
+                return None;
             }
         } else if let Some(len) = LengthMod::from_u8(*c) {
             match len {
@@ -99,7 +105,7 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                         length = Some(LengthMod::Char);
                         state = State::Conversion;
                     }
-                    _ => err(s, start_idx),
+                    _ => return None,
                 },
                 LengthMod::Long => match state {
                     State::Flag
@@ -113,7 +119,7 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                         length = Some(LengthMod::LongLong);
                         state = State::Conversion;
                     }
-                    _ => err(s, start_idx),
+                    _ => return None,
                 },
                 _ => {
                     length = Some(len);
@@ -144,11 +150,11 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                 _ => unreachable!(),
             }
         } else {
-            err(s, start_idx);
+            return None;
         }
     }
 
-    if let Some(start_idx) = start_idx {
+    Some(if let Some(start_idx) = start_idx {
         if let Some((conversion, last_idx)) = conversion {
             ParseResult {
                 prefix: &s[..start_idx],
@@ -162,7 +168,7 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
                 remaining: Some(&s[last_idx + 1..]),
             }
         } else {
-            err(s, Some(start_idx));
+            return None;
         }
     } else {
         ParseResult {
@@ -170,7 +176,7 @@ pub fn parse_format(s: &[u8]) -> ParseResult<'_> {
             conversion_spec: None,
             remaining: None,
         }
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

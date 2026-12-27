@@ -595,7 +595,10 @@ fn main() {
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Libc => {
-                let res = run_compiler_on_path(&file, libc_replacer::replace_libc).unwrap();
+                let res = run_compiler_on_path(&file, |tcx| {
+                    libc_replacer::replace_libc_with_exports(tcx, &config.c_exposed_fns)
+                })
+                .unwrap();
                 publish_stdio_dependencies(&dir, res.proctor_libc, res.xj_scanf);
                 if res.nix || res.nix_fs || res.nix_signal {
                     let mut features = vec!["user"];

@@ -1109,6 +1109,40 @@ pub unsafe extern "C" fn stranger(mut s: *mut st, mut tree: *mut u32, mut flag: 
     assert!(!s.contains("None.as_deref_mut"), "{s}");
 }
 
+#[test]
+fn variadic_print_arguments_keep_their_string_extent() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vfprintf(out: *mut core::ffi::c_void, format: *const i8, list: core::ffi::VaList) -> i32;
+}
+unsafe extern "C" fn echo(status: i32, format: *const i8, mut args: ...) -> i32 {
+    vfprintf(0 as *mut _, format, args.as_va_list()) + status
+}
+unsafe fn display(text: *const i8, count: *mut i32) {
+    *count = echo(1, b"%s - %s\0" as *const u8 as *const i8, text, text);
+}
+unsafe fn precision(bytes: *const i8) -> i32 {
+    echo(0, b"%% %*.*s\0" as *const u8 as *const i8, 8, 2, bytes)
+}
+unsafe extern "C" fn other(tag: *const i8, _args: ...) {}
+unsafe fn unrelated(address: *const i8, value: *const i8) {
+    echo(0, b"%p\0" as *const u8 as *const i8, address);
+    other(b"%s\0" as *const u8 as *const i8, value);
+}
+"#,
+        &[
+            "text: &[i8]",
+            "bytes: &[i8]",
+            "(text).as_ptr()",
+            "(bytes).as_ptr()",
+            "mut args: ...",
+        ],
+        &["count: *mut i32", "address: &[i8]", "value: &[i8]"],
+    );
+}
+
 fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
     let config = Config::default();
     let (s, _) = rewrite_with_config(code, &config);
@@ -6518,6 +6552,134 @@ pub unsafe fn put(fd: i32, src: *mut u8, n: usize) -> isize {
 }
 
 #[test]
+fn va_list_bounded_output_keeps_buffer_and_format_extents() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vsnprintf(s: *mut i8, n: usize, format: *const i8, ap: core::ffi::VaList) -> i32;
+}
+struct Output([i8; 32]);
+impl Output {
+    fn bytes(&mut self) -> &mut [i8] { &mut self.0 }
+}
+unsafe extern "C" fn append(out: *mut Output, n: usize, fmt: *const i8, mut args: ...) -> i32 {
+    let mut dst: *mut i8 = 0 as *mut i8;
+    let mut copy = args.clone();
+    let required = vsnprintf(0 as *mut i8, 0, fmt, copy.as_va_list());
+    dst = (*out).bytes().as_mut_ptr().offset(n as isize);
+    vsnprintf(dst, (1 + required) as usize, fmt, args.as_va_list())
+}
+pub unsafe fn run() {
+    let mut out = Output([0; 32]);
+    append(&mut out, 3, b"%d\0" as *const u8 as *const i8, 42i32);
+}
+"#,
+        &[
+            "out: &mut crate::Output",
+            "dst: &mut [i8]",
+            "fmt: &[i8]",
+            "vsnprintf(std::ptr::null_mut()",
+        ],
+        &[".first(", ".first_mut(", "from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn va_list_length_query_preserves_nullable_destination() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vsnprintf(s: *mut i8, n: usize, format: *const i8, ap: core::ffi::VaList) -> i32;
+}
+unsafe extern "C" fn measure(written: *mut i32, fmt: *const i8, args: ...) -> i32 {
+    let mut ap = args.clone();
+    let n = vsnprintf(0 as *mut i8, 0, fmt, ap.as_va_list());
+    if !written.is_null() { *written = n; }
+    n
+}
+pub unsafe fn run() {
+    measure(0 as *mut i32, b"%d\0" as *const u8 as *const i8, 42i32);
+}
+"#,
+        &["written: Option<&mut i32>", "fmt: &[i8]", "measure(None,"],
+        &[".first(", ".first_mut(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn va_list_stream_output_keeps_format_extent() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    static mut stderr: *mut core::ffi::c_void;
+    fn vfprintf(s: *mut core::ffi::c_void, format: *const i8, ap: core::ffi::VaList) -> i32;
+}
+unsafe extern "C" fn report(fmt: *const i8, mut args: ...) -> i32 {
+    vfprintf(stderr, fmt, args.as_va_list())
+}
+pub unsafe fn run() {
+    report(b"%d\0" as *const u8 as *const i8, 42i32);
+}
+"#,
+        &["fmt: &[i8]", "vfprintf(stderr,"],
+        &[".first(", ".first_mut(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn va_list_output_reads_buffer_length_before_borrowing() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vsnprintf(s: *mut i8, n: usize, format: *const i8, ap: core::ffi::VaList) -> i32;
+}
+unsafe extern "C" fn output(out: *mut i8, cap: usize, fmt: *const i8, mut args: ...) -> i32 {
+    vsnprintf(out, cap, fmt, args.as_va_list())
+}
+pub unsafe fn run(__crat_len_0: i32) -> i32 {
+    let mut fixed = [0i8; 32];
+    let mut heap = Vec::from([0i8; 16]);
+    let other = [0i8; 8];
+    output(fixed.as_mut_ptr(), other.len(), b"%d\0" as *const u8 as *const i8, 3i32);
+    output(fixed.as_mut_ptr(), fixed.len(), b"%d\0" as *const u8 as *const i8, __crat_len_0);
+    let pos=3usize;
+    output(heap.as_mut_ptr().offset(pos as isize), heap.len() - pos, b"%d\0" as *const u8 as *const i8, 5i32);
+    output(heap.as_mut_ptr(), heap.len(), b"%d\0" as *const u8 as *const i8, 4i32)
+}
+"#,
+        &[
+            "out: &mut [i8]",
+            "let __crat_len_1 = fixed.len()",
+            "let __crat_len_0 = heap.len() - pos",
+            "let __crat_len_0 = heap.len()",
+        ],
+        &["from_raw_parts", "= other.len()"],
+    );
+}
+
+#[test]
+fn va_list_stdout_keeps_format_extent() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" { fn vprintf(format: *const i8, ap: core::ffi::VaList) -> i32; }
+unsafe extern "C" fn output(fmt: *const i8, mut args: ...) -> i32 {
+    vprintf(fmt, args.as_va_list())
+}
+pub unsafe fn run() {
+    output(b"%d\0" as *const u8 as *const i8, 4i32);
+}
+"#,
+        &["fmt: &[i8]", "vprintf((fmt).as_ptr(),"],
+        &[".first(", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn assigned_search_distance_only_needs_addresses() {
     run_test(
         r#"
@@ -7563,6 +7725,53 @@ pub unsafe fn read() -> i32 {
             "found: Option<&crate::Row>",
         ],
         &["-> *const Row", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn nullable_borrow_call_checks_option_directly() {
+    run_test(
+        r#"
+unsafe fn maybe(flag: bool, x: *mut i32) -> *mut i32 {
+    if flag { x } else { core::ptr::null_mut() }
+}
+unsafe fn absent(flag: bool, x: *mut i32) -> bool { maybe(flag, x).is_null() }
+"#,
+        &[".is_none()"],
+        &[".is_null()"],
+    );
+}
+
+#[test]
+fn scalar_read_precedes_new_borrow_in_pointer_returning_call() {
+    run_test(
+        r#"
+unsafe fn adjust<T>(p: *mut T, len: *mut isize, extra: isize) -> *mut T {
+    *len += extra;
+    p
+}
+unsafe fn update(mut p: *mut i8, mut len: isize, target: isize) -> *mut i8 {
+    p = adjust::<i8>(p, &mut len, target - len);
+    p
+}
+"#,
+        &["let __crat_value_", "target - len", "&mut len"],
+        &[],
+    );
+}
+
+#[test]
+fn offset_from_accepts_shared_origin_of_mutable_cursor() {
+    run_test(
+        r#"
+unsafe fn distance(p: *mut i8, index: Option<isize>) -> isize {
+    if index.is_none() { return 0; }
+    *p.offset(-1) = 1;
+    p.offset_from(index.map_or(std::ptr::null_mut::<i8>(), |i| p.offset(i) as *mut i8))
+}
+"#,
+        &["offset_from(", "map_or(", ".as_ptr()"],
+        &[],
     );
 }
 

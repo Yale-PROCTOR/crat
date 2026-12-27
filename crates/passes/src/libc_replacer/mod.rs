@@ -30,6 +30,7 @@ mod strto;
 #[cfg(test)]
 mod tests;
 mod unix;
+mod variadic;
 
 #[derive(Debug)]
 pub struct TransformationResult {
@@ -47,6 +48,10 @@ pub struct TransformationResult {
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
+    replace_libc_with_exports(tcx, &[])
+}
+
+pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> TransformationResult {
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -105,8 +110,10 @@ pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
         proctor_libc: false,
         xj_scanf: false,
         current_fn_has_raw_deref: false,
+        forwarding: Default::default(),
     };
     visitor.collect_descriptors(&krate);
+    visitor.collect_forwarders(&krate, exports);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -159,6 +166,7 @@ struct TransformVisitor<'tcx> {
     proctor_libc: bool,
     xj_scanf: bool,
     current_fn_has_raw_deref: bool,
+    forwarding: variadic::Forwarding,
 }
 
 impl MutVisitor for TransformVisitor<'_> {
@@ -167,7 +175,9 @@ impl MutVisitor for TransformVisitor<'_> {
             && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
         {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
-            if self.sockets.contains(&binding) {
+            if self.forwarding.copies.contains(&binding) {
+                local.ty = Some(P(utils::ty!("&[::proctor_libc::Argument<'_>]")));
+            } else if self.sockets.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::socket2::Socket>")));
             } else if self.files.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::std::fs::File>")));
@@ -232,6 +242,14 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
             if let Some(did) = self.ast_to_hir.global_map.get(&item.id) {
+                if self.forwarding.functions.contains(did) {
+                    let [.., format, args] = f.sig.decl.inputs.as_mut_slice() else {
+                        unreachable!()
+                    };
+                    f.sig.header.ext = Extern::None;
+                    format.ty = P(utils::ty!("&[i8]"));
+                    args.ty = P(utils::ty!("&[::proctor_libc::Argument<'_>]"));
+                }
                 if self.socket_returns.contains(did) {
                     f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
                 }
@@ -288,6 +306,15 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         mut_visit::walk_expr(self, expr);
+        if let Some(action) = self
+            .ast_to_hir
+            .local_map
+            .get(&expr.id)
+            .and_then(|id| self.forwarding.calls.remove(id))
+        {
+            self.rewrite_forwarding_call(expr, action);
+            return;
+        }
 
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(key) = self.command_envs.remove(id)
@@ -856,7 +883,7 @@ impl TransformVisitor<'_> {
                 // Host-to-network and network-to-host are the same byte swap.
                 return Some(expr!("{ty}::to_be({value})"));
             }
-            "err" | "errx" => self.transform_err(id, args, name == "err")?,
+            "err" | "errx" => return self.transform_err(id, args, name == "err"),
             "error" => self.transform_gnu_error(args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;

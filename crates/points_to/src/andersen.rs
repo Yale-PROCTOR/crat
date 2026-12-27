@@ -512,6 +512,16 @@ pub fn pre_analyze<'a, 'tcx>(
     }
 }
 
+// MIR represents the entire variadic tail with one synthetic VaListImpl.
+// Only explicit parameters have corresponding individual call operands.
+fn fixed_input_count(tcx: TyCtxt<'_>, callee: LocalDefId) -> usize {
+    tcx.fn_sig(callee)
+        .skip_binder()
+        .inputs()
+        .skip_binder()
+        .len()
+}
+
 fn call_layout_matches<'tcx>(
     callee: LocalDefId,
     args: &[Spanned<Operand<'tcx>>],
@@ -528,10 +538,14 @@ fn call_layout_matches<'tcx>(
     };
     shapes.tys[&destination.ty(&caller.local_decls, tcx).ty].len()
         == shapes.tys[&body.return_ty()].len()
-        && args.iter().zip(body.args_iter()).all(|(arg, parameter)| {
-            shapes.tys[&arg.node.ty(&caller.local_decls, tcx)].len()
-                == shapes.tys[&body.local_decls[parameter].ty].len()
-        })
+        && args
+            .iter()
+            .take(fixed_input_count(tcx, callee))
+            .zip(body.args_iter())
+            .all(|(arg, parameter)| {
+                shapes.tys[&arg.node.ty(&caller.local_decls, tcx)].len()
+                    == shapes.tys[&body.local_decls[parameter].ty].len()
+            })
 }
 
 fn compute_ends<'tcx>(ty: &TyShape<'_, 'tcx>, ends: &mut IndexInfo<'tcx>, def_id: LocalDefId) {
@@ -879,7 +893,8 @@ impl<'tcx> Analyzer<'_, '_, 'tcx> {
                         self.transfer_assign(dst, PrefixedLoc::new_ref(loc), output);
                     } else {
                         let mut index = self.pre.globals[&local_def_id];
-                        for (arg, arg_loc) in args.iter().zip(arg_locs) {
+                        let fixed = fixed_input_count(self.tcx, local_def_id);
+                        for (arg, arg_loc) in args.iter().take(fixed).zip(arg_locs) {
                             let ty = arg.node.ty(ctx.locals, self.tcx);
                             if let Some(arg) = arg_loc {
                                 let loc = ProjectedLoc::new_root(index);
@@ -887,7 +902,8 @@ impl<'tcx> Analyzer<'_, '_, 'tcx> {
                             }
                             index = index + self.tss.tys[&ty].len();
                         }
-                        let loc = ProjectedLoc::new_root(index);
+                        let result = Var::Local(local_def_id, rustc_middle::mir::RETURN_PLACE);
+                        let loc = ProjectedLoc::new_root(self.pre.vars[&result]);
                         self.transfer_assign(dst, PrefixedLoc::new(loc), output);
                     }
                 } else {

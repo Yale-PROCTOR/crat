@@ -358,7 +358,7 @@ impl TransformVisitor<'_> {
         Some(result)
     }
 
-    fn null_offset(&self, offset: &Expr) -> bool {
+    pub(super) fn null_offset(&self, offset: &Expr) -> bool {
         let Some(e) = self
             .ast_to_hir
             .get_expr(utils::ast::unwrap_cast_and_paren(offset).id, self.tcx)
@@ -368,7 +368,8 @@ impl TransformVisitor<'_> {
         if let hir::ExprKind::Call(f, []) = e.kind
             && let TyKind::FnDef(def, _) = self.tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
         {
-            return !def.is_local() && self.tcx.item_name(*def).as_str() == "null_mut";
+            return self.tcx.crate_name(def.krate).as_str() == "core"
+                && matches!(self.tcx.item_name(*def).as_str(), "null_mut" | "null");
         }
         matches!(e.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
     }

@@ -657,6 +657,23 @@ unsafe fn report(active: bool, p: *const i8) {
 }
 
 #[test]
+fn conditional_message_formats_require_matching_arguments() {
+    let code = r#"
+    extern "C" { fn error(code:i32,num:i32,fmt:*const i8,...); }
+    unsafe fn fail(pos:i32) {
+        error(0,1,if pos==0 {b"seek %d\0" as *const u8 as *const i8}
+                     else {b"relative seek %d\0" as *const u8 as *const i8},pos);
+    }
+    "#;
+    run_test(code, &["Argument::Long", "if pos == 0"], &["error(0, 1,"]);
+    run_test(
+        &code.replace("relative seek %d", "relative seek %s"),
+        &["error(0, 1,"],
+        &["Argument::Long"],
+    );
+}
+
+#[test]
 fn gnu_error_keeps_status_and_explicit_errno() {
     run_test(
         r#"
@@ -687,6 +704,21 @@ unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8)
             "eprint!(",
             "eprintln!(",
         ],
+    );
+}
+
+#[test]
+fn err_with_null_format_only_prints_the_program_and_errno() {
+    run_test(
+        r#"
+extern "C" { fn err(code: i32, fmt: *const i8, ...) -> !; }
+pub unsafe fn fail(code: i32) -> ! {
+    if code == 1 { err(1, 0 as *const i8); }
+    err(code, std::ptr::null())
+}
+"#,
+        &["last_os_error", "eprintln!(\"{}\"", "::std::process::exit("],
+        &["fprintf(", "err(code,", "err(1,", "eprintln!(\": "],
     );
 }
 
@@ -2699,5 +2731,171 @@ fn stay_raw_for_mixed_offset_units_and_cast_away_const() {
     "#,
         &["memmove(a.as_ptr()", "memmove(a.as_mut_ptr()"],
         &["copy_within", "copy_from_slice"],
+    );
+}
+
+#[test]
+fn variadic_measure_then_write() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" { fn vsnprintf(p:*mut i8,n:usize,fmt:*const i8,ap:core::ffi::VaList)->i32; }
+unsafe extern "C" fn print(out:&mut [i8], fmt:*const i8, mut args:...)->i32 {
+    let mut a:core::ffi::VaListImpl;
+    a=args.clone();
+    let mut b=a.clone();
+    let n=vsnprintf(0 as *mut i8,0,fmt,b.as_va_list());
+    vsnprintf(out.as_mut_ptr(),out.len(),fmt,a.as_va_list()) + n
+}
+pub unsafe fn run(out:&mut [i8])->i32 {
+    print(out,b"%*d %s\0" as *const u8 as *const i8, 3, 42, b"x\0".as_ptr())
+}
+"#,
+        &[
+            "args: &[::proctor_libc::Argument",
+            "std::io::sink()",
+            "copy_from_slice",
+            "::proctor_libc::Argument::String",
+        ],
+        &[
+            "args: ...",
+            ".as_va_list()",
+            "VaListImpl",
+            "extern \"C\" fn print",
+        ],
+    );
+}
+
+#[test]
+fn variadic_list_helper_and_length() {
+    run_test(
+        r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vsnprintf(p:*mut i8,n:usize,fmt:*const i8,ap:core::ffi::VaList)->i32;
+    fn strlen(p:*const i8)->usize;
+}
+unsafe fn measure(fmt:*const i8,ap:core::ffi::VaList)->i32 {
+    let mut b:core::ffi::VaListImpl;
+    b=ap.clone();
+    vsnprintf(std::ptr::null_mut(),0,fmt,b.as_va_list()) + strlen(fmt) as i32
+}
+unsafe extern "C" fn size(fmt:*const i8,mut args:...)->i32 {
+    measure(fmt,args.as_va_list())
+}
+pub unsafe fn run()->i32 {size(b"%d\0" as *const u8 as *const i8,42)}
+"#,
+        &[
+            "fn size(fmt: &[i8]",
+            "measure(fmt, args)",
+            "std::io::sink()",
+            ".position(",
+        ],
+        &["VaListImpl", "args: ...", ".as_va_list()"],
+    );
+}
+
+#[test]
+fn variadic_stream_uses_the_copied_list_after_shadowing() {
+    let program = r#"
+#![feature(c_variadic)]
+extern "C" {
+    fn vfprintf(stream:*mut u8,fmt:*const i8,list:core::ffi::VaList)->i32;
+    static mut stderr:*mut u8;
+}
+unsafe extern "C" fn report(fmt:*const i8, mut args:...)->i32 {
+    let mut copy=args.clone();
+    let args=10;
+    vfprintf(stderr,fmt,copy.as_va_list()) + args
+}
+pub unsafe fn run(s:&[i8])->i32 {
+    report(b"%s\0" as *const u8 as *const i8,s.as_ptr(),s.as_ptr())
+}
+"#;
+    run_test(
+        program,
+        &["::std::io::stderr()", "fmt, copy", "Argument::String"],
+        &["args: ...", "as_va_list"],
+    );
+    let result = utils::compilation::run_compiler_on_str(program, |tcx| {
+        super::replace_libc_with_exports(tcx, &["report".to_string()])
+    })
+    .unwrap();
+    assert!(result.code.contains("args: ..."));
+    assert!(!result.proctor_libc);
+}
+
+#[test]
+fn variadic_requires_supported_formats_and_a_closed_call_graph() {
+    let program = r#"
+#![feature(c_variadic)]
+extern "C" {fn vprintf(fmt:*const i8,list:core::ffi::VaList)->i32;}
+unsafe extern "C" fn report(fmt:*const i8,mut ap:...)->i32 {
+    vprintf(fmt,ap.as_va_list())
+}
+pub unsafe fn run(f:*const i8, s:&mut [i8])->i32 {
+    report(b"%d\0" as *const u8 as *const i8,42)
+}
+"#;
+    run_test(
+        program,
+        &["std::io::stdout()", "Argument::Long"],
+        &["ap: ..."],
+    );
+    for call in [
+        "report(f, 42)",
+        r#"struct Probe(i32);
+           impl Probe { fn as_ptr(&mut self)->*const i32 { self.0+=1; &self.0 } }
+           let mut obj=Probe(0);
+           report(b"%d\0".as_ptr() as _,42,obj.as_ptr())"#,
+        r#"report(b"%\0".as_ptr() as _, 42)"#,
+        r#"report(b"%n\0".as_ptr() as _,s.as_mut_ptr())"#,
+        r#"report(b"%s\0".as_ptr() as _, s.as_ptr(),{s[0]=0;1})"#,
+        r#"report(b"%d\0".as_ptr() as _, 42, run(f,s))"#,
+        r#"report(b"%9999999999999999999999999999999d\0".as_ptr() as _,1)"#,
+        r#"let other=report; other(f,42)"#,
+    ] {
+        let modified = program.replace("    report(b", &format!("    {call}; report(b"));
+        run_test(&modified, &["ap: ...", "ap.as_va_list()"], &["Argument::"]);
+    }
+    run_test(
+        &program.replace(
+            "    vprintf(fmt,",
+            "    let _x=ap.arg::<i32>(); vprintf(fmt,",
+        ),
+        &["ap: ..."],
+        &["Argument::"],
+    );
+}
+
+#[test]
+fn variadic_destination_must_be_independent_of_the_call_arguments() {
+    let base = r#"
+#![feature(c_variadic)]
+extern "C" { fn vsnprintf(s:*mut i8,n:usize,fmt:*const i8,ap:core::ffi::VaList)->i32; }
+unsafe extern "C" fn print(out:&mut[i8], fmt:*const i8, mut args:...)->i32 {
+    let mut n=0;
+    vsnprintf(out.as_mut_ptr(),n,fmt,args.as_va_list())
+}
+pub unsafe fn run(out:&mut[i8])->i32 {
+    print(out,b"%s\0" as *const u8 as *const i8,out.as_ptr())
+}
+"#;
+    run_test(base, &["args: ..."], &["Argument::"]);
+    let literal = base.replace("out.as_ptr()", r#"b"x\0".as_ptr()"#);
+    run_test(
+        &literal.replace(
+            "out.as_mut_ptr()",
+            "{n=out.len(); &mut out[..]}.as_mut_ptr()",
+        ),
+        &["args: ..."],
+        &["Argument::"],
+    );
+    run_test(
+        &literal
+            .replace("out.as_mut_ptr(),n", "null_mut(),0")
+            .replace("let mut n=0;", "fn null_mut()->*mut i8{ loop {} }"),
+        &["args: ..."],
+        &["Argument::"],
     );
 }

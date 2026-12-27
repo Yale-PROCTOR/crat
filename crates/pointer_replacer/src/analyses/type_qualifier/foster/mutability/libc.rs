@@ -31,7 +31,7 @@ pub fn libc_call<'tcx>(
             );
         }
         // _1 is mutated
-        "sprintf" | "snprintf" | "regcomp" => {
+        "sprintf" | "snprintf" | "vsnprintf" | "regcomp" => {
             call_sprintf(
                 destination,
                 args,
@@ -78,7 +78,7 @@ pub fn libc_call<'tcx>(
         "strlen" | "strdup" | "strcmp" | "strcasecmp" | "strncmp" | "strncasecmp" | "strcspn"
         | "atoi" | "atol" | "atoll" | "atof" | "printf" | "fprintf" | "fdopen" | "fopen"
         | "regerror" | "regexec" | "regfree" | "getenv" | "realloc" | "free" | "memcmp"
-        | "perror" | "write" | "send" => {}
+        | "perror" | "write" | "send" | "vprintf" | "vfprintf" => {}
         _ => {
             conservative_call(
                 destination,

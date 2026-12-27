@@ -299,6 +299,35 @@ pub fn character<const C: char>(pointer: *mut i32) -> (*mut i32, char) { (pointe
 }
 
 #[test]
+fn direct_variadic_calls_keep_fixed_parameters_and_return_slots() {
+    compilation::run_compiler_on_str(
+        r#"
+#![feature(c_variadic)]
+unsafe extern "C" fn first(x: *mut i32, _args: ...) -> *mut i32 { x }
+pub unsafe fn call(x: *mut i32, y: *mut i32) -> *mut i32 {
+    first(x);
+    first(x, y, y, y, y, y, y, y, y)
+}
+"#,
+        |tcx| {
+            let arena = Arena::new();
+            let shapes = ty_shape::get_ty_shapes(&arena, tcx, false);
+            let config = andersen::Config {
+                c_exposed_fns: ["call".to_owned()].into_iter().collect(),
+                ..Default::default()
+            };
+            let pre = andersen::pre_analyze(&config, &shapes, tcx);
+            let solutions = andersen::analyze(&config, &pre, &shapes, tcx);
+            let f = find("call", tcx);
+            let output = pre.vars[&andersen::Var::Local(f, rustc_middle::mir::RETURN_PLACE)];
+            let x = pre.vars[&andersen::Var::Arg(f, rustc_middle::mir::Local::new(1))];
+            assert_eq!(solutions[output].iter().collect::<Vec<_>>(), [x]);
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn unknown_trait_calls_and_generic_layouts_include_aliases_and_writes() {
     for source in [
         r#"

@@ -6,10 +6,10 @@ use rustc_hir::{
 };
 use rustc_middle::ty;
 use utils::{
-    ast::unwrap_cast_and_paren,
+    ast::{unwrap_cast_and_paren, unwrap_paren},
     expr,
     file::{
-        fprintf::{Conversion, FlagChar, LengthMod, Width, parse_specs},
+        fprintf::{Conversion, FlagChar, LengthMod, Width, try_parse_specs},
         scan::Scan,
     },
 };
@@ -49,6 +49,46 @@ impl super::TransformVisitor<'_> {
     }
 
     fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
+        // Different literal messages may use the same sequence of conversions.
+        if let ExprKind::If(cond, yes, Some(no)) = &unwrap_cast_and_paren(fmt).kind
+            && let ExprKind::Block(no, None) = &no.kind
+            && !utils::ast::has_side_effects(cond)
+        {
+            let [a] = yes.stmts.as_slice() else { return None };
+            let [b] = no.stmts.as_slice() else { return None };
+            let (rustc_ast::StmtKind::Expr(a), rustc_ast::StmtKind::Expr(b)) = (&a.kind, &b.kind)
+            else {
+                return None;
+            };
+            let (_, args_a) = self.typed_arguments(a, args, None)?;
+            let (_, args_b) = self.typed_arguments(b, args, None)?;
+            if args_a != args_b {
+                return None;
+            }
+            return Some((self.c_char_slice(fmt)?, args_a));
+        }
+        self.typed_arguments(fmt, args, None)
+    }
+
+    pub(super) fn typed_arguments(
+        &mut self,
+        fmt: &Expr,
+        args: &[P<Expr>],
+        fixed: Option<&[P<Expr>]>,
+    ) -> Option<(String, String)> {
+        // A prior pointer conversion may already pass the literal as an
+        // i8 slice. Inspect the bytes before that sign-only conversion.
+        let fmt = if let ExprKind::Call(f, args) = &fmt.kind
+            && let [bytes] = args.as_slice()
+            && let Some(func) = self.ast_to_hir.get_expr(f.id, self.tcx)
+            && let ty::FnDef(def, _) = self.tcx.typeck(func.hir_id.owner).expr_ty(func).kind()
+            && self.tcx.crate_name(def.krate).as_str() == "bytemuck"
+            && self.tcx.item_name(*def).as_str() == "cast_slice"
+        {
+            bytes
+        } else {
+            fmt
+        };
         let format = self.constant_c_string(fmt)?;
         // Positional arguments (including *m$ widths) need a different
         // argument order. Ordinary dollar signs in the text are literals.
@@ -60,7 +100,7 @@ impl super::TransformVisitor<'_> {
         }
         let mut args = args.iter();
         let mut values = Vec::new();
-        for spec in parse_specs(&format) {
+        for spec in try_parse_specs(&format)? {
             if spec.flags.contains(&FlagChar::Apostrophe)
                 || spec.length == Some(LengthMod::LongDouble)
             {
@@ -76,6 +116,36 @@ impl super::TransformVisitor<'_> {
                 continue;
             }
             let arg = args.next()?;
+            if let Some(fixed) = fixed {
+                let e = self.ast_to_hir.get_expr(arg.id, self.tcx)?;
+                let ty = self.tcx.typeck(e.hir_id.owner).expr_ty(e);
+                match spec.conversion {
+                    Conversion::Str => {
+                        if args
+                            .as_slice()
+                            .iter()
+                            .any(|arg| utils::ast::has_side_effects(arg))
+                            || self.overlaps_mutable_input(e, fixed)
+                        {
+                            return None;
+                        }
+                    }
+                    Conversion::Pointer if ty.is_raw_ptr() || ty.is_integral() => {}
+                    Conversion::Double
+                    | Conversion::DoubleExp
+                    | Conversion::DoubleAuto
+                    | Conversion::DoubleHex
+                        if ty.is_floating_point() => {}
+                    Conversion::Char
+                    | Conversion::Int
+                    | Conversion::Unsigned
+                    | Conversion::Octal
+                    | Conversion::Hexadecimal
+                    | Conversion::HexadecimalUpper
+                        if ty.is_integral() => {}
+                    _ => return None,
+                }
+            }
             let code = pprust::expr_to_string(arg);
             let value = match spec.conversion {
                 Conversion::Str if spec.length.is_none() => {
@@ -96,7 +166,32 @@ impl super::TransformVisitor<'_> {
             };
             values.push(format!("::proctor_libc::Argument::{value}"));
         }
-        if args.next().is_some() {
+        // Some C callers supply the same pointer twice for one conversion.
+        // Only discard trailing arguments whose evaluation is inert.
+        if args.any(|arg| {
+            if fixed.is_none() {
+                return true;
+            }
+            let mut e = unwrap_cast_and_paren(arg);
+            if let ExprKind::MethodCall(c) = &e.kind
+                && c.seg.ident.as_str() == "as_ptr"
+                && c.args.is_empty()
+                && let Some(recv) = self
+                    .ast_to_hir
+                    .get_expr(unwrap_paren(&c.receiver).id, self.tcx)
+                && matches!(
+                    self.tcx
+                        .typeck(recv.hir_id.owner)
+                        .expr_ty(recv)
+                        .peel_refs()
+                        .kind(),
+                    ty::Slice(_) | ty::Array(..)
+                )
+            {
+                e = unwrap_cast_and_paren(&c.receiver);
+            }
+            !matches!(&e.kind, ExprKind::Path(..) | ExprKind::Lit(..))
+        }) {
             return None;
         }
         Some((self.c_char_slice(fmt)?, values.join(", ")))
@@ -171,7 +266,18 @@ impl super::TransformVisitor<'_> {
     ) -> Option<Expr> {
         let [status, fmt, args @ ..] = args else { return None };
         let status = pprust::expr_to_string(status);
-        let (fmt, values) = self.print_arguments(fmt, args)?;
+        let (body, separator) = if with_errno && args.is_empty() && self.null_offset(fmt) {
+            (String::new(), "")
+        } else {
+            let (fmt, values) = self.print_arguments(fmt, args)?;
+            self.proctor_libc = true;
+            (
+                format!(
+                    "let _ = ::proctor_libc::fprintf(&mut ::std::io::stderr(), {fmt}, &[{values}]);"
+                ),
+                ": ",
+            )
+        };
         // errno must be read before the first write. Rust's Display appends
         // an OS error number that err(3) omits.
         let (capture, suffix) = if with_errno {
@@ -180,10 +286,12 @@ impl super::TransformVisitor<'_> {
                     .unwrap_or_else(|| "::std::io::Error::last_os_error()".to_owned());
             (
                 format!("let ___error = {error}.to_string();"),
-                r#"eprintln!(": {}", ___error.split(" (os error ").next().unwrap());"#,
+                format!(
+                    r#"eprintln!("{separator}{{}}", ___error.split(" (os error ").next().unwrap());"#
+                ),
             )
         } else {
-            (String::new(), "eprintln!();")
+            (String::new(), "eprintln!();".to_owned())
         };
         Some(expr!(
             r#"{{
@@ -191,7 +299,7 @@ impl super::TransformVisitor<'_> {
             let ___status = {status};
             let ___program = ::std::env::args().next().unwrap_or_default();
             eprint!("{{}}: ", ___program.rsplit('/').next().unwrap());
-            let _ = ::proctor_libc::fprintf(&mut ::std::io::stderr(), {fmt}, &[{values}]);
+            {body}
             {suffix}
             ::std::process::exit(___status)
         }}"#
@@ -206,6 +314,15 @@ impl super::TransformVisitor<'_> {
         };
         let dst = self.c_byte_slice_mut(dst)?;
         let (fmt, values) = self.print_arguments(fmt, args)?;
+        Some(Self::write_formatted(
+            &dst,
+            size.map(|s| &**s),
+            &fmt,
+            &format!("&[{values}]"),
+        ))
+    }
+
+    pub(super) fn write_formatted(dst: &str, size: Option<&Expr>, fmt: &str, values: &str) -> Expr {
         let copy = if let Some(size) = size {
             let size = pprust::expr_to_string(size);
             format!(
@@ -225,14 +342,14 @@ impl super::TransformVisitor<'_> {
                  ___dst[___bytes.len()] = 0;"
             )
         };
-        Some(expr!(
+        expr!(
             "{{
                 let mut ___bytes = Vec::new();
-                let (___count, _) = ::proctor_libc::fprintf(&mut ___bytes, {fmt}, &[{values}]);
+                let (___count, _) = ::proctor_libc::fprintf(&mut ___bytes, {fmt}, {values});
                 {copy}
                 ___count
             }}"
-        ))
+        )
     }
 
     pub(super) fn transform_sscanf(&mut self, id: NodeId, args: &[P<Expr>]) -> Option<Expr> {

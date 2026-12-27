@@ -8,8 +8,10 @@ use rustc_ast_pretty::pprust;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{self as hir, HirId, def::DefKind};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_span::{def_id::LocalDefId, sym};
+use rustc_span::def_id::LocalDefId;
 use utils::ir::AstToHir;
+
+use crate::exposed;
 
 mod aggregate;
 mod allocation;
@@ -32,14 +34,6 @@ struct Plan {
     args: FxHashMap<HirId, String>,
     // Functions handled as a group, excluded from scalar inference.
     handled: FxHashSet<LocalDefId>,
-}
-
-fn exposed(tcx: TyCtxt<'_>, id: LocalDefId, names: &[String]) -> bool {
-    let name = tcx.item_name(id.to_def_id());
-    names.iter().any(|n| n == name.as_str())
-        || [sym::no_mangle, sym::export_name]
-            .iter()
-            .any(|&attr| tcx.get_attrs(id.to_def_id(), attr).next().is_some())
 }
 
 fn void_ptr(tcx: TyCtxt<'_>, t: ty::Ty<'_>) -> bool {
