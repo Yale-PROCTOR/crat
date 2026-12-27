@@ -430,6 +430,35 @@ unsafe fn f(mut stream: *mut FILE, dst: *mut f64, i: isize) -> i32 {
 }
 
 #[test]
+fn fscanf_reuses_mutable_reference_with_matching_pointee() {
+    run_test(
+        r#"
+unsafe fn read(stream: *mut FILE, values: &mut [f64]) {
+    for value in values {
+        fscanf(stream, b" %le\0".as_ptr() as *const i8, value as *mut f64);
+    }
+}"#,
+        &["::xj_scanf::brscanf(", "&mut [value]"],
+        &["*mut f64", "&mut *"],
+    );
+}
+
+#[test]
+fn fscanf_retains_cast_to_a_different_pointee() {
+    run_test(
+        r#"
+unsafe fn read(stream: *mut FILE, bits: &mut u64) -> i32 {
+    fscanf(stream, b" %le\0".as_ptr() as *const i8, bits as *mut u64 as *mut f64)
+}"#,
+        &[
+            "::xj_scanf::brscanf(",
+            "&mut *(bits as *mut u64 as *mut f64)",
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn test_sscanf_literals_and_bytes() {
     run_test(
         r#"

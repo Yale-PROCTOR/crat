@@ -1108,6 +1108,127 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn native_reborrow_of_nullable_argument_in_tail_call() {
+    run_test(
+        r#"
+struct Record { field: i32 }
+fn update(record: &mut Record) -> *mut i32 {
+    record.field += 1;
+    &mut record.field
+}
+unsafe fn forward(record: *mut Record) -> *mut i32 {
+    if record.is_null() { return core::ptr::null_mut(); }
+    update(&mut *record)
+}
+"#,
+        &["Option<&'a mut crate::Record>", ".unwrap()"],
+        &["&mut *record"],
+    );
+}
+
+#[test]
+fn existing_box_dereferences_remain_native() {
+    run_test(
+        r#"
+struct Record { field: i32 }
+unsafe fn consume(p: *mut Record) -> i32 {
+    let mut record = Box::from_raw(p);
+    (*record).field += 1;
+    (*record).field
+}
+"#,
+        &["Box::from_raw", "(*record).field"],
+        &[],
+    );
+}
+
+#[test]
+fn trait_method_calls_adapt_to_promoted_parameters() {
+    run_test(
+        r#"
+struct Owner(*mut i32);
+unsafe fn reset(p: *mut i32) {
+    if !p.is_null() { *p = 0; }
+}
+impl Drop for Owner {
+    fn drop(&mut self) { unsafe { reset(self.0); } }
+}
+"#,
+        &["Option<&mut i32>", ".as_mut()"],
+        &["reset(self.0)"],
+    );
+}
+
+#[test]
+fn closure_keeps_pointer_type_after_slice_promotion() {
+    run_test(
+        r#"
+unsafe fn write(p: *mut i8, n: usize) { *p.add(n) = 0; }
+unsafe fn fill(p: *mut i8, n: usize) {
+    let render = |value, len| write(value, len);
+    render(p, n);
+}
+"#,
+        &["&mut [i8]", "|value: *mut i8, len|"],
+        &[],
+    );
+}
+
+#[test]
+fn map_or_adapts_promoted_default_to_raw_result() {
+    run_test(
+        r#"
+unsafe fn select(values: *const i8, i: usize, other: Option<*const i8>) -> *const i8 {
+    if *values.add(i) == 0 { return core::ptr::null(); }
+    other.map_or(values, |p| p)
+}
+"#,
+        &["&[i8]", ".as_ptr()"],
+        &["map_or(values,"],
+    );
+}
+
+#[test]
+fn conditional_alias_reborrows_reused_optional_destination() {
+    run_test(
+        r#"
+unsafe fn split(p: *mut i32) {
+    let mut scratch = 0;
+    let out = if p.is_null() { &mut scratch as *mut i32 } else { p };
+    *out = 1;
+    if !p.is_null() { *p += 1; }
+}
+"#,
+        &["Option<&mut i32>", "as_deref_mut()"],
+        &["else { p }"],
+    );
+}
+
+#[test]
+fn field_replaced_through_custom_allocator_keeps_raw_storage() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn realloc(p: *mut c_void, n: usize) -> *mut c_void; }
+unsafe fn grow(p: *mut c_void, n: usize) -> *mut c_void {
+    realloc(p, n)
+}
+#[derive(Default)]
+struct Buffer { data: *mut i8 }
+impl Buffer {
+    fn as_ptr(&self) -> *const i8 { self.data }
+}
+unsafe fn append(b: &mut Buffer, len: usize) {
+    b.data = grow(b.data.cast(), len + 1).cast();
+    *b.data.add(len) = 0;
+}
+"#,
+        &["data: *mut i8", "grow("],
+        &["from_raw_parts_mut"],
+    );
+}
+
+#[test]
 fn method_on_enum_adapts_promoted_call_inputs() {
     run_test(
         r#"

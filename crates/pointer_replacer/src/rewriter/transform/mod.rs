@@ -211,8 +211,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     .local_struct_did_for_ast_ty(&impl_item.self_ty)
                     .filter(|&did| self.struct_has_field_rewrite_candidate(did))
                 else {
-                    // Calls in inherent methods can still target rewritten functions.
-                    if impl_item.of_trait.is_none() {
+                    // Calls in handwritten methods (including Drop) can still
+                    // target rewritten functions even when the type is unchanged.
+                    if !utils::ast::is_automatically_derived(&item.attrs) {
                         mut_visit::walk_item(self, item);
                     }
                     return;
@@ -966,6 +967,27 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             ExprKind::Struct(se) => {
                 self.rewrite_struct_literal_fields(expr.id, se);
             }
+            ExprKind::Closure(closure) => {
+                // Replacing a call that inferred a raw parameter with a null
+                // check and slice construction can leave the receiver untyped.
+                let Some(hir_expr) = self.ast_to_hir.get_expr(expr_id, self.tcx) else {
+                    return;
+                };
+                let hir::ExprKind::Closure(hir_closure) = hir_expr.kind else { return };
+                let body = self.tcx.hir_body(hir_closure.body);
+                let typeck = self.tcx.typeck_body(body.id());
+                for (param, original) in closure.fn_decl.inputs.iter_mut().zip(body.params) {
+                    if matches!(param.ty.kind, TyKind::Infer)
+                        && let ty = typeck.pat_ty(original.pat)
+                        && ty.is_raw_ptr()
+                    {
+                        let mut name = String::new();
+                        if utils::ir::format_mir_ty(&mut name, ty, self.tcx).is_ok() {
+                            *param.ty = utils::ty!("{name}");
+                        }
+                    }
+                }
+            }
             ExprKind::Tup(elems) => {
                 let Some(tuple) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
                 let hir::ExprKind::Tup(fields) = tuple.kind else { return };
@@ -992,10 +1014,27 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             ExprKind::MethodCall(call)
                 if call.seg.ident.name.as_str() == "map_or" && call.args.len() == 2 =>
             {
-                if let Some((m, body, hir_body)) =
-                    raw_pointer_map_or_closure_body(self.tcx, &self.ast_to_hir, expr_id, call)
+                let Some(hir_expr) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let hir::ExprKind::MethodCall(_, receiver, [default, mapper], _) = hir_expr.kind
+                else {
+                    return;
+                };
+                let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
+                let ty::RawPtr(_, m) = typeck.expr_ty(hir_expr).kind() else { return };
+                let ty::Adt(adt, _) = typeck.expr_ty_adjusted(receiver).kind() else { return };
+                if !self.tcx.is_lang_item(adt.did(), LangItem::Option) {
+                    return;
+                }
+                let raw = PtrKind::Raw(m.is_mut());
+                if self.has_promoted_pointer_base(&call.args[0], default) {
+                    self.transform_rhs(&mut call.args[0], default, raw);
+                }
+                if let ExprKind::Closure(closure) = &mut call.args[1].kind
+                    && let hir::ExprKind::Closure(hir_closure) = mapper.kind
+                    && let value = self.tcx.hir_body(hir_closure.body).value
+                    && typeck.expr_ty(value).is_raw_ptr()
                 {
-                    self.transform_ptr(body, hir_body, PtrCtx::Rhs(PtrKind::Raw(m)));
+                    self.transform_rhs(&mut closure.body, value, raw);
                 }
             }
             ExprKind::Assign(lhs, rhs, _) => {
@@ -1327,7 +1366,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             unwrap_ptr_from_mir_ty(ty).map(|(_, m)| {
                                 PtrKind::Raw(
                                     m.is_mut()
-                                        && self.get_mutability_decision(harg).unwrap_or(true),
+                                        && (matches!(typeck.expr_ty(func).kind(), ty::Closure(..))
+                                            || self.get_mutability_decision(harg).unwrap_or(true)),
                                 )
                             })
                         });
@@ -1394,11 +1434,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         }
                     }
                 }
-                // A taken link transfers ownership and ends its borrow before
-                // the call. Keep the call visible to the enclosing assignment.
-                if !hargs
-                    .iter()
-                    .any(|arg| self.recursive_links.moves.contains(&arg.hir_id))
+                // Keep a pointer-valued call visible to the enclosing rewrite.
+                // A taken link already ends its borrow before the call.
+                if !typeck.expr_ty(hir_expr).is_raw_ptr()
+                    && !hargs
+                        .iter()
+                        .any(|arg| self.recursive_links.moves.contains(&arg.hir_id))
                 {
                     hoist_opt_ref_borrow(expr);
                 }
@@ -1605,6 +1646,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Unary(UnOp::Deref, hir_e) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                if self.tcx.typeck(hir_e.hir_id.owner).expr_ty(hir_e).is_box() {
+                    return;
+                }
                 let m = match self.expr_ctx(hir_expr) {
                     ExprCtx::ImmediatelyAddrTaken => None,
                     ExprCtx::AddrTaken(m) => Some(m),
@@ -3777,7 +3821,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     ) {
         let PtrKind::Raw(m) = output_kind else {
             self.transform_rhs(rhs, hir_rhs, output_kind);
-            if matches!(output_kind, PtrKind::Ref(_)) {
+            if matches!(output_kind, PtrKind::Ref(_) | PtrKind::OptRef(_)) {
                 use_moving_opt_ref_unwraps_for_return(rhs);
             }
             return;
@@ -4870,7 +4914,22 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let hir::ExprKind::Block(hir_t, _) = hir_t.kind else {
                 panic!("{}", pprust::expr_to_string(e));
             };
-            let kind1 = self.transform_ptr(t, hir_t.expr.unwrap(), ctx);
+            let transform_arm = |arm: &mut Expr, original: &hir::Expr<'tcx>| {
+                let kind = self.transform_ptr(arm, original, ctx);
+                // A conditional alias must not consume an optional mutable
+                // reference when the source is used again after the join.
+                if kind == PtrKind::OptRef(true)
+                    && matches!(arm.kind, ExprKind::Path(..))
+                    && let Some(local) = hir_unwrapped_local_id(original)
+                    && path_uses(self.tcx, Res::Local(local))
+                        .iter()
+                        .any(|&id| self.tcx.hir_span(id).lo() >= hir_e.span.hi())
+                {
+                    *arm = utils::expr!("({}).as_deref_mut()", pprust::expr_to_string(arm));
+                }
+                kind
+            };
+            let kind1 = transform_arm(t, hir_t.expr.unwrap());
             let kind2 = if let ExprKind::Block(f, _) = &mut f.kind {
                 let StmtKind::Expr(f) = &mut f.stmts.last_mut().unwrap().kind else {
                     panic!("{}", pprust::expr_to_string(e));
@@ -4878,7 +4937,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 let hir::ExprKind::Block(hir_f, _) = hir_f.kind else {
                     panic!("{}", pprust::expr_to_string(e));
                 };
-                self.transform_ptr(f, hir_f.expr.unwrap(), ctx)
+                transform_arm(f, hir_f.expr.unwrap())
             } else {
                 // if-else chain
                 self.transform_ptr(f, hir_f, ctx)
@@ -4960,6 +5019,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             && !hir_expr_starts_with_cast(hir_ptr)
             && self.ptr_source_kind(&pe) == Some(kind)
         {
+            if matches!(kind, PtrKind::OptRef(_)) && hir_e.hir_id != source.hir_id {
+                // The caller will unwrap the promoted base before reborrowing.
+                *ptr = e.clone();
+            }
             return kind;
         }
 
@@ -12567,48 +12630,6 @@ fn hir_expr_ty_is_raw_ptr(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> bool {
     tcx.typeck(expr.hir_id.owner).expr_ty(expr).is_raw_ptr()
 }
 
-fn raw_pointer_map_or_closure_body<'a, 'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ast_to_hir: &AstToHir,
-    expr_id: NodeId,
-    ast_call: &'a mut MethodCall,
-) -> Option<(bool, &'a mut Expr, &'tcx hir::Expr<'tcx>)> {
-    if ast_call.seg.ident.name.as_str() != "map_or" || ast_call.args.len() != 2 {
-        return None;
-    }
-    let ExprKind::Closure(box ast_closure) = &mut ast_call.args[1].kind else {
-        return None;
-    };
-
-    let hir_expr = ast_to_hir.get_expr(expr_id, tcx)?;
-    let typeck = tcx.typeck(hir_expr.hir_id.owner);
-    let (_, raw_mutability) = unwrap_ptr_from_mir_ty(typeck.expr_ty_adjusted(hir_expr))?;
-
-    let hir::ExprKind::MethodCall(_, hir_receiver, hir_args, _) = hir_expr.kind else {
-        return None;
-    };
-    let ty::TyKind::Adt(adt_def, _) = typeck.expr_ty_adjusted(hir_receiver).kind() else {
-        return None;
-    };
-    if !tcx.is_lang_item(adt_def.did(), LangItem::Option) {
-        return None;
-    }
-    let hir_closure_arg = hir_args.get(1)?;
-    let hir::ExprKind::Closure(hir::Closure { body, .. }) = hir_closure_arg.kind else {
-        return None;
-    };
-    let hir_body = tcx.hir_body(*body);
-    let ty::TyKind::RawPtr(_, _) = typeck.expr_ty(hir_body.value).kind() else {
-        return None;
-    };
-
-    Some((
-        raw_mutability.is_mut(),
-        &mut ast_closure.body,
-        hir_body.value,
-    ))
-}
-
 fn tcx_node_ty_is_raw_ptr(tcx: TyCtxt<'_>, hir_id: HirId) -> bool {
     unwrap_ptr_from_mir_ty(tcx.typeck(hir_id.owner).node_type(hir_id)).is_some()
 }
@@ -16042,13 +16063,36 @@ fn collect_field_conflict_demotion_reasons(
             if self.expr_is_null_constructor(expr) || hir_raw_addr_local(expr).is_some() {
                 return None;
             }
-            if self.expr_is_allocator_root_source(expr) {
+            if self.expr_is_allocator_root_source(expr) || self.replaces_raw_storage(field, expr) {
                 return Some(ConflictDemotionReason::RawStorageAllocator);
             }
             if self.raw_storage_source_loses_mutability(field, expr) {
                 return Some(ConflictDemotionReason::RawStoragePointer);
             }
             None
+        }
+
+        // A custom allocator can take the old storage as a void pointer
+        // and return its replacement, invalidating any slice of the old buffer.
+        fn replaces_raw_storage(
+            &self,
+            field: StructFieldSlot,
+            expr: &'tcx hir::Expr<'tcx>,
+        ) -> bool {
+            let mut call = hir_unwrap_casts(expr);
+            if let hir::ExprKind::MethodCall(method, base, [], _) = call.kind
+                && method.ident.as_str() == "cast"
+                && self.typeck.expr_ty(base).is_raw_ptr()
+            {
+                call = base;
+            }
+            let hir::ExprKind::Call(_, args) = call.kind else { return false };
+            let storage = |ty: ty::Ty<'tcx>| matches!(ty.kind(), ty::RawPtr(inner, Mutability::Mut) if inner.is_c_void(self.tcx));
+            storage(self.typeck.expr_ty(call))
+                && args.iter().any(|arg| {
+                    storage(self.typeck.expr_ty_adjusted(arg))
+                        && self.promoted_field_slots_in_expr(arg).contains(&field)
+                })
         }
 
         fn raw_storage_source_loses_mutability(

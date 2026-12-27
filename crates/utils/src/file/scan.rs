@@ -25,6 +25,7 @@ pub struct Scan {
 #[derive(Debug)]
 enum Target {
     Scalar,
+    Reference,
     First,
     Pointer,
     Bytes { signed: bool },
@@ -164,6 +165,11 @@ impl Scan {
                     && typeck.expr_ty(place) == *pointee
                 {
                     (Target::Scalar, place)
+                } else if let TyKind::Ref(_, inner_ty, Mutability::Mut) =
+                    typeck.expr_ty(inner).kind()
+                    && inner_ty == pointee
+                {
+                    (Target::Reference, inner)
                 } else if let hir::ExprKind::MethodCall(method, receiver, [], _) = inner.kind
                     && method.ident.name.as_str() == "as_mut_ptr"
                     && buffer_element(tcx, typeck.expr_ty(receiver)) == Some(*pointee)
@@ -215,6 +221,7 @@ impl Scan {
                     };
                     format!("&mut ({})", pprust::expr_to_string(place))
                 }
+                Target::Reference => pprust::expr_to_string(unwrap_cast_and_paren(arg)),
                 Target::First => {
                     let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(arg).kind else {
                         unreachable!()
