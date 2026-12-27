@@ -427,7 +427,12 @@ impl<'a, 'tcx> BytemuckDeriveVisitor<'a, 'tcx> {
             .per_type
             .into_iter()
             .filter(|(_, derives)| !derives.is_empty())
-            .map(|(local_def_id, derives)| {
+            .map(|(local_def_id, mut derives)| {
+                // Pod implies both traits when shared and mutable views coexist.
+                if derives.contains(&BytemuckDerive::Pod) {
+                    derives.remove(&BytemuckDerive::NoUninit);
+                    derives.remove(&BytemuckDerive::AnyBitPattern);
+                }
                 let mut derives = derives.into_iter().collect::<Vec<_>>();
                 derives.sort();
                 (local_def_id, derives)

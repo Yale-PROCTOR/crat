@@ -58,6 +58,10 @@ pub fn libc_call<'tcx>(
         "strcmp" | "strcasecmp" | "strcspn" | "fopen" => {
             mark_args_bottom(args, local_decls, locals, struct_fields, database);
         }
+        // Descriptor and socket I/O count bytes in the second argument.
+        "read" | "write" | "recv" | "send" if args.len() >= 3 => {
+            mark_args_bottom(&args[1..2], local_decls, locals, struct_fields, database);
+        }
         // first 2 ptr args are fat, no dest effect
         "strncmp" | "strncasecmp" | "memcmp" | "setenv" | "rename" => {
             mark_args_bottom(

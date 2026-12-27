@@ -3,8 +3,12 @@
 
 use super::*;
 
+mod static_tables;
+
 #[derive(Default)]
 pub(super) struct ByteSliceArrays {
+    pub(super) tables: FxHashMap<LocalDefId, Expr>,
+    pub(super) table_bindings: FxHashSet<HirId>,
     pub(super) storage: FxHashSet<HirId>,
     pub(super) parameters: FxHashSet<HirId>,
     borrowed_strings: FxHashSet<HirId>,
@@ -346,7 +350,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some(())
     }
 
-    pub(super) fn infer_byte_slice_arrays(&mut self, program: &RustProgram<'tcx>) {
+    pub(super) fn infer_byte_slice_arrays(
+        &mut self,
+        program: &RustProgram<'tcx>,
+        exposed: &FxHashSet<String>,
+    ) {
+        self.infer_static_tables(exposed);
         for &did in &program.functions {
             if self.tcx.item_name(did.to_def_id()).as_str() == "main" {
                 self.try_argument_vector(did);

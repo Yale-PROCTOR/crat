@@ -146,8 +146,7 @@ pub fn replace_local_borrows(config: &Config, tcx: TyCtxt<'_>) -> (String, Bytem
     let slice_cursor_used = visitor.slice_cursor.get();
     let mut code = pprust::crate_to_string_for_macros(&krate);
     if slice_cursor_used {
-        code.push('\n');
-        code.push_str(slice_cursor_mod_str());
+        append_slice_cursor_module(&mut code, visitor.raw_cursor.get());
     }
 
     visitor.emit_diagnostics();
@@ -592,8 +591,10 @@ fn print_nullity_counts(
     }
 }
 
-fn slice_cursor_mod_str() -> &'static str {
-    r#"pub mod slice_cursor {
+fn append_slice_cursor_module(code: &mut String, raw: bool) {
+    code.push_str(
+        r#"
+pub mod slice_cursor {
     use std::ops::Index;
     use std::ops::IndexMut;
     use std::ops::Range;
@@ -623,7 +624,11 @@ fn slice_cursor_mod_str() -> &'static str {
             Self { base: std::slice::from_mut(val), pos: 0 }
         }
 
-        pub unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
+"#,
+    );
+    if raw {
+        code.push_str(
+            r#"        pub unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
             unsafe { Self::from_raw_parts_mut(ptr as *mut T, len) }
         }
 
@@ -631,7 +636,11 @@ fn slice_cursor_mod_str() -> &'static str {
             Self { base: unsafe { std::slice::from_raw_parts_mut(ptr, len) }, pos: 0 }
         }
 
-        pub fn as_deref_mut(&mut self) -> SliceCursorMut<'_, T> {
+"#,
+        );
+    }
+    code.push_str(
+        r#"        pub fn as_deref_mut(&mut self) -> SliceCursorMut<'_, T> {
             SliceCursorMut { base: &mut self.base[..], pos: self.pos }
         }
 
@@ -719,11 +728,19 @@ fn slice_cursor_mod_str() -> &'static str {
             Self { base: std::slice::from_ref(val), pos: 0 }
         }
 
-        pub unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
+"#,
+    );
+    if raw {
+        code.push_str(
+            r#"        pub unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
             Self { base: unsafe { std::slice::from_raw_parts(ptr, len) }, pos: 0 }
         }
 
-        pub fn seek(&mut self, offset: isize) {
+"#,
+        );
+    }
+    code.push_str(
+        r#"        pub fn seek(&mut self, offset: isize) {
             self.pos = self.pos.wrapping_add_signed(offset);
         }
 
@@ -853,7 +870,8 @@ fn slice_cursor_mod_str() -> &'static str {
     impl_readable_index!(SliceCursorMut, isize, usize, i32);
     impl_readable_index!(SliceCursor, isize, usize, i32);
     impl_mutable_index!(isize, usize, i32);
-}"#
+}"#,
+    );
 }
 
 #[cfg(test)]

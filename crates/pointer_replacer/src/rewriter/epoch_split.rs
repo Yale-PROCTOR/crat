@@ -18,6 +18,8 @@ use utils::{
 
 use super::Config;
 
+mod end_slot;
+
 // splits a reused raw-pointer scratch local (`let mut x = null` reassigned to
 // several distinct base pointers) into one fresh `let x_N` per epoch, so the
 // array-local provenance stage that follows sees single-base locals. runs as a
@@ -33,8 +35,9 @@ pub(crate) struct PointerEpochSplitPlan {
     pub path_renames: FxHashMap<HirId, Symbol>,
     // HIR id of a base-changing assignment expr -> the `let` to emit in its place.
     pub assignment_replacements: FxHashMap<HirId, EpochLetIntro>,
-    // `let`-stmt HIR ids of dead scratch inits to delete.
+    // Dead scratch declarations and assignments.
     pub original_inits_to_remove: FxHashSet<HirId>,
+    end_slots: end_slot::EndSlots,
 }
 
 pub(crate) struct EpochLetIntro {
@@ -48,6 +51,7 @@ impl PointerEpochSplitPlan {
             path_renames: FxHashMap::default(),
             assignment_replacements: FxHashMap::default(),
             original_inits_to_remove: FxHashSet::default(),
+            end_slots: end_slot::EndSlots::default(),
         }
     }
 }
@@ -581,6 +585,12 @@ fn analyze_body<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>, plan: &mut Poin
     if candidates.is_empty() {
         return;
     }
+    for (&id, candidate) in &candidates {
+        if let Some(assignment) = plan.end_slots.collect(tcx, body, id) {
+            plan.original_inits_to_remove
+                .extend([candidate.init_let_stmt, assignment]);
+        }
+    }
     let mut state = FnState::new(tcx, candidates);
     state.analyze_expr(body.value, EpochEnv::default());
     finalize(tcx, body, &mut state, plan);
@@ -707,6 +717,11 @@ struct EpochSplitApplier<'a, 'tcx> {
 
 impl MutVisitor for EpochSplitApplier<'_, '_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
+        let id = self.ast_to_hir.local_map.get(&expr.id);
+        if let Some(replacement) = id.and_then(|id| self.plan.end_slots.replace.remove(id)) {
+            *expr = replacement;
+            return;
+        }
         if matches!(expr.kind, ExprKind::Path(_, _))
             && let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
             && let Some(name) = self.plan.path_renames.get(&hir_expr.hir_id)
@@ -716,6 +731,9 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
             *expr = utils::expr!("{name}");
         }
         mut_visit::walk_expr(self, expr);
+        if let Some(publish) = id.and_then(|id| self.plan.end_slots.publish.get(id)) {
+            *expr = utils::expr!("{{ {}; {publish} }}", pprust::expr_to_string(expr));
+        }
     }
 
     fn visit_block(&mut self, b: &mut Block) {
@@ -741,17 +759,15 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
 
         // drop the dead scratch inits of split locals.
         b.stmts.retain(|stmt| {
-            if let StmtKind::Let(local) = &stmt.kind
-                && let Some(hir_stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
-                && self
-                    .plan
-                    .original_inits_to_remove
-                    .contains(&hir_stmt.hir_id)
-            {
-                false
-            } else {
-                true
-            }
+            let id = match &stmt.kind {
+                StmtKind::Let(local) => self
+                    .ast_to_hir
+                    .get_let_stmt(local.id, self.tcx)
+                    .map(|s| s.hir_id),
+                StmtKind::Semi(e) => self.ast_to_hir.local_map.get(&e.id).copied(),
+                _ => None,
+            };
+            id.is_none_or(|id| !self.plan.original_inits_to_remove.contains(&id))
         });
     }
 }

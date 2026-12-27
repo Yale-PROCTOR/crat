@@ -2150,6 +2150,130 @@ unsafe fn read_args(count: i32, argv: *mut *const i8) -> i32 {
 }
 
 #[test]
+fn literal_tables_follow_all_callers_and_distinguish_empty_from_null() {
+    let code = r#"
+unsafe extern "C" { fn strlen(s: *const i8) -> usize; }
+static mut FIRST: [*const i8; 2] = [b"\0" as *const u8 as *const i8, 0 as *const i8];
+static mut OTHER: [*const i8; 2] = [b"a b\0" as *const u8 as *const i8, std::ptr::null()];
+unsafe fn count(items: *const *const i8) -> usize {
+    let mut s = items;
+    let mut n = 0;
+    while !(*s).is_null() {
+        n += strlen(*s);
+        s = s.offset(1);
+    }
+    n
+}
+unsafe fn read(items: *const *const i8) -> usize { count(items) }
+pub unsafe fn total() -> usize { read(FIRST.as_ptr()) + read(OTHER.as_ptr()) }
+"#;
+    run_test(
+        code,
+        &[
+            "static FIRST: &[&[u8]]",
+            "static OTHER: &[&[u8]]",
+            "b\"a b\\0\"",
+            "s[0].is_empty()",
+            "s = &s[1..]",
+        ],
+        &["*const *const i8", "from_raw_parts"],
+    );
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("read".to_owned());
+    let (out, _) = rewrite_with_config(code, &config);
+    ::utils::compilation::run_compiler_on_str(&out, ::utils::type_check).expect(&out);
+    assert!(
+        out.contains("static mut FIRST") && !out.contains("&[&[u8]]"),
+        "{out}"
+    );
+    let escaped =
+        format!("{code} pub unsafe fn more(items: *const *const i8) -> usize {{ read(items) }}");
+    run_test(
+        &escaped,
+        &["static mut FIRST", "static mut OTHER"],
+        &["&[&[u8]]"],
+    );
+}
+
+#[test]
+fn literal_table_static_alias_with_mutable_cast_is_read_only() {
+    let code = r#"
+unsafe extern "C" { fn strlen(s: *const i8) -> usize; }
+const NULL: *mut i8 = std::ptr::null_mut();
+static mut ITEMS: [*const i8; 2] = [b" a\0" as *const u8 as *const i8, NULL as *const i8];
+static mut ALIAS: *mut *mut i8 = unsafe { ITEMS.as_ptr() as *mut *const i8 as *mut *mut i8 };
+pub unsafe fn get(i: i32) -> usize {
+    let mut s: *mut *mut i8 = 0 as *mut *mut i8;
+    s = ALIAS;
+    if !s.is_null() && !(*s.offset(i as isize)).is_null() {
+        return strlen(*s.offset(i as isize));
+    }
+    0
+}
+"#;
+    run_test(
+        code,
+        &["static ALIAS: &[&[u8]] = ITEMS", "s[i as usize].is_empty()"],
+        &["static mut", "from_raw_parts", ".is_null()"],
+    );
+    let modified = code.replace("s = ALIAS;", "s = ALIAS; *s = NULL;");
+    run_test(&modified, &["static mut ITEMS"], &["&[&[u8]]"]);
+}
+
+#[test]
+fn local_array_cursor_borrows_until_the_owner_is_read_again() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+}
+pub unsafe fn collect(n: usize) -> Vec<i8> {
+    let mut bytes: *mut i8 = std::ptr::null_mut();
+    let mut p: *mut i8 = std::ptr::null_mut();
+    bytes = malloc(n) as *mut i8;
+    if bytes.is_null() { return Vec::new(); }
+    p = bytes;
+    for i in 0..n {
+        *p = i as i8;
+        p = p.offset(1);
+    }
+    p = p.offset(-1);
+    *p = 0;
+    let out = std::slice::from_raw_parts(bytes, n).to_vec();
+    free(bytes as *mut core::ffi::c_void);
+    out
+}
+"#,
+        &["SliceCursorMut", "p.seek((-1)", "[..n]"],
+        &["std::slice::from_raw_parts(bytes", "p.offset"],
+    );
+}
+
+#[test]
+fn mutable_vector_cursor_requires_exclusive_access() {
+    let code = r#"
+pub unsafe fn copy(n: usize) -> Vec<i8> {
+    let mut v = Vec::new();
+    v.resize(n, 0i8);
+    let mut p = v.as_mut_ptr();
+    *p = 42;
+    p = p.offset(1);
+    p = p.offset(-1);
+    *p = 1;
+    v
+}
+"#;
+    run_test(
+        code,
+        &["SliceCursorMut", "p.seek((-1)"],
+        &["std::slice::from_raw_parts(bytes", "p.offset"],
+    );
+    let conflict = code.replace("*p = 42;", "*p = 42; v[0] = 2;");
+    run_test(&conflict, &["p.offset"], &["SliceCursorMut"]);
+}
+
+#[test]
 fn argument_array_requires_only_string_reads_and_one_caller() {
     for body in [
         "if (*words.offset(1)).is_null() { return 0; } atoi(*words.offset(1))",
@@ -3292,7 +3416,7 @@ pub unsafe fn caller() -> i32 {
 }
 
 #[test]
-fn test_rewriter_downgrades_repeated_local_struct_field_call_conflict() {
+fn shared_scalar_field_and_disjoint_mutable_field_preserve_receiver() {
     run_test(
         r#"
 #[repr(C)]
@@ -3312,8 +3436,11 @@ pub unsafe fn caller(state: *mut State) -> i32 {
     get_data((*state).flags, (*state).fp)
 }
         "#,
-        &["pub unsafe fn caller(mut state: *mut crate::State) -> i32"],
-        &["pub unsafe fn caller(mut state: &mut crate::State) -> i32"],
+        &[
+            "pub unsafe fn caller(mut state: &mut crate::State) -> i32",
+            "get_data(state.flags, (state.fp).as_deref_mut())",
+        ],
+        &["__crat_borrowed_"],
     );
 }
 
@@ -4102,6 +4229,153 @@ unsafe fn clear(b: *mut Bytes, mut end: usize) {{
 }
 
 #[test]
+fn resizable_record_array_initializes_and_indexes_copy_elements() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+#[repr(C)]
+struct Range { start: usize, end: usize }
+impl Copy for Range {}
+impl Clone for Range { fn clone(&self) -> Self { *self } }
+struct List { fields: *mut Range }
+unsafe fn grow(n: usize) -> usize {
+    let mut f = List { fields: 0 as *mut Range };
+    f.fields = malloc(8 * core::mem::size_of::<Range>()) as *mut Range;
+    *f.fields.offset(1) = Range { start: 1, end: 4 };
+    f.fields = realloc(f.fields as *mut _, n * core::mem::size_of::<Range>()) as *mut Range;
+    let end = (*f.fields.offset(1)).end;
+    free(f.fields as *mut _);
+    end
+}
+"#,
+        &["Box<[", "Range", ".resize("],
+        &["= realloc(", "= malloc(", "fields.offset"],
+    );
+}
+
+#[test]
+fn a_copy_of_an_owned_buffer_can_advance_past_a_borrowed_write() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+}
+unsafe fn make(n: usize) -> *mut i8 {
+    let mut b = malloc(3 * n) as *mut i8;
+    let mut p = b;
+    for _ in 0..n {
+        memcpy(p as *mut _, b"aa/".as_ptr() as *const _, 3);
+        p = p.offset(3);
+    }
+    *p.offset(-1) = 0;
+    b
+}
+"#,
+        &["SliceCursorMut", "p.seek(", "Box<["],
+        &["p.offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn an_address_observed_only_for_presence_can_come_from_a_slice() {
+    let input = r#"
+struct Parsed { bytes: *const i8, first: i8 }
+type ParsedRecord = Parsed;
+unsafe fn parse(bytes: *const i8) -> Option<ParsedRecord> {
+    if *bytes.offset(1) == 0 { return None; }
+    Some(ParsedRecord { bytes, first: *bytes })
+}
+unsafe fn exists(p: &ParsedRecord) -> bool { !p.bytes.is_null() }
+"#;
+    run_test(
+        input,
+        &[
+            "parse(bytes: &[i8]",
+            "bytes: (bytes).first()",
+            "ptr::from_ref",
+        ],
+        &["from_raw_parts"],
+    );
+    run_test(
+        &input.replace("!p.bytes.is_null()", "*p.bytes == 0"),
+        &["parse(bytes: *const i8"],
+        &["ptr::from_ref"],
+    );
+}
+
+#[test]
+fn raw_parts_of_borrowed_slices_use_bounded_reborrows() {
+    run_test(
+        r#"
+unsafe fn consume(p: *const u8, n: usize) -> u8 {
+    let first = *p.offset(1);
+    first ^ std::slice::from_raw_parts(p, n)[0]
+}
+unsafe fn fill(p: *mut u8, n: usize) {
+    *p.offset(1) = 0;
+    std::slice::from_raw_parts_mut(p, n).fill(1);
+}
+"#,
+        &["p: &[u8]", "p: &mut [u8]", "[..n]"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn resized_array_string_calls_only_borrow_nonescaping_suffixes() {
+    let input = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn strcmp(a: *const i8, b: *const i8) -> i32;
+    fn strncat(a: *mut i8, b: *const i8, n: usize) -> *mut i8;
+    fn strstr(a: *const i8, b: *const i8) -> *mut i8;
+}
+struct Text { data: *mut i8, start: usize }
+unsafe fn exercise(s: *const i8) -> isize {
+    let mut b = Text { data: calloc(8, 1) as *mut i8, start: 1 };
+    b.data = realloc(b.data as *mut c_void, 16) as *mut i8;
+    BODY
+}
+"#;
+    run_test(
+        &input.replace(
+            "BODY",
+            r#"
+    strncat(b.data.add(b.start), s, 4);
+    if strcmp(b.data.add(b.start), s) == 0 { return 0; }
+    let p = strstr(b.data.add(b.start), s);
+    if p.is_null() { -1 } else { p.offset_from(b.data.add(b.start)) }
+"#,
+        ),
+        &["data: Box<[i8]>", ".resize("],
+        &["= realloc(", "from_raw_parts"],
+    );
+    for body in [
+        "let p = strstr(b.data.add(b.start), s); p",
+        "let p = strstr(b.data.add(b.start), s); let get = || p; get()",
+        "strstr(b.data.add(b.start), s)",
+        "strncat(b.data.add(b.start), s, 4)",
+    ] {
+        run_test(
+            &input
+                .replace("BODY", body)
+                .replace("-> isize", "-> *mut i8"),
+            &["data: *mut i8"],
+            &[".resize("],
+        );
+    }
+}
+
+#[test]
 fn resized_array_element_borrow_ends_before_the_next_resize() {
     run_test(
         r#"
@@ -4273,6 +4547,143 @@ unsafe fn example(n: usize) -> i8 {
         &["data: Box<[i8]>", ".resize(", "mem::take"],
         &["from_raw_parts", "= realloc(", "free(self."],
     );
+}
+
+const ALLOCATED_ROW: &str = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, s: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+#[derive(Copy, Clone)]
+struct Row { data: *mut u8 }
+unsafe fn init(r: *mut Row, n: usize) { (*r).data = calloc(n, 1) as *mut u8; }
+unsafe fn set(r: *mut Row, i: usize) { *(*r).data.offset(i as isize) = 42; }
+unsafe fn release(r: *mut Row) { free((*r).data as *mut _); }
+"#;
+
+#[test]
+fn allocated_array_field_is_owned_across_init_write_read_and_release() {
+    let driver = r#"
+unsafe fn cleanup(r: *mut Row) { release(r); }
+unsafe fn same(a: *const Row, b: *const Row) -> bool { (*a).data == (*b).data }
+unsafe fn example() -> u8 {
+    let mut row = Row { data: 0 as *mut u8 };
+    init(&mut row, 5);
+    set(&mut row, 3);
+    let v = *row.data.offset(3);
+    cleanup(&mut row);
+    v
+}
+"#;
+    run_test(
+        &format!("{ALLOCATED_ROW}{driver}"),
+        &[
+            "Option<Box<[u8]>>",
+            ".take()",
+            "fn release(mut r: &mut crate::Row)",
+            ".map_or(::std::ptr::null()",
+        ],
+        &["data: *mut", ".offset(", "free((", "= calloc("],
+    );
+}
+
+#[test]
+fn allocated_array_field_can_be_read_through_a_shared_cursor_and_compared() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+struct Table { keys: *mut i32 }
+unsafe fn create(n: usize) -> Table {
+    Table { keys: malloc(core::mem::size_of::<i32>() * n) as *mut i32 }
+}
+unsafe fn lookup(t: *const Table, i: i32) -> i32 {
+    let p = (*t).keys;
+    if p != (*t).keys { return -1; }
+    *p.offset(i as isize)
+}
+unsafe fn example() -> i32 {
+    let mut t = create(4);
+    *t.keys.offset(2) = 42;
+    let value = lookup(&t, 2);
+    free(t.keys as *mut c_void);
+    value
+}
+"#,
+        &["keys: Box<[i32]>", "mem::take", ".as_ptr()"],
+        &["keys: *mut", "from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn allocated_array_field_write_through_an_indirect_receiver() {
+    let code = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+struct Array { data: *mut u8 }
+struct State { array: *mut Array }
+unsafe fn init(s: *mut State, n: usize) {
+    (*s).array = malloc(core::mem::size_of::<Array>()) as *mut Array;
+    alloc((*s).array, n);
+}
+unsafe fn set(s: *mut State, i: usize) { *(*(*s).array).data.add(i) = 42; }
+unsafe fn release(s: *mut State) {
+    release_data((*s).array);
+    free((*s).array as *mut c_void);
+}
+unsafe fn example() {
+    let mut s = State { array: 0 as *mut Array };
+    init(&mut s, 4);
+    set(&mut s, 2);
+    release(&mut s);
+}
+"#;
+    let helpers = r#"
+unsafe fn alloc(a: *mut Array, n: usize) { (*a).data = malloc(n) as *mut u8; }
+unsafe fn release_data(a: *mut Array) { free((*a).data as *mut c_void); }
+"#;
+    run_test(
+        &format!("{code}{helpers}"),
+        &["data: Box<[u8]>", "array: Option<Box<", ".as_deref_mut()"],
+        &["data: *mut", ".add("],
+    );
+    let inline = code
+        .replace(
+            "alloc((*s).array, n);",
+            "(*(*s).array).data = malloc(n) as *mut u8;",
+        )
+        .replace(
+            "release_data((*s).array);",
+            "free((*(*s).array).data as *mut c_void);",
+        );
+    run_test(
+        &inline,
+        &["data: Box<[u8]>", "mem::take"],
+        &["data: *mut", ".add("],
+    );
+}
+
+#[test]
+fn allocated_array_field_rejects_borrowed_sources_and_escaping_storage() {
+    for extra in [
+        "unsafe fn borrow(r: *mut Row, p: *mut u8) { (*r).data = p; }",
+        "unsafe fn leak(r: *mut Row) -> *mut u8 { (*r).data }",
+        "unsafe fn copy(r: *const Row) -> Row { *r }",
+    ] {
+        run_test(
+            &format!("{ALLOCATED_ROW}{extra}"),
+            &["data: *mut u8"],
+            &["Box<[u8]>"],
+        );
+    }
 }
 
 #[test]
@@ -5934,6 +6345,57 @@ pub unsafe fn get(buf: *mut u8, n: usize) -> usize {
 }
 
 #[test]
+fn counted_descriptor_io_keeps_slices_across_helpers() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+}
+unsafe fn fill(buf: *mut i8, n: usize) -> isize {
+    read(0, buf as *mut _, n)
+}
+unsafe fn forward(dst: *mut i8, n: usize) -> isize {
+    fill(dst, n)
+}
+unsafe fn put(bytes: *const u8, n: usize) -> isize {
+    write(1, bytes as *const _, n)
+}
+pub unsafe fn run() {
+    let mut input = [0i8; 8];
+    let output = [1u8; 8];
+    forward(input.as_mut_ptr(), 8);
+    put(output.as_ptr(), 8);
+}
+"#,
+        &["buf: &mut [i8]", "dst: &mut [i8]", "bytes: &[u8]"],
+        &[".first(", ".first_mut(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn counted_socket_io_respects_buffer_mutability() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn recv(fd: i32, buf: *mut c_void, n: usize, flags: i32) -> isize;
+    fn send(fd: i32, buf: *const c_void, n: usize, flags: i32) -> isize;
+}
+pub unsafe fn get(fd: i32, dst: *mut u8, n: usize) -> isize {
+    recv(fd, dst as *mut _, n, 0)
+}
+pub unsafe fn put(fd: i32, src: *mut u8, n: usize) -> isize {
+    send(fd, src as *const _, n, 0)
+}
+"#,
+        &["dst: &mut [u8]", "src: &[u8]"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
 fn assigned_search_distance_only_needs_addresses() {
     run_test(
         r#"
@@ -6778,6 +7240,117 @@ pub unsafe fn wrap(y: *mut i32) -> *mut i32 {
 }
 
 #[test]
+fn return_borrowed_suffix_to_a_local_and_a_direct_dereference() {
+    run_test(
+        r#"
+unsafe fn tail(p: *const u8, i: usize) -> *const u8 { p.offset(i as isize) }
+unsafe fn read() -> u8 {
+    let data = [3u8, 4, 5];
+    let q = tail(data.as_ptr(), 1);
+    *q + *tail(data.as_ptr(), 2)
+}
+"#,
+        &["fn tail<'a>(p: &'a [u8]", "-> &'a [u8]", "let q:"],
+        &["*const u8", ".as_ptr()", ".offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn return_borrowed_suffix_from_a_mutable_forwarder() {
+    run_test(
+        r#"
+unsafe fn next(p: *mut u8) -> *mut u8 { advance(p, 1) }
+unsafe fn advance(p: *mut u8, count: usize) -> *mut u8 { p.add(count) }
+unsafe fn write() {
+    let mut data = [0u8; 4];
+    let mut p = data.as_mut_ptr();
+    p = next(p);
+    *p = 2;
+}
+"#,
+        &[
+            "fn next<'a>(p: &'a mut [u8]) -> &'a mut [u8]",
+            "fn advance<'a>",
+        ],
+        &["*mut u8", "&mut (advance(", ".add(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn return_borrowed_suffix_from_saved_shared_positions() {
+    run_test(
+        r#"
+unsafe fn search(input: *const u8, stop: *const u8) -> *const u8 {
+    let mut found = input.offset(0);
+    let mut scan = std::ptr::null::<u8>();
+    scan = found;
+    while *scan != *stop {
+        if *scan == 32 { found = scan; }
+        scan = scan.offset(1);
+    }
+    return found;
+}
+unsafe fn read() -> u8 {
+    let data = [32u8, 1, 2];
+    *search(data.as_ptr(), [2u8].as_ptr())
+}
+"#,
+        &[
+            "fn search<'a>(input: &'a [u8]",
+            "-> &'a [u8]",
+            "found: &[u8]",
+            "scan: &[u8]",
+        ],
+        &["*const u8", ".offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn return_borrowed_suffix_consumes_reverse_cursor() {
+    run_test(
+        r#"
+unsafe fn fill(buf: *mut i8, len: usize) -> *mut i8 {
+    let mut p = buf.offset(len as isize);
+    *p = 0;
+    p = p.offset(-1);
+    *p = 42;
+    return p;
+}
+unsafe fn write() {
+    let mut data = [0i8; 4];
+    *fill(data.as_mut_ptr(), 3) = 1;
+}
+"#,
+        &[
+            "fn fill<'a>(buf: &'a mut [i8]",
+            "-> &'a mut [i8]",
+            "(p).into_slice_mut()",
+        ],
+        &["*mut i8) -> *mut i8", ".offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn return_borrowed_suffix_preserves_nulls_and_c_outputs() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("external".into());
+    run_test_with_config(
+        r#"
+unsafe fn maybe(p: *const u8) -> *const u8 {
+    if *p == 0 { return std::ptr::null(); }
+    p.offset(1)
+}
+unsafe fn forward(p: *const u8) -> *const u8 { maybe(p) }
+#[no_mangle]
+pub unsafe extern "C" fn external(p: *const u8) -> *const u8 { p.offset(1) }
+"#,
+        &config,
+        &["fn maybe(", "fn forward(", "fn external(", "-> *const u8"],
+        &["-> &'a [u8]", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn preserve_native_return_borrow_when_adding_another_slice() {
     run_test(
         r#"
@@ -6848,6 +7421,95 @@ pub unsafe fn read() -> i32 {
             "found: Option<&crate::Row>",
         ],
         &["-> *const Row", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn nullable_return_borrows_a_boxed_field() {
+    let mut code = STRUCT_CLEANUP.replace(
+        "(*p).value = 42;",
+        "if p.is_null() { return 0 as *mut State; } (*p).value = 42;",
+    );
+    code.push_str(
+        r#"
+fn lookup(row: &mut State, found: bool) -> *mut i32 {
+    if found { return &mut row.value; }
+    return 0 as *mut i32;
+}
+unsafe fn bump(found: bool) {
+    let row = make();
+    if row.is_null() { return; }
+    let mut result = lookup(&mut *row, found);
+    if !result.is_null() { *result += 1; }
+    cleanup(row);
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "-> Option<&",
+            "let mut result: Option<&mut i32>",
+            "lookup(((row).as_deref_mut()).unwrap()",
+        ],
+        &["-> *mut i32"],
+    );
+}
+
+#[test]
+fn nullable_return_borrows_an_indexed_field() {
+    run_test(
+        r#"
+struct Row { value: i32 }
+struct Store { rows: Vec<Option<Row>> }
+unsafe fn lookup(store: &mut Store, key: *const i8, i: usize) -> *mut i32 {
+    if *key.offset(1) != 0 { return &mut store.rows[i].as_mut().unwrap().value as *mut i32; }
+    core::ptr::null_mut()
+}
+unsafe fn bump(store: &mut Store, key: *const i8) {
+    let mut value = lookup(store, key, 0);
+    if !value.is_null() {
+        let mut result = value;
+        *result += 1;
+    }
+}
+"#,
+        &[
+            "store: &'buffer mut crate::Store",
+            "-> Option<&'buffer mut i32>",
+            "let mut result: Option<&mut i32>",
+            "is_none()",
+        ],
+        &["-> *mut i32"],
+    );
+}
+
+#[test]
+fn nullable_field_return_rejects_multiple_sources_or_overlapping_borrows() {
+    run_test(
+        r#"
+struct Row { value: i32 }
+struct Store { rows: Vec<Option<Row>> }
+unsafe fn lookup(a: &mut Store, b: &mut Store, index: usize) -> *mut i32 {
+    if index == 0 { return &mut a.rows[index].as_mut().unwrap().value; }
+    if index == 1 { return &mut b.rows[index].as_mut().unwrap().value; }
+    return 0 as *mut i32;
+}
+unsafe fn bump(a: &mut Store, b: &mut Store, index: usize) {
+    let mut result = lookup(a, b, index);
+    if !result.is_null() { *result += 1; }
+}
+unsafe fn first(a: &mut Store, index: usize) -> *mut i32 {
+    if index == 0 { return &mut a.rows[index].as_mut().unwrap().value; }
+    return 0 as *mut i32;
+}
+unsafe fn overlap(a: &mut Store, index: usize) {
+    let mut result = first(a, index);
+    if !a.rows.is_empty() && !result.is_null() { *result += 1; }
+}
+"#,
+        &["-> *mut i32"],
+        &["-> Option<&"],
     );
 }
 
@@ -8847,6 +9509,29 @@ pub unsafe fn caller(len: usize) {
 }
 
 #[test]
+fn returning_an_interior_pointer_keeps_the_base_allocation_alive() {
+    let code = r#"
+extern "C" { fn malloc(len: usize) -> *mut std::ffi::c_void; }
+pub unsafe fn create(prefix: usize, len: usize) -> *mut i8 {
+    let mut base: *mut i8 = malloc(prefix + len) as *mut i8;
+    if base.is_null() { return 0 as *mut i8; }
+    *base = 1;
+    BODY
+}
+"#;
+    for body in [
+        "let data = base.offset(prefix as isize); return data;",
+        "base.add(prefix)",
+    ] {
+        run_test(
+            &code.replace("BODY", body),
+            &["malloc(prefix + len)"],
+            &["Box<[", "into_boxed_slice"],
+        );
+    }
+}
+
+#[test]
 fn test_rewriter_keeps_returned_byte_buffer_alias_return_raw_in_m13() {
     run_test(
         r#"
@@ -10609,6 +11294,52 @@ pub unsafe fn foo(idx: usize) -> i32 {
 "#,
         &["as usize..]))[0]"],
         &[".as_mut()", "from_raw_parts_mut"],
+    );
+}
+
+#[test]
+fn byte_offset_after_record_reborrow_keeps_the_raw_cast() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { pub length: u32 }
+unsafe extern "C" { fn consume(buf: *const core::ffi::c_void, len: usize); }
+pub unsafe fn write(record: *const Record, offset: isize) {
+    let len = (*record).length as usize;
+    consume((&*record as *const Record as *const u8).offset(offset) as *const core::ffi::c_void, len);
+}
+pub unsafe fn send() {
+    let record = Record { length: 3 };
+    write(&record, 1);
+}
+"#,
+        &["record: &", "as *const u8", ".offset(offset)"],
+        &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn byte_offset_into_record_cursor_uses_its_remaining_slice() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { pub length: u32 }
+impl Clone for Record { fn clone(&self) -> Self { *self } }
+impl Copy for Record {}
+unsafe extern "C" { fn send(fd: i32, buf: *const core::ffi::c_void, len: usize, flags: i32) -> isize; }
+pub unsafe fn write(record: *mut Record, offset: isize) -> isize {
+    let len = (*record).length as usize;
+    send(1, (record as *mut i8).offset(offset) as *const core::ffi::c_void, len, 0)
+}
+pub unsafe fn transmit(offset: isize) -> isize {
+    let mut record = Record { length: 3 };
+    let bytes = &mut record as *mut Record as *mut u8;
+    *bytes.offset(1) = 0;
+    write(&mut record, offset)
+}
+"#,
+        &["bytemuck::cast_slice::<_", ".as_slice()", ".offset_by("],
+        &["from_raw_parts"],
     );
 }
 
@@ -14497,6 +15228,49 @@ fn run_epoch_split_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn test_epoch_split_optional_number_end() {
+    let src = r#"
+extern "C" { fn strtol(s: *const i8, out: *mut *mut i8, base: i32) -> i64; }
+unsafe fn parse(s: *const i8, out: *mut *mut i8) -> i64 {
+    let mut rest: *mut i8 = 0 as *mut i8;
+    let mut cursor: *mut *mut i8 = 0 as *mut *mut i8;
+    let n: i64;
+    cursor = if !out.is_null() { out } else { &mut rest };
+    n = strtol(s, cursor, 10);
+    if **cursor == 0 { return n; }
+    if *(*cursor.offset(0)).offset(1) == 0 {
+        *cursor = (*cursor).offset(1);
+    }
+    n
+}
+unsafe fn run(s: *const i8) -> i64 {
+    let mut end: *mut i8 = 0 as *mut i8;
+    parse(s,0 as *mut *mut i8) + parse(s,&mut end) + *end as i64
+}"#;
+    let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
+    assert!(changed && !s.contains("cursor"), "{s}");
+    assert_eq!(s.matches("if !out.is_null()").count(), 2, "{s}");
+    assert!(s.contains("strtol(s, &mut rest, 10)"), "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    let (s, _) = rewrite_with_config(&s, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("Option<&mut &") && s.contains("[i8]"), "{s}");
+    for invalid in [
+        src.replace("cursor.offset(0)", "cursor.offset(1)"),
+        src.replace("if **cursor", "if !rest.is_null() && **cursor"),
+        src.replace("(*cursor).offset(1)", "0 as *mut i8"),
+        src.replace("strtol(s, cursor", "strtol(s, out"),
+        src.replace(
+            "extern \"C\" { fn strtol(s: *const i8, out: *mut *mut i8, base: i32) -> i64; }",
+            "unsafe fn strtol(s: *const i8, out: *mut *mut i8, base: i32)->i64 { 2 }",
+        ),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&invalid, &Config::default());
+        assert!(!changed, "{s}");
+    }
+}
+
+#[test]
 fn test_epoch_split_skips_single_base() {
     // a single-base scratch local is NOT split: only genuine multi-base reuse is
     // split, so the original binding and its sole assignment are left untouched.
@@ -15037,4 +15811,279 @@ pub mod b {
     let mod_b = s.split("pub mod b").nth(1).expect("module b present");
     assert!(!mod_b.contains("use crate::build_field"), "{s}");
     assert!(!mod_b.contains("use crate::a::build_field"), "{s}");
+}
+
+#[test]
+fn nested_borrow_storage_matches_callers() {
+    for src in [
+        "unsafe fn read(pp: *const *const i32)->i32 { **pp }
+         unsafe fn check() -> i32 { let x=3; let p=&x as *const i32;read(&p) }",
+        "unsafe fn change(pp: *mut *mut i32){ **pp += 1; }
+         unsafe fn check() -> i32 { let mut x=3; let mut p=&mut x as *mut i32;change(&mut p); *p }",
+        "unsafe fn put(out:*mut *const i32, p:*const i32) { *out=p; }
+         unsafe fn forward(dst:*mut *const i32,src:*const i32){put(dst,src)}
+         unsafe fn check() -> i32 {let x=10;let mut y=0 as *const i32;forward(&mut y,&x);*y}",
+        "unsafe fn put(s:*const u8, out:*mut *const u8) { *out=s.add(1); }
+         unsafe fn check() -> u8 { let x=[1,2];let mut y=0 as *const u8;put(x.as_ptr(),&mut y);*y }",
+        "struct State {msg:Vec<u8>}
+         unsafe fn error(s:&mut State,out:*mut *const Vec<u8>)->i32{*out=&s.msg;1}
+         unsafe fn check()->u8{let mut s=State{msg:Vec::from([4,1])};let mut y=0 as *const Vec<u8>;error(&mut s,&mut y);(&*y)[0]}",
+        "struct State {msg:i32}
+         unsafe fn error(s:&mut State,out:*mut *const i32)->i32{*out=&s.msg;1}
+         unsafe fn check()->i32{let mut s=State{msg:4};let mut y=0 as *const i32;error(&mut s,&mut y);*y}",
+        "unsafe fn swap(a:*mut *mut i32, b:*mut *mut i32){let t=*a;*a=*b;*b=t;}
+         unsafe fn read() -> i32 {let mut x=1;let mut y=2;let mut a=&mut x as *mut i32;let mut b=&mut y as *mut i32;swap(&mut a,&mut b);*a+=2;*b+=3;*a}",
+        "unsafe fn put(s:*const u8, out:*mut *const u8) { *out=s.add(1); }
+         unsafe fn read(pp:*const *const u8)->u8{**pp}
+         unsafe fn check() -> u8 { let x=[1,2];let mut y=0 as *const u8;put(x.as_ptr(),&mut y);read(&y) }",
+        "unsafe fn swap(a:*mut *const i32, b:*mut *const i32){let t=*a;*a=*b;*b=t;}
+         unsafe fn read() -> i32 {let x=1;let y=2;let mut a=&x as *const i32;let mut b=&y as *const i32;swap(&mut a,&mut b);*a}",
+        "unsafe fn put(out:*mut *const i32, p:*const i32) { if !out.is_null(){ *out=p; } }
+         unsafe fn check() -> i32 {let x=10;let mut y=0 as *const i32;put(0 as *mut *const i32,&x);put(&mut y,&x);if y.is_null(){0}else{*y}}",
+    ] {
+        run_test(src, &[], &["*const", "*mut", "from_raw_parts"]);
+    }
+}
+
+#[test]
+fn array_output_grows_across_forwarded_calls() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+unsafe fn push(out: *mut *mut u16, len: *mut usize, value: u16) {
+    *out = (if *len == 0 { malloc(2) } else { realloc(*out as *mut c_void, (*len + 1) * 2) }) as *mut u16;
+    *(*out).offset(*len as isize) = value;
+    *len += 1;
+}
+unsafe fn fill(slot: *mut *mut u16) {
+    let mut n = 0;
+    push(slot, &mut n, 1);
+    push(slot, &mut n, 2);
+}
+unsafe fn example() -> u16 {
+    let mut p = 0 as *mut u16;
+    fill(&mut p);
+    let value = *p.add(1);
+    free(p as *mut c_void);
+    value
+}
+"#,
+        &[
+            "out: &mut Box<[u16]>",
+            "slot: &mut Box<[u16]>",
+            "p: Box<[u16]>",
+            ".resize(",
+            "size_of::<u16>()",
+        ],
+        &[
+            "from_raw_parts",
+            "Box::from_raw",
+            ".offset(",
+            ".add(",
+            "= realloc(",
+            "panic!",
+        ],
+    );
+}
+
+#[test]
+fn array_output_distinguishes_missing_slot_and_absent_buffer() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+unsafe fn init(out: *mut *mut u8) {
+    if out.is_null() { return; }
+    if !(*out).is_null() { free(*out as *mut c_void); }
+    *out = calloc(2,1) as *mut u8;
+    *(*out).add(1) = 11;
+}
+unsafe fn example() -> u8 {
+    let mut data = std::ptr::null_mut();
+    init(0 as *mut *mut u8);
+    init(&mut data);
+    let result = std::slice::from_raw_parts(data, 2)[1];
+    free(data as *mut c_void);
+    result
+}
+"#,
+        &[
+            "out: Option<&mut Option<Box<[u8]>>>",
+            "data: Option<Box<[u8]>>",
+            ".is_none()",
+            "init(None)",
+        ],
+        &[
+            "from_raw_parts",
+            "Box::from_raw",
+            ".add(",
+            "= calloc(",
+            "free(*",
+        ],
+    );
+}
+
+#[test]
+fn array_output_refuses_external_slot_escape() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn inspect(p: *mut *mut u8);
+}
+unsafe fn grow(out: *mut *mut u8) {
+    *out = realloc(*out as *mut c_void, 10) as *mut u8;
+}
+unsafe fn example() {
+    let mut data = 0 as *mut u8;
+    grow(&mut data);
+    inspect(&mut data);
+}
+"#,
+        &["= realloc("],
+        &["Box<[u8]>", ".resize("],
+    );
+}
+
+#[test]
+fn array_output_preserves_conditional_owner_transfer() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, n: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+unsafe fn resize(buf: *mut *mut u8) {
+    *buf = realloc(*buf as *mut c_void, 4) as *mut u8;
+    *(*buf).offset(3) = 2;
+}
+unsafe fn example(replace: bool) -> u8 {
+    let mut a = malloc(1) as *mut u8;
+    *a = 11;
+    let mut b = malloc(1) as *mut u8;
+    *b = 22;
+    resize(&mut b);
+    if replace {
+        free(a as *mut c_void);
+        a = b;
+    } else {
+        free(b as *mut c_void);
+    }
+    let result = *a;
+    free(a as *mut c_void);
+    result
+}
+"#,
+        &[
+            "buf: &mut Box<[u8]>",
+            "a: Box<[u8]>",
+            "b: Box<[u8]>",
+            ".resize(",
+        ],
+        &["from_raw_parts", "Box::from_raw", "= realloc(", "panic!"],
+    );
+}
+
+#[test]
+fn exposed_output_keeps_inner_raw_pointer() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("publish".to_owned());
+    let (s, _) = rewrite_with_config(
+        r#"
+        #[no_mangle]
+        pub unsafe extern "C" fn publish(out: *mut *const i32, p: *const i32) {
+            *out = p;
+        }
+        unsafe fn use_output(x: i32) -> i32 {
+            let mut result = 0 as *const i32;
+            publish(&mut result, &x);
+            *result
+        }
+    "#,
+        &config,
+    );
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(
+        s.contains("out: &mut *const i32") || s.contains("out: *mut *const i32"),
+        "{s}"
+    );
+}
+
+#[test]
+fn shared_outer_reference_binds_the_borrowed_buffer_lifetime() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { data: *const u8 }
+pub struct View<'src> { record: &'src Record }
+unsafe fn set(p: *mut Record, data: *const u8) { (*p).data = data; }
+pub unsafe fn read(src: *const u8) -> u8 {
+    let mut record = Record { data: 0 as *const u8 };
+    set(&mut record, src);
+    let view = View { record: &record };
+    *view.record.data.offset(1)
+}
+"#,
+        &[
+            "struct Record<'a>",
+            "data: &'a [u8]",
+            "record: &'src Record<'src>",
+        ],
+        &["from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn non_null_receiver_can_pass_a_buffer_and_a_disjoint_count() {
+    run_test(
+        r#"
+pub struct State { bytes: [u8; 4], count: usize }
+unsafe fn fill(bytes: *mut u8, n: usize) {
+    for i in 0..n { *bytes.offset(i as isize) = 1; }
+}
+unsafe fn update(s: *mut State) {
+    fill((*s).bytes.as_mut_ptr(), (*s).count.wrapping_mul(2));
+}
+pub unsafe fn run() {
+    update(&mut State { bytes: [0; 4], count: 2 });
+}
+"#,
+        &["fn update(mut s: &mut crate::State)"],
+        &["__crat_borrowed_"],
+    );
+}
+
+#[test]
+fn temporary_record_forwards_the_source_slice_lifetime_to_output() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { data: *const u8 }
+unsafe fn set(p: *mut Record, data: *const u8) { (*p).data = data; }
+unsafe fn transfer(src: *const Record, dest: *mut Record) { set(dest, (*src).data); }
+unsafe fn fill(dest: *mut Record, data: *const u8) {
+    let mut tmp = Record { data: 0 as *const u8 };
+    set(&mut tmp, data);
+    transfer(&tmp, dest);
+}
+pub unsafe fn read(src: *const u8) -> u8 {
+    let mut record = Record { data: 0 as *const u8 };
+    fill(&mut record, src);
+    *record.data.offset(1)
+}
+"#,
+        &["struct Record<'a>", "data: &'a [u8]", "fn fill<'a>"],
+        &["from_raw_parts", ".offset("],
+    );
 }

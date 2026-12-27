@@ -124,9 +124,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
     }
 
-    // For `let p = base.add(i)`, keep the existing element reference decision
-    // only if the borrow ends before the owner is used again.
-    pub(super) fn borrowed_array_element(&self, id: HirId) -> bool {
+    // A direct use of a suffix obeys the same restrictions as a getter result.
+    // Keep a saved element reference only if the borrow ends before reuse.
+    pub(super) fn borrowed_array_use(&self, id: HirId) -> bool {
+        if self.view_use(id, None).is_some() {
+            return true;
+        }
         let Some(init) = parent_expr(self.tcx, id) else { return false };
         let hir::ExprKind::MethodCall(_, base, _, _) = init.kind else { return false };
         let initializer = self.skip_identity_casts(init.hir_id);
@@ -334,7 +337,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                             let hir::PatKind::Binding(_, result, _, _) = local.pat.kind else {
                                 return None;
                             };
-                            if !self.search_result_address(result) {
+                            if !self.search_result_address(result)
+                                || tcx
+                                    .typeck(result.owner)
+                                    .closure_min_captures
+                                    .items()
+                                    .any(|(_, captures)| captures.contains_key(&result))
+                            {
                                 return None;
                             }
                             false
