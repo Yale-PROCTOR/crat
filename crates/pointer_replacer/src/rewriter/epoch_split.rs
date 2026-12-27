@@ -6,19 +6,24 @@ use rustc_ast_pretty::pprust;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
     self as hir, HirId, QPath,
-    def::Res,
+    def::{DefKind, Res},
     intravisit::{self, Visitor},
 };
 use rustc_middle::{hir::nested_filter, ty::TyCtxt};
-use rustc_span::Symbol;
+use rustc_span::{Symbol, def_id::LocalDefId};
 use utils::{
     hir::{is_lhs, lhs_base},
-    ir::AstToHir,
+    ir::{AstToHir, path_uses},
 };
 
 use super::Config;
+use crate::utils::rustc::is_c_exposed_fn;
 
+mod block_loop;
+mod disjoint;
 mod end_slot;
+mod in_place;
+mod partitions;
 
 // splits a reused raw-pointer scratch local (`let mut x = null` reassigned to
 // several distinct base pointers) into one fresh `let x_N` per epoch, so the
@@ -30,6 +35,7 @@ mod end_slot;
 // for the placement.
 
 // the finished plan consumed by `EpochSplitApplier`
+#[derive(Default)]
 pub(crate) struct PointerEpochSplitPlan {
     // per-occurrence rename: HIR id of a path expr -> epoch local name.
     pub path_renames: FxHashMap<HirId, Symbol>,
@@ -38,6 +44,10 @@ pub(crate) struct PointerEpochSplitPlan {
     // Dead scratch declarations and assignments.
     pub original_inits_to_remove: FxHashSet<HirId>,
     end_slots: end_slot::EndSlots,
+    in_place_params: FxHashMap<LocalDefId, usize>,
+    in_place_args: FxHashMap<HirId, usize>,
+    disjoint: disjoint::Splits,
+    partitions: partitions::Partitions,
 }
 
 pub(crate) struct EpochLetIntro {
@@ -45,15 +55,46 @@ pub(crate) struct EpochLetIntro {
     pub ty_string: String,
 }
 
-impl PointerEpochSplitPlan {
-    fn empty() -> Self {
-        PointerEpochSplitPlan {
-            path_renames: FxHashMap::default(),
-            assignment_replacements: FxHashMap::default(),
-            original_inits_to_remove: FxHashSet::default(),
-            end_slots: end_slot::EndSlots::default(),
-        }
+fn binding(e: &hir::Expr<'_>) -> Option<HirId> {
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = e.kind else { return None };
+    let Res::Local(id) = path.res else { return None };
+    Some(id)
+}
+
+fn parent(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
+    let hir::Node::Expr(e) = tcx.parent_hir_node(id) else { return None };
+    Some(e)
+}
+
+fn callers<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: LocalDefId,
+    config: &Config,
+) -> Option<Vec<&'tcx hir::Expr<'tcx>>> {
+    if is_c_exposed_fn(tcx, did, &config.c_exposed_fns) {
+        return None;
     }
+    let uses = path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()));
+    if uses.is_empty() {
+        return None;
+    }
+    uses.into_iter()
+        .map(|id| {
+            let call = parent(tcx, id)?;
+            if tcx.def_kind(tcx.hir_enclosing_body_owner(id)) != DefKind::Fn {
+                return None;
+            }
+            matches!(call.kind, hir::ExprKind::Call(f, _) if f.hir_id == id).then_some(call)
+        })
+        .collect()
+}
+
+// path_uses does not traverse nested closure bodies.
+fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
+    tcx.typeck(id.owner)
+        .closure_min_captures
+        .items()
+        .any(|(_, captures)| captures.contains_key(&id))
 }
 
 // ── candidate collection ──────────────────────────────────────────────────────
@@ -553,7 +594,7 @@ impl<'tcx> Visitor<'tcx> for BaseChangeScanner<'_, 'tcx> {
 
 // entry point: analyze every body in the crate and build the split plan.
 fn analyze(tcx: TyCtxt<'_>) -> PointerEpochSplitPlan {
-    let mut plan = PointerEpochSplitPlan::empty();
+    let mut plan = PointerEpochSplitPlan::default();
     let mut driver = Driver {
         tcx,
         plan: &mut plan,
@@ -572,6 +613,13 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
 
     fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
         self.tcx
+    }
+
+    fn visit_block(&mut self, block: &'tcx hir::Block<'tcx>) {
+        self.plan
+            .partitions
+            .collect(self.tcx, block, &mut self.plan.original_inits_to_remove);
+        intravisit::walk_block(self, block);
     }
 
     fn visit_body(&mut self, body: &hir::Body<'tcx>) {
@@ -605,16 +653,47 @@ fn finalize<'tcx>(
 ) {
     let mut existing = existing_names(tcx, body);
 
-    // count base-change epochs per local. only split a local with >= 2 epochs
-    // (genuine reuse across distinct bases). a single-base local is left untouched:
-    // removing its null init and promoting the sole reassignment to a `let` adds
-    // noise and breaks downstream passes for no analysis benefit.
+    // The initial null of a single-assignment cursor is dead when every
+    // use belongs to its one epoch. For a distance between two such cursors,
+    // eliminate both placeholders so the index pass can subtract positions.
+    let mut positions = FxHashSet::default();
+    for (&id, &a) in &state.path_renames {
+        if let Some(call) = parent(tcx, id)
+            && let hir::ExprKind::MethodCall(method, lhs, [rhs], _) = call.kind
+            && method.ident.as_str() == "offset_from"
+            && lhs.hir_id == id
+            && let Some(&b) = state.path_renames.get(&rhs.hir_id)
+            && !state.rejected.contains(&state.epoch_local[&a])
+            && !state.rejected.contains(&state.epoch_local[&b])
+        {
+            positions.extend([a, b]);
+        }
+    }
+    // Follow copies in reverse definition order. A cursor copied from
+    // another must use the same index representation as its source.
+    let mut definitions: Vec<_> = state.assignment_epochs.iter().collect();
+    definitions.sort_by_key(|(_, epoch)| std::cmp::Reverse(epoch.0));
+    for (&assign, epoch) in definitions {
+        if positions.contains(epoch)
+            && let hir::ExprKind::Assign(_, rhs, _) = tcx.hir_expect_expr(assign).kind
+            && let Some(source) = state.path_renames.get(&rhs.hir_id)
+        {
+            positions.insert(*source);
+        }
+    }
+    let positions = positions
+        .iter()
+        .map(|e| state.epoch_local[e])
+        .collect::<FxHashSet<_>>();
     let mut epoch_count: FxHashMap<HirId, usize> = FxHashMap::default();
     for local in state.epoch_local.values() {
         *epoch_count.entry(*local).or_default() += 1;
     }
     let should_split = |local: &HirId| {
-        !state.rejected.contains(local) && epoch_count.get(local).copied().unwrap_or(0) >= 2
+        !state.rejected.contains(local)
+            && epoch_count
+                .get(local)
+                .is_some_and(|&count| count >= 2 || positions.contains(local))
     };
 
     // stable order: name epochs by allocation order so suffixes are deterministic.
@@ -716,9 +795,39 @@ struct EpochSplitApplier<'a, 'tcx> {
 }
 
 impl MutVisitor for EpochSplitApplier<'_, '_> {
+    fn visit_item(&mut self, item: &mut rustc_ast::Item) {
+        if let rustc_ast::ItemKind::Fn(f) = &mut item.kind
+            && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
+            && let Some(&i) = self.plan.in_place_params.get(did)
+        {
+            f.sig.decl.inputs.remove(i);
+        }
+        mut_visit::walk_item(self, item);
+    }
+
+    fn visit_param(&mut self, param: &mut rustc_ast::Param) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&param.pat.id)
+            && let Some(ty) = self.plan.disjoint.params.remove(id)
+        {
+            *param.ty = ty;
+        }
+        mut_visit::walk_param(self, param);
+    }
+
     fn visit_expr(&mut self, expr: &mut Expr) {
         let id = self.ast_to_hir.local_map.get(&expr.id);
-        if let Some(replacement) = id.and_then(|id| self.plan.end_slots.replace.remove(id)) {
+        if let ExprKind::Call(_, args) = &mut expr.kind
+            && let Some(&i) = id.and_then(|id| self.plan.in_place_args.get(id))
+        {
+            args.remove(i);
+        }
+        if let Some(replacement) = id.and_then(|id| {
+            self.plan
+                .disjoint
+                .exprs
+                .remove(id)
+                .or_else(|| self.plan.end_slots.replace.remove(id))
+        }) {
             *expr = replacement;
             return;
         }
@@ -731,6 +840,13 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
             *expr = utils::expr!("{name}");
         }
         mut_visit::walk_expr(self, expr);
+        if let Some(partition) = id.and_then(|id| self.plan.disjoint.calls.remove(id)) {
+            partition.apply(expr);
+        }
+        if let Some((base, method)) = id.and_then(|id| self.plan.partitions.arguments.remove(id)) {
+            let base = base.unwrap_or_else(|| pprust::expr_to_string(expr));
+            *expr = utils::expr!("({base}).{method}()");
+        }
         if let Some(publish) = id.and_then(|id| self.plan.end_slots.publish.get(id)) {
             *expr = utils::expr!("{{ {}; {publish} }}", pprust::expr_to_string(expr));
         }
@@ -743,10 +859,26 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
         // (`let mut x_N: TY = rhs;`). the rhs is taken from the already-walked
         // statement, so nested renames are in place.
         for stmt in &mut b.stmts {
+            if let StmtKind::Let(local) = &stmt.kind
+                && let Some(decl) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
+                && let Some(replacement) = self
+                    .plan
+                    .disjoint
+                    .lets
+                    .remove(&decl.hir_id)
+                    .or_else(|| self.plan.partitions.statements.remove(&decl.hir_id))
+            {
+                *stmt = replacement;
+                continue;
+            }
             let StmtKind::Semi(e) = &stmt.kind else { continue };
             let Some(hir_expr) = self.ast_to_hir.get_expr(e.id, self.tcx) else {
                 continue;
             };
+            if let Some(replacement) = self.plan.partitions.statements.remove(&hir_expr.hir_id) {
+                *stmt = replacement;
+                continue;
+            }
             let Some(intro) = self.plan.assignment_replacements.get(&hir_expr.hir_id) else {
                 continue;
             };
@@ -757,6 +889,11 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
             *stmt = utils::stmt!("let mut {new_name}: {ty_string} = {rhs_str};");
         }
 
+        if let Some(block) = self.ast_to_hir.get_block(b.id, self.tcx)
+            && let Some(split) = self.plan.disjoint.starts.remove(&block.hir_id)
+        {
+            b.stmts.insert(0, split);
+        }
         // drop the dead scratch inits of split locals.
         b.stmts.retain(|stmt| {
             let id = match &stmt.kind {
@@ -774,15 +911,21 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
 
 // ── entry point ───────────────────────────────────────────────────────────────
 
-pub fn rewrite_epoch_split(_config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
+pub fn rewrite_epoch_split(config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
-    let plan = analyze(tcx);
-    let changed = !plan.path_renames.is_empty()
+    let mut plan = analyze(tcx);
+    in_place::collect(tcx, config, &mut plan);
+    plan.disjoint = disjoint::plan(tcx, config);
+    block_loop::collect(config, tcx, &mut plan.disjoint);
+    let changed = !plan.partitions.statements.is_empty()
+        || !plan.path_renames.is_empty()
         || !plan.assignment_replacements.is_empty()
-        || !plan.original_inits_to_remove.is_empty();
+        || !plan.original_inits_to_remove.is_empty()
+        || !plan.disjoint.calls.is_empty()
+        || !plan.disjoint.starts.is_empty();
     if changed {
         let mut applier = EpochSplitApplier {
             tcx,

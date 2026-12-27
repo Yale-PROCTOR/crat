@@ -7,21 +7,12 @@ use rustc_hir::{self as hir, ExprKind as E, HirId, def::Res};
 use rustc_middle::ty::{self, TyCtxt};
 use utils::{hir::unwrap_drop_temps, ir::path_uses};
 
+use super::{binding, parent};
+
 #[derive(Default)]
 pub(super) struct EndSlots {
     pub(super) replace: FxHashMap<HirId, Expr>,
     pub(super) publish: FxHashMap<HirId, String>,
-}
-
-fn binding(e: &hir::Expr<'_>) -> Option<HirId> {
-    let E::Path(hir::QPath::Resolved(_, path)) = e.kind else { return None };
-    let Res::Local(id) = path.res else { return None };
-    Some(id)
-}
-
-fn parent(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
-    let hir::Node::Expr(e) = tcx.parent_hir_node(id) else { return None };
-    Some(e)
 }
 
 fn tail<'a>(e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {

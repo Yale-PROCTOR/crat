@@ -47,6 +47,7 @@ use crate::{
 mod array_views;
 mod byte_buffers;
 mod byte_slice_arrays;
+mod endpoints;
 mod nested_borrows;
 mod output_arrays;
 mod recursive_links;
@@ -70,6 +71,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     raw_scalar_bridge_fields: FxHashSet<StructFieldSlot>,
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
+    endpoint_offsets: FxHashSet<HirId>,
     nested_borrows: nested_borrows::NestedBorrows,
     recursive_links: recursive_links::RecursiveLinks,
     output_arrays: output_arrays::OutputArrays,
@@ -675,6 +677,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             && let Some(exec) = self.byte_slice_arrays.executions.remove(id)
         {
             return smallvec![exec];
+        }
+        if !self.byte_slice_arrays.split_statements.is_empty()
+            && let Some(id) = self.ast_to_hir.local_map.get(&s.id)
+            && let Some(new) = self.byte_slice_arrays.split_statements.remove(id)
+        {
+            return new.into_iter().collect();
         }
         let stmts = mut_visit::walk_flat_map_stmt(self, s);
         let mut new_stmts = smallvec::SmallVec::new();
@@ -1492,18 +1500,27 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     }
                 }
 
-                if let Some(view) = array_views::fill_view(self.tcx, hir_expr)
+                let hoist = if let Some(view) = array_views::fill_view(self.tcx, hir_expr)
                     && self.array_views.calls.get(&view) == Some(&true)
                 {
+                    Some((2, "__crat_len", ";"))
+                } else if !typeck.expr_ty(hir_expr).is_raw_ptr()
+                    && self.endpoint_borrows_first_arg(hargs)
+                {
+                    Some((1, "__crat_end", ""))
+                } else {
+                    None
+                };
+                if let Some((index, prefix, suffix)) = hoist {
                     let mut names = hir_local_ids_in_expr(hir_expr)
                         .into_iter()
                         .map(|id| self.tcx.hir_name(id).to_string())
                         .collect();
-                    let name = super::epoch_split::fresh_name("__crat_len", &mut names);
-                    let len = pprust::expr_to_string(&args[2]);
-                    args[2] = P(utils::expr!("{name}"));
+                    let name = super::epoch_split::fresh_name(prefix, &mut names);
+                    let value = pprust::expr_to_string(&args[index]);
+                    args[index] = P(utils::expr!("{name}"));
                     *expr = utils::expr!(
-                        "{{ let {name} = {len}; {}; }}",
+                        "{{ let {name} = {value}; {}{suffix} }}",
                         pprust::expr_to_string(expr)
                     );
                     return;
@@ -1660,6 +1677,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 ..
             }) if seg.ident.name.as_str() == "offset_from" => {
                 let hir_receiver = self.ast_to_hir.get_expr(receiver.id, self.tcx).unwrap();
+                let typeck = self.tcx.typeck(hir_receiver.hir_id.owner);
+                let ty::RawPtr(elem, _) = *typeck.expr_ty(hir_receiver).kind() else { return };
                 self.transform_ptr(receiver, hir_receiver, PtrCtx::Rhs(PtrKind::Raw(true)));
                 let [arg] = &mut args[..] else { panic!() };
                 let hir_arg = self.ast_to_hir.get_expr(arg.id, self.tcx).unwrap();
@@ -1679,6 +1698,27 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         pprust::expr_to_string(receiver),
                         pprust::expr_to_string(base),
                     );
+                } else if let Some(end) = view_address(receiver)
+                    && let Some(start) = view_address(arg)
+                    && (elem.is_integral() || elem.is_floating_point())
+                {
+                    // Views into one allocation can have different ends after
+                    // splitting. Subtract their starts, keeping the sign before
+                    // converting byte distances back to the original elements.
+                    let distance = format!(
+                        "({}).addr().wrapping_sub(({}).addr()) as isize",
+                        pprust::expr_to_string(end),
+                        pprust::expr_to_string(start),
+                    );
+                    *expr = if ty_is_byte_sized_raw_inner(elem) {
+                        utils::expr!("{}", distance)
+                    } else {
+                        utils::expr!(
+                            "({}) / (::core::mem::size_of::<{}>() as isize)",
+                            distance,
+                            elem,
+                        )
+                    };
                 }
             }
             ExprKind::MethodCall(call) if !call.args.is_empty() => {
@@ -2717,6 +2757,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             raw_scalar_bridge_fields,
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             byte_pointers: FxHashMap::default(),
+            endpoint_offsets: FxHashSet::default(),
             nested_borrows: nested_borrows::NestedBorrows::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             output_arrays: output_arrays::OutputArrays::default(),
@@ -2754,6 +2795,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_byte_slice_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
+        visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
         visitor.record_field_decisions();
         visitor
     }
@@ -4418,6 +4460,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 return None;
             };
             field
+        } else if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, field) = base.kind {
+            field
         } else {
             base
         };
@@ -5191,6 +5235,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn transform_ptr(&self, ptr: &mut Expr, hir_ptr: &hir::Expr<'tcx>, ctx: PtrCtx) -> PtrKind {
+        if matches!(ctx, PtrCtx::Rhs(PtrKind::Raw(false)))
+            && self.transform_endpoint_offset(ptr, hir_ptr)
+        {
+            return PtrKind::Raw(false);
+        }
         let e = unwrap_addr_of_deref_mut(unwrap_cast_and_paren_mut(ptr));
         let hir_e = hir_unwrap_addr_of_deref(hir_unwrap_cast(hir_ptr));
         let typeck = self.tcx.typeck(hir_ptr.hir_id.owner);
@@ -10426,6 +10475,21 @@ fn hir_is_exact_c_char_size_of_expr(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> bo
     .into_iter()
     .map(normalize_expr_snippet)
     .any(|candidate| snippet == candidate)
+}
+
+// Ignore pointer casts whose target may only have been inferred from
+// offset_from. Keep raw end slots intact for the libc number parsers.
+fn view_address(expr: &Expr) -> Option<&Expr> {
+    let expr = unwrap_paren(expr);
+    match &expr.kind {
+        ExprKind::Cast(inner, ty) if matches!(ty.kind, TyKind::Ptr(_)) => view_address(inner),
+        ExprKind::MethodCall(call) if call.args.is_empty() => match call.seg.ident.as_str() {
+            "as_ptr" | "as_mut_ptr" => Some(expr),
+            "cast" | "cast_mut" | "cast_const" => view_address(&call.receiver),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn ty_is_byte_sized_raw_inner(ty: ty::Ty<'_>) -> bool {

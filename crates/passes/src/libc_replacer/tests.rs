@@ -2427,6 +2427,12 @@ unsafe fn lookup(id: u32, name: Vec<i8>) {
         &["from_ptr(", "\n    endpwent();"],
     );
     assert!(result.nix && result.bytemuck);
+    let borrowed = run_test(
+        &code.replace("Vec<i8>", "&[i8]"),
+        &["User::from_name", "cast_slice(&name)"],
+        &["getpwnam(name.as_ptr())"],
+    );
+    assert!(borrowed.nix && borrowed.bytemuck);
     let iterating = code
         .replace("    fn endpwent();", "    fn setpwent(); fn endpwent();")
         .replace("    endpwent();", "    setpwent(); endpwent();");

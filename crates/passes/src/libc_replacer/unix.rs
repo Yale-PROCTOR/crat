@@ -770,21 +770,15 @@ fn lookup(
         }
         name @ ("getpwnam" | "getgrnam") => {
             let hir::ExprKind::MethodCall(ptr, base, [], _) = arg.kind else { return None };
-            let TyKind::Adt(adt, args) = tcx
-                .typeck(base.hir_id.owner)
-                .expr_ty(base)
-                .peel_refs()
-                .kind()
-            else {
-                return None;
-            };
-            if ptr.ident.as_str() != "as_ptr" || adt.did().is_local() {
+            let ty = tcx.typeck(base.hir_id.owner).expr_ty(base).peel_refs();
+            if ptr.ident.as_str() != "as_ptr" {
                 return None;
             }
             let source = tcx.hir_name(local_id(base)?);
             let account = if name == "getpwnam" { "User" } else { "Group" };
-            if tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did())
-                && args.type_at(0) == tcx.types.i8
+            if matches!(ty.kind(), TyKind::Slice(t) if *t == tcx.types.i8)
+                || matches!(ty.kind(), TyKind::Adt(adt, args) if
+                    tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()) && args.type_at(0) == tcx.types.i8)
             {
                 *bytemuck = true;
                 return Some((
@@ -796,7 +790,8 @@ fn lookup(
                 ),
                 ));
             }
-            if tcx.item_name(adt.did()).as_str() != "CString" {
+            let TyKind::Adt(adt, _) = ty.kind() else { return None };
+            if adt.did().is_local() || tcx.item_name(adt.did()).as_str() != "CString" {
                 return None;
             }
             (account, format!("from_name({source}.to_str().unwrap())"))

@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod delimiter;
 mod static_tables;
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ pub(super) struct ByteSliceArrays {
     pub(super) suffixes: FxHashSet<HirId>,
     pub(super) replacements: FxHashMap<HirId, Expr>,
     pub(super) executions: FxHashMap<HirId, Stmt>,
+    pub(super) split_statements: FxHashMap<HirId, Option<Stmt>>,
 }
 
 fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
@@ -300,7 +302,7 @@ impl ByteSliceArrays {
             }
             if let Res::Local(id) = dest.res {
                 if visitor.effective_ptr_kind(id) != Some(PtrKind::Slice(false)) {
-                    return None;
+                    return self.split_argument(visitor, param, parent, id, read);
                 }
                 utils::expr!("{name} = {array}[{index}]")
             } else {
@@ -446,6 +448,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         plan.saved_strings.extend(pending.saved_strings);
         plan.replacements.extend(pending.replacements);
         plan.executions.extend(pending.executions);
+        plan.split_statements.extend(pending.split_statements);
         Some(())
     }
 }

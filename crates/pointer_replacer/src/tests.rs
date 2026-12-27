@@ -2085,6 +2085,64 @@ fn unused_argument_array_can_borrow_the_callers_buffers() {
 }
 
 #[test]
+fn argument_array_splits_two_terminated_strings_at_a_delimiter() {
+    let code = argument_array_program(
+        r#"
+        let mut field: *mut i8 = 0 as *mut i8;
+        let mut tail: *mut i8 = 0 as *mut i8;
+        field = *words.offset(2);
+        tail = strchr(field, '=' as i32);
+        if !tail.is_null() {
+            *tail = '\0' as i32 as i8;
+            tail = tail.offset(1);
+        }
+        if !tail.is_null() && *tail.add(0) != 0 {
+            printf(b"%s\0" as *const u8 as *const i8, tail);
+        }
+        atoi(field)
+    "#,
+    ) + r#"
+        extern "C" { fn strchr(s: *const i8, c: i32) -> *mut i8; }
+    "#;
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "field.split_at(",
+            "tail.is_empty()",
+            "tail[0]",
+            "atoi(field.as_ptr())",
+        ],
+        &[".into_raw()", "strchr(field", "from_raw_parts"],
+    );
+    for other in [
+        code.replace(r"*tail = '\0' as i32 as i8", "*(tail as *mut i32) = 0"),
+        code.replace("atoi(field)", "atoi(tail) + atoi(field)"),
+        code.replace("!tail.is_null() &&", "tail.is_null() ||"),
+        code.replace(
+            "unsafe fn entry(",
+            r#"
+            unsafe fn entry(n: i32, p: *mut *mut i8) -> i32 {
+                parse(n, p) + atoi(*p.offset(2))
+            }
+            unsafe fn parse("#,
+        ),
+        code.replace("field = *words", "if count > 2 { field = *words")
+            .replace("if !tail.is_null() &&", "} if !tail.is_null() &&"),
+        code.replace("atoi(field)", "let _read = || &field; atoi(field)"),
+        code.replace("atoi(field)", "let _read = || &tail; atoi(field)"),
+        code.replace("atoi(field)", "let _read = || &words; atoi(field)"),
+        code.replace("tail.offset(1)", "tail.offset(2)"),
+        code.replace("atoi(field)", "*field = 1; atoi(field)"),
+        code.replace("atoi(field)", "atoi(*words.offset(2)) + atoi(field)"),
+        code.replace("tail = tail.", "atoi(field); tail = tail."),
+        code.replace("'=' as i32", "0"),
+    ] {
+        run_test(&other, &[".into_raw()"], &[".split_at("]);
+    }
+}
+
+#[test]
 fn argument_array_can_save_a_string_and_exec_a_suffix() {
     let code = argument_array_program(
         r#"
@@ -14673,6 +14731,125 @@ pub unsafe fn f(mut s: *mut State, mut n: isize) -> i32 {
 }
 
 #[test]
+fn native_cursor_distance_tracks_signed_element_positions() {
+    let code = r#"
+pub unsafe fn scan(a: &[u32], start: usize, stop: usize) -> isize {
+    let mut p = a.as_ptr().add(start);
+    let q = p.add(stop);
+    while *p == 0 { p = p.offset(1); }
+    p.offset_from(a.as_ptr()) + q.offset_from(p) + a.as_ptr().offset_from(q)
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed);
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(
+        s.contains("(q_idx) - (p_idx)") && s.contains("(0isize) - (q_idx)"),
+        "{s}"
+    );
+    assert!(!s.contains(".offset") && !s.contains(".len()"), "{s}");
+}
+
+#[test]
+fn native_cursor_copy_keeps_its_position_across_writes_to_vector() {
+    let code = r#"
+pub struct Buffers { pub values: Vec<f64> }
+pub unsafe fn store(b: *mut Buffers, n: usize) -> *const f64 {
+    let mut dst = (*b).values.as_mut_ptr().offset(1);
+    let src = (*b).values.as_ptr();
+    let saved: *const f64 = dst;
+    while dst.offset_from((*b).values.as_ptr()) < n as isize {
+        *dst = *src.add(0);
+        dst = dst.add(1);
+    }
+    saved
+}
+pub unsafe fn read(b: *mut Buffers) -> f64 { *store(b, 2) }
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed);
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(
+        s.contains("saved_idx") && !s.contains(".offset") && !s.contains(".add("),
+        "{s}"
+    );
+    run_test(&s, &["-> &'buffer [f64]"], &[".as_ptr()", "from_raw_parts"]);
+}
+
+#[test]
+fn native_cursors_can_read_and_write_one_vector_without_overlapping_borrows() {
+    let code = r#"
+pub unsafe fn sum(v: *mut Vec<f64>, n: usize) {
+    let mut dst = (*v).as_mut_ptr();
+    let src = (*v).as_ptr().add(n);
+    let mut i = 0;
+    while i < n {
+        *dst += *src.add(i);
+        dst = dst.add(1);
+        i += 1;
+    }
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed);
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(
+        s.contains("&mut ")
+            && s.contains("dst_idx")
+            && s.contains("src_idx")
+            && !s.contains(".add("),
+        "{s}"
+    );
+}
+
+#[test]
+fn native_cursor_distance_requires_a_stable_common_origin() {
+    let code = r#"
+pub struct Buffers<'a> { pub left: &'a [u8], pub right: &'a [u8] }
+pub unsafe fn gap(b: &Buffers) -> isize {
+    let p = b.left.as_ptr().offset(1);
+    p.offset_from(b.right.as_ptr())
+}
+pub unsafe fn split(a: &[u8]) -> isize {
+    let (left, right) = a.split_at(a.len() / 2);
+    let p = left.as_ptr();
+    let q = right.as_ptr();
+    q.offset_from(p)
+}
+pub unsafe fn rebind(mut a: &[u8]) -> isize {
+    let p = a.as_ptr();
+    a = &a[1..];
+    a.as_ptr().offset_from(p)
+}
+pub unsafe fn shadow(a: &[u8]) -> isize {
+    let mut p = a.as_ptr();
+    { let a = 7; while *p == a { p = p.offset(1); } }
+    p.offset_from(a.as_ptr())
+}
+pub unsafe fn destructure(a: &[u8]) -> isize {
+    let p = a.as_ptr();
+    let q = a.as_ptr().add(1);
+    let (a, _) = (3u8, 2u8);
+    q.offset_from(p) + *p as isize
+}
+pub unsafe fn consume(mut a: &[u8]) -> isize {
+    let p = a.as_ptr();
+    let _ = a.split_off(..1);
+    a.as_ptr().offset_from(p)
+}
+pub unsafe fn read(mut a: &[u8]) -> isize {
+    use std::io::Read;
+    let p = a.as_ptr();
+    let _ = a.read(&mut [0]);
+    a.as_ptr().offset_from(p)
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(!changed && s.matches(".offset_from(").count() == 7, "{s}");
+}
+
+#[test]
 fn test_array_local_rewriter_subtracts_cursor_indices_after_null_initialization() {
     let code = r#"
 pub unsafe fn f(mut base: *mut i8, skip: bool) -> isize {
@@ -15266,6 +15443,128 @@ fn run_epoch_split_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn scalar_field_reads_end_before_the_owner_is_borrowed() {
+    run_epoch_split_test(
+        r#"
+struct State{stack:[usize;10],top:usize}
+unsafe fn visit(p:*mut State,i:usize){(*p).top=i}
+unsafe fn run(a:*mut State,b:*mut State,i:usize){
+ visit(a, (*a).stack[i]);
+ visit(a, (*b).stack[i]);
+}
+"#,
+        &[
+            "let __crat_field_0 = (*a).stack[i]",
+            "visit(a, __crat_field_0)",
+            "visit(a, (*b).stack[i])",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn test_epoch_split_block_loop_partial_tail_and_empty_input() {
+    let src = r#"
+type Ptr = *mut u8;
+unsafe fn add(p: *mut u8, prev: *const u8) { *p += *prev; }
+unsafe fn step(mut p: Ptr, n: usize) {
+    let mut prev: *const u8 = p;
+    let mut i = 2usize;
+    while i < n { p = p.offset(2); add(p, prev); prev = p; i += 2; }
+}
+unsafe fn run() -> u8 {
+    let mut data = [1u8, 2, 3];
+    let mut empty = [0u8; 0];
+    step(empty.as_mut_ptr(), 0);
+    step(data.as_mut_ptr(), 3);
+    data[2]
+}
+"#;
+    let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
+    assert!(changed, "{s}");
+    assert_eq!(
+        s.matches("p.split_at_mut(p.len().min(2))").count(),
+        2,
+        "{s}"
+    );
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    run_test(
+        &s,
+        &["p: &mut [u8]", "prev: &u8"],
+        &[".offset(", "from_raw_parts"],
+    );
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("step".into());
+    assert!(!rewrite_epoch_split_with_config(src, &config).1);
+    for invalid in [
+        src.replace("offset(2)", "offset(0)"),
+        src.replace("offset(2)", "offset(-2)"),
+        src.replace("offset(2)", "offset(258u16 as u8 as isize)"),
+        src.replace("*prev;", "*prev.offset(2);"),
+        src.replace(
+            "*p += *prev;",
+            "unsafe fn inner(p: *mut u8) { *p.offset(2) = 1; } inner(p);",
+        ),
+        src.replace("i += 2;", "i += 2; let _ = || prev;"),
+        src.replace("i += 2;", "i += 2; let _ = prev.is_null();"),
+        src.replace("data.as_mut_ptr(), 3", "data.as_mut_ptr(), data.len()"),
+        format!("{src} unsafe fn opaque(ptr: Ptr) {{ step(ptr, 3); }}"),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&invalid, &Config::default());
+        assert!(!changed, "{s}");
+    }
+}
+
+#[test]
+fn test_epoch_split_block_loop_external_seed() {
+    let src = r#"
+extern "C" { fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8; }
+const WIDTH: i32 = 3;
+struct Context { seed: [u8; 3] }
+unsafe fn combine(cur: *mut u8, last: *const u8) {
+    let mut j = 0u8;
+    while (j as i32) < WIDTH { *cur.offset(j as isize) += *last.offset(j as isize); j += 1; }
+}
+unsafe fn process(ctx: *mut Context, mut x: *mut u8, n: usize) {
+    let mut old = (*ctx).seed.as_mut_ptr();
+    let mut i = 0;
+    while i < n {
+        combine(x, old);
+        old = x;
+        x = x.offset(WIDTH as isize);
+        i += WIDTH as usize;
+    }
+    memcpy((*ctx).seed.as_mut_ptr(), old, WIDTH as usize);
+}
+unsafe fn run(ctx: *mut Context) {
+    let mut a = [3u8; 6];
+    process(ctx, a.as_mut_ptr(), 6);
+}
+"#;
+    let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    run_test(
+        &s,
+        &[
+            "split_first_chunk_mut::<3>()",
+            "ctx.seed = *old",
+            "last: &[u8]",
+        ],
+        &[".offset(", "memcpy((", "from_raw_parts"],
+    );
+    for invalid in [
+        src.replace("< WIDTH", "< 4"),
+        src.replace("old, WIDTH as usize", "old, 1"),
+        src.replace("combine(x, old);", "old = x; combine(x, old);"),
+        src.replace("j += 1;", "j += 1; let _ = || last;"),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&invalid, &Config::default());
+        assert!(!changed, "{s}");
+    }
+}
+
+#[test]
 fn test_epoch_split_optional_number_end() {
     let src = r#"
 extern "C" { fn strtol(s: *const i8, out: *mut *mut i8, base: i32) -> i64; }
@@ -15306,6 +15605,171 @@ unsafe fn run(s: *const i8) -> i64 {
         let (s, changed) = rewrite_epoch_split_with_config(&invalid, &Config::default());
         assert!(!changed, "{s}");
     }
+}
+
+#[test]
+fn test_epoch_split_alternating_byte_partitions() {
+    let source = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+unsafe fn fill(buf: *mut i8, n: usize) { *buf.add(n - 1) = 32; }
+unsafe fn mix(a: *mut i8, b: *mut i8) { *a = *b; }
+unsafe fn read(buf: *const i8, n: usize) -> i8 { *buf.add(n - 1) }
+unsafe fn example(n: usize, mut i: bool) -> i8 {
+    let __crat_storage_0 = 1;
+    let mut slots = [0 as *mut i8; 2];
+    slots[0] = malloc(n * 2) as *mut i8;
+    slots[1] = slots[0].offset(n as isize);
+    for _ in 0..2 {
+        fill(slots[i as usize], n);
+        i = !i;
+    }
+    let v = read(slots[(!i) as usize].add(1), n - 1);
+    free(slots[0] as *mut c_void);
+    v + __crat_storage_0
+}
+"#;
+    let config = Config::default();
+    for code in [
+        source.to_owned(),
+        source
+            .replace("malloc(n * 2)", "calloc(2, n)")
+            .replace("i8", "u8"),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&code, &config);
+        assert!(
+            changed && s.contains("__crat_storage_1.split_at_mut(n)"),
+            "{s}"
+        );
+        run_test(
+            &s,
+            &[".into_boxed_slice()", ".split_at_mut("],
+            &["from_raw_parts", "free(slots", ".add("],
+        );
+    }
+    for code in [
+        source.replace("malloc(n * 2)", "malloc(n + 2)"),
+        source.replace("n as isize", "(n - 1) as isize"),
+        source.replace("free(slots[0]", "free(slots[1]"),
+        source.replace("for _ in", "slots[0] = slots[1]; for _ in"),
+        source.replace("for _ in", "let saved = slots[1]; for _ in"),
+        source.replace("for _ in", "let saved = || slots[0]; for _ in"),
+        source.replace("for _ in", "mix(slots[0], slots[1]); for _ in"),
+        source.replace(
+            "for _ in",
+            "fill(slots[0], read(slots[1], n) as usize); for _ in",
+        ),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&code, &config);
+        assert!(!changed, "{s}");
+    }
+}
+
+#[test]
+fn test_epoch_split_growing_table_of_byte_rows() {
+    let source = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn reallocarray(p: *mut c_void, count: usize, size: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+unsafe fn fill(p: *mut u8, size: usize) { *p.add(size - 1) = 1; }
+unsafe fn read(p: *const u8, size: usize) -> u8 { *p.add(size - 1) }
+unsafe fn example(n: usize, size: usize) -> u8 {
+    let mut pages: *mut *mut u8 = 0 as *mut *mut u8;
+    let mut count = 0;
+    let mut i = 0usize;
+    while i < n {
+        if count == i {
+            count = i + 2;
+            pages = reallocarray(pages as *mut c_void, count, core::mem::size_of::<*mut u8>()) as *mut *mut u8;
+        }
+        *pages.add(i) = malloc(size) as *mut u8;
+        fill(*pages.add(i), size);
+        i += 1;
+    }
+    let mut result = 0;
+    while i > 0 {
+        i -= 1;
+        result ^= read((*pages.offset(i as isize)).add(1), size - 1);
+        free(*pages.offset(i as isize) as *mut c_void);
+    }
+    free(pages as *mut c_void);
+    result
+}
+"#;
+    let config = Config::default();
+    let (s, changed) = rewrite_epoch_split_with_config(source, &config);
+    assert!(changed, "{s}");
+    run_test(
+        &s,
+        &["Box<[Box<[u8]>]>", ".resize_with("],
+        &["from_raw_parts", "free(*pages", ".offset("],
+    );
+    for code in [
+        source.replace("size_of::<*mut u8>()", "size_of::<u8>()"),
+        source.replace("reallocarray(pages as", "reallocarray(0 as"),
+        source.replace("fill(*pages", "let p = *pages.add(i); fill(*pages"),
+        source.replace("malloc(size) as *mut u8", "0 as *mut u8"),
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(&code, &config);
+        assert!(!changed, "{s}");
+    }
+}
+
+#[test]
+fn distances_of_delayed_cursors_on_a_borrowed_field_use_positions() {
+    let code = r#"
+struct Data { bytes: *mut i8 }
+unsafe fn length(s: &mut Data, n: isize) -> isize {
+    let mut last = 0 as *mut i8;
+    let mut start = 0 as *mut i8;
+    let mut end = 0 as *mut i8;
+    start = s.bytes;
+    last = (*s).bytes.offset(n-1);
+    end = last;
+    while start <= last && *start == 1 { start = start.offset(1); }
+    while end > start && *end == 2 { end = end.offset(-1); }
+    end.offset_from(start) + 1
+}
+"#;
+    let config = Config::default();
+    let (split, changed) = rewrite_epoch_split_with_config(code, &config);
+    assert!(changed, "{split}");
+    let (indexed, changed) = rewrite_array_local_provenance_with_config(&split, &config);
+    assert!(changed, "{indexed}");
+    ::utils::compilation::run_compiler_on_str(&indexed, ::utils::type_check).expect(&indexed);
+    assert!(
+        indexed.contains("end_0_idx: isize = last_0_idx"),
+        "{indexed}"
+    );
+    assert!(indexed.contains("end_0_idx) - (start_0_idx"), "{indexed}");
+    assert!(
+        !indexed.contains(".as_ptr()") && !indexed.contains("offset_from"),
+        "{indexed}"
+    );
+}
+
+#[test]
+fn preserve_a_nullable_cursor_read_before_assignment() {
+    run_epoch_split_test(
+        r#"
+unsafe fn length(base: *const u8, n: isize) -> isize {
+    let mut start = 0 as *const u8;
+    let mut end = 0 as *const u8;
+    if start.is_null() { start=base; }
+    end = base.offset(n);
+    end.offset_from(start)
+}
+"#,
+        &["start.is_null()"],
+        &["start_0"],
+    );
 }
 
 #[test]
@@ -16203,4 +16667,242 @@ pub unsafe fn run(flag: bool) {
         ],
         &["panic!()", "(None).unwrap()", "free(p as"],
     );
+}
+
+#[test]
+fn distances_between_split_views_use_signed_element_positions() {
+    run_test(
+        r#"
+pub unsafe fn difference(data: &mut [u32], mid: usize) -> isize {
+    let (low, high) = data.split_at_mut(mid);
+    low.as_ptr().offset_from(high.as_ptr() as *const _)
+}
+"#,
+        &[".addr().wrapping_sub(", "as isize)", "size_of::<u32>"],
+        &["offset_from(", "as *const _", ".len()"],
+    );
+}
+
+#[test]
+fn borrowed_output_slot_retains_the_end_address_for_distances() {
+    run_test(
+        r#"
+unsafe fn scan(mut s: *const u8, out: *mut *const u8) {
+    while *s == 0 { s = s.offset(1); }
+    *out = s;
+}
+pub unsafe fn distance(s: &[u8]) -> isize {
+    let mut end = 0 as *const u8;
+    scan(s.as_ptr(), &mut end);
+    end.offset_from(s.as_ptr())
+}
+"#,
+        &[".addr().wrapping_sub(", "as isize"],
+        &["offset_from(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn custom_methods_and_zero_sized_offsets_are_not_address_differences() {
+    run_test(
+        r#"
+pub struct Other;
+impl Other {
+    fn offset_from(&self, _: usize) -> isize { 1 }
+}
+pub unsafe fn distance(s: &[()], obj: Other) -> isize {
+    obj.offset_from(4) + s.as_ptr().offset_from(s.as_ptr())
+}
+"#,
+        &["obj.offset_from(4)", ".offset_from("],
+        &["wrapping_sub", "size_of::<()>"],
+    );
+}
+
+#[test]
+fn in_place_record_access_uses_one_borrow_for_all_calls() {
+    let src = r#"
+struct Pair { a: i32, b: i32 }
+unsafe fn update(src: *const Pair, dst: *mut Pair) {
+    (*dst).a = (*src).b;
+    (*dst).b = (*src).a + 1;
+}
+unsafe fn f(mut x: Pair, mut y: Pair) {
+    update(&mut x, &mut x);
+    update(&y, &mut y);
+}
+"#;
+    run_epoch_split_test(
+        src,
+        &[
+            "update(dst: *mut Pair)",
+            "(*dst).b = (*dst).a",
+            "update(&mut x)",
+        ],
+        &["src"],
+    );
+    for other in [
+        src.replace("update(&y, &mut y)", "update(&x, &mut y)"),
+        src.replace("update(&y, &mut y)", "let _alias = update"),
+        src.replace("(*dst).a =", "let _address = src; (*dst).a ="),
+    ] {
+        run_epoch_split_test(&other, &["src: *const Pair", "update(&mut x, &mut x)"], &[]);
+    }
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("update".to_owned());
+    assert!(!rewrite_epoch_split_with_config(src, &config).1);
+}
+
+#[test]
+fn comparison_only_arguments_keep_the_end_and_lookahead_addresses() {
+    run_test(
+        r#"
+unsafe fn scan(mut p: *const u8, end: *const u8, bound: *const u8) -> usize {
+    let mut count = 0;
+    while p < bound && *p == 0 {
+        p = p.offset(8);
+        count += 8;
+    }
+    while p != end && *p == 0 {
+        p = p.offset(1);
+        count += 1;
+    }
+    count
+}
+pub unsafe fn run(p: *const u8, n: isize) -> usize {
+    let mut end: *const u8 = 0 as *const u8;
+    let mut limit: *const u8 = 0 as *const u8;
+    end = p.offset(n);
+    limit = end.offset(-8);
+    scan(p, end, limit)
+}
+"#,
+        &["end: *const u8", "bound: *const u8", ".wrapping_offset(-8)"],
+        &[".first()", ".offset_by(-8)", ".as_ref()"],
+    );
+}
+
+#[test]
+fn a_wrapper_forwards_the_one_past_end_address() {
+    run_test(
+        r#"
+unsafe fn count(mut p: *const i8, end: *const i8) -> usize {
+    let mut sum = 0;
+    while p < end { sum += *p as usize; p = p.offset(1); }
+    sum
+}
+unsafe fn part(p: *const i8, end: *const i8) -> usize { count(p, end) }
+pub unsafe fn run(p: *const i8, n: isize) -> usize {
+    let end = p.offset(n);
+    part(p, end)
+}
+"#,
+        &["end: *const i8", ".wrapping_offset(n)"],
+        &[".first()", "end: Option<&", ".as_ref()"],
+    );
+}
+
+#[test]
+fn the_end_address_precedes_the_mutable_cursor_borrow() {
+    run_test(
+        r#"
+unsafe fn fill(mut p: *mut u8, end: *const u8) -> usize {
+    let mut n = 0;
+    while (p as *const u8) < end { *p += 1; p = p.add(1); n += 1; }
+    n
+}
+pub unsafe fn run(p: *mut u8, n: isize) -> usize { fill(p, p.offset(n)) }
+"#,
+        &["let __crat_end", ".wrapping_offset(n)", ".as_slice_mut()"],
+        &[".first()", ".offset_by(", "end: Option<&"],
+    );
+}
+
+#[test]
+fn an_endpoint_that_is_read_still_needs_a_reference() {
+    run_test(
+        r#"
+unsafe fn compare(mut p: *const u8, end: *const u8) -> u8 {
+    while p < end { p = p.offset(1); }
+    *end
+}
+pub unsafe fn run(p: *const u8) -> u8 { compare(p, p.offset(2)) }
+"#,
+        &["end: Option<&u8>"],
+        &["end: *const u8"],
+    );
+}
+
+#[test]
+fn split_call_ranges_are_disjoint_and_in_argument_order() {
+    for src in [
+        r#"
+unsafe fn inc(a:*mut u8,b:*mut u8){*a+=1; *b+=1;}
+unsafe fn pair(p:*mut u8){inc(p,p.offset(1 as i32 as isize));}
+unsafe fn run(){let mut data=[1u8,2];pair(data.as_mut_ptr());}
+"#,
+        r#"
+unsafe fn inc(a:*mut u8,b:*mut u8,c:*mut u8){*a+=1; *b+=2; *c+=3;}
+unsafe fn pair(p:*mut u8){inc(p.add(2),p,p.add(1));}
+unsafe fn run(){let mut data=[1u8,2,3];pair(data.as_mut_ptr());}
+"#,
+        r#"
+unsafe fn add(a:*mut u8,b:*const u8){*a+=*b;}
+unsafe fn step(p:*mut u8,i:usize){add(p.add(i),p.add(i-1));}
+unsafe fn run(){let mut data=[1u8,2];step(data.as_mut_ptr(),1);}
+"#,
+        r#"
+unsafe fn add(a:*mut u8,b:*const u8){*a+=*b;}
+unsafe fn step(p:*mut u8,i:i32){add(p.offset(i as isize),p.offset((i-1) as isize) as *const _);}
+unsafe fn run(){let mut data=[1u8,2];step(data.as_mut_ptr(),1);}
+"#,
+        r#"
+unsafe fn add(a:*mut u8,b:*const u8){*a+=*b;}
+unsafe fn pair(p:&mut [u8]){add(p.as_mut_ptr(),p[1..].as_ptr());}
+"#,
+        r#"
+unsafe fn update(a:*mut i32,b:*const i32){*a.add(1)+=*b;}
+unsafe fn run(){let mut d=[1,2,3];update(d.as_mut_ptr(),d.as_ptr().add(2));}
+"#,
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
+        assert!(changed && s.contains(".split_at_mut("), "{s}");
+        if src.contains("inc(p.add(2)") {
+            let compact = s.split_whitespace().collect::<String>();
+            assert!(
+                compact
+                    .contains("inc(part_3.as_mut_ptr(),part_0.as_mut_ptr(),part_2.as_mut_ptr())"),
+                "{s}"
+            );
+        }
+        ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+        let (a, _) = rewrite_array_local_provenance_with_config(&s, &Config::default());
+        run_test(
+            &a,
+            &["split_at_mut"],
+            &["*mut ", "*const ", "from_raw_parts"],
+        );
+    }
+}
+
+#[test]
+fn split_call_ranges_reject_overlaps_escapes_and_effects() {
+    for src in [
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr());}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a.add(1)+=*b;} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr().add(1)); f(p.as_mut_ptr(),p.as_mut_ptr());}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn run(p:&mut [i32],i:usize,j:usize) {f(p.as_mut_ptr().add(i),p.as_mut_ptr().add(j));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr().add(p.len()-1));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32)->*mut i32{*a+=*b; b} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn run(p:&mut [i32]) {let g=f;g(p.as_mut_ptr(),p.as_mut_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*const i32){*a+=*b;} unsafe fn run(p:&[i32]) {f(p.as_ptr() as *mut _,p.as_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*const i32){*a+=*b;} unsafe fn run() {let p=[1,2]; f(p.as_ptr() as *mut _,p.as_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn call(p:*mut i32) {let g=||p; f(p,p.add(1)); g();} unsafe fn run(p:&mut [i32]){call(p.as_mut_ptr());}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){let g=||a; *a+=*b; g();} unsafe fn run(p:&mut [i32]) {f(p.as_mut_ptr(),p.as_mut_ptr().add(1));}",
+        "unsafe fn f(a:*mut i32,b:*mut i32){*a+=*b;} unsafe fn call(p:*mut i32) {let g=||f(p,p.add(1)); g();} unsafe fn run(p:&mut [i32]){call(p.as_mut_ptr());}",
+        "unsafe fn f(a:*mut i32,b:*mut i32,n:i32){*a+=*b+n;} unsafe fn run(p:&mut [i32],next:fn()->i32) {f(p.as_mut_ptr(),p.as_mut_ptr().add(1),next());}",
+    ] {
+        let (s, changed) = rewrite_epoch_split_with_config(src, &Config::default());
+        assert!(!changed, "{s}");
+    }
 }

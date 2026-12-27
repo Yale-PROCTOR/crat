@@ -1,3 +1,5 @@
+mod native;
+
 use points_to::andersen;
 use rustc_ast::{
     mut_visit::{self, MutVisitor},
@@ -39,6 +41,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BindingRepresentation {
     IndexOnly,
+    NativeIndex,
     Materialized(MaterializationKind),
 }
 
@@ -529,6 +532,7 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
         trace,
     );
     refine_base_pointer_kinds_from_ast(krate, ast_to_hir, input.tcx, &mut plan);
+    native::collect(krate, ast_to_hir, input.tcx, &mut plan);
     prune_unsupported_direct_place_uses(krate, ast_to_hir, input.tcx, &mut plan, trace);
     choose_binding_representations(
         krate,
@@ -772,7 +776,11 @@ fn refine_base_pointer_kinds_from_ast(
         base_is_raw_ptr_by_name: FxHashMap::default(),
     };
     visitor.visit_crate(krate);
+    // The binding type describes the root, not a projected field.
     for rewrite in plan.by_hir_id.values_mut() {
+        if rewrite.field_base {
+            continue;
+        }
         if let Some(&base_is_raw_ptr) = visitor.base_is_raw_ptr_by_hir_id.get(&rewrite.base_hir_id)
         {
             rewrite.base_is_raw_ptr = base_is_raw_ptr;
@@ -783,6 +791,9 @@ fn refine_base_pointer_kinds_from_ast(
         }
     }
     for rewrite in plan.base_by_key.values_mut() {
+        if rewrite.field_base {
+            continue;
+        }
         if let Some(&base_is_raw_ptr) = visitor.base_is_raw_ptr_by_hir_id.get(&rewrite.base_hir_id)
         {
             rewrite.base_is_raw_ptr = base_is_raw_ptr;
@@ -1064,10 +1075,13 @@ fn add_group_to_plan(context: &mut GroupPlanContext<'_, '_>, group: &RewriteGrou
         steps: base_steps,
     };
 
-    let base_is_raw_ptr = matches!(
-        context.body.local_decls[group.base_local].ty.kind(),
-        ty::TyKind::RawPtr(..)
-    );
+    let base_is_raw_ptr = if field_base {
+        analyses::array_local_provenance::base_slot_info(context.provenance, group)
+            .and_then(|info| slot_ty(context.body, context.tcx, info))
+            .is_some_and(|t| t.is_raw_ptr())
+    } else {
+        context.body.local_decls[group.base_local].ty.is_raw_ptr()
+    };
     let base_cursor_key = base_cursor_key(base_hir_id, &base_name);
     let group_member_hir_ids = group
         .members
@@ -1716,6 +1730,9 @@ fn choose_binding_representations(
         let summary = summaries.remove(hir_id).unwrap_or_default();
         rewrite.has_index_benefit = summary.has_index_benefit();
         rewrite.moves = summary.movement_count > 0;
+        if rewrite.representation == BindingRepresentation::NativeIndex {
+            continue;
+        }
         if let Some(kind) = summary.materialization_kind(rewrite.ptr_mut) {
             if rewrite.field_base
                 && summary.inlineable_memory_call_count > 0
@@ -3121,6 +3138,18 @@ fn expr_matches_base_steps(
         (BaseStep::Field(name), ExprKind::Field(inner, ident))
             if ident.name.as_str() == name.as_str() =>
         {
+            // Field projection through a reference can omit the dereference
+            // that appears in the MIR path. Only peel built-in adjustments.
+            let mut rest = rest;
+            if let Some(base) = ast_to_hir.get_expr(inner.id, tcx) {
+                for adj in tcx.typeck(base.hir_id.owner).expr_adjustments(base) {
+                    if let ty::adjustment::Adjust::Deref(None) = adj.kind
+                        && let [prefix @ .., BaseStep::Deref] = rest
+                    {
+                        rest = prefix;
+                    }
+                }
+            }
             expr_matches_base_steps(inner, ast_to_hir, tcx, root, rest)
         }
         (BaseStep::Deref, ExprKind::Unary(UnOp::Deref, inner)) => {
@@ -3424,7 +3453,10 @@ fn base_offset_expr_for_index(rewrite: &BindingRewrite, index_expr: &str) -> Str
         rewrite.base_index_name.as_deref(),
         index_expr,
     );
-    if rewrite.nullable_array_cursor && rewrite.ptr_mut {
+    if (rewrite.nullable_array_cursor
+        || rewrite.representation == BindingRepresentation::NativeIndex)
+        && rewrite.ptr_mut
+    {
         let base = format!("({}).as_mut_ptr()", rewrite.base_name);
         return base_offset_expr_for_parts(&base, true, &offset);
     }
@@ -3478,7 +3510,31 @@ fn materialized_ty(rewrite: &BindingRewrite) -> P<Ty> {
     P(utils::ty!("{}", rewrite.ptr_ty))
 }
 
+fn native_sequence(rewrite: &BindingRewrite) -> String {
+    // Indexing a vector through a raw dereference requires an explicit borrow.
+    let base = &rewrite.base_name;
+    if rewrite.base_path.steps.contains(&BaseStep::Deref) {
+        let borrow = if rewrite.ptr_mut { "&mut " } else { "&" };
+        format!("({borrow}({base}))")
+    } else {
+        format!("({base})")
+    }
+}
+
 fn pointer_value_expr(rewrite: &BindingRewrite) -> Expr {
+    if rewrite.representation == BindingRepresentation::NativeIndex {
+        let method = if rewrite.ptr_mut {
+            "as_mut_ptr"
+        } else {
+            "as_ptr"
+        };
+        return utils::expr!(
+            "{}[({}) as usize..].{}()",
+            native_sequence(rewrite),
+            rewrite.index_name,
+            method
+        );
+    }
     if rewrite.nullable {
         let null_fn = if rewrite.ptr_mut {
             "std::ptr::null_mut()"
@@ -3553,7 +3609,10 @@ fn introduced_materialized_local_hir_id(
 }
 
 fn representation_uses_index_rewrite(representation: &BindingRepresentation) -> bool {
-    matches!(representation, BindingRepresentation::IndexOnly)
+    matches!(
+        representation,
+        BindingRepresentation::IndexOnly | BindingRepresentation::NativeIndex
+    )
 }
 
 fn rewrite_uses_index_rewrite(rewrite: &BindingRewrite) -> bool {
@@ -3657,13 +3716,22 @@ impl ArrayLocalIndexRewriteVisitor<'_, '_> {
             })
             .collect();
         let rewrite = self.plan.by_hir_id.get(&hir_id)?;
-        if !rewrite_uses_index_rewrite(rewrite) || !rewrite.nullable {
+        if !rewrite_uses_index_rewrite(rewrite)
+            || (!rewrite.nullable && rewrite.representation != BindingRepresentation::NativeIndex)
+        {
             return None;
         }
         // fold innermost offset first; additive folding is order-independent.
         let mut index = idx_read_expr(rewrite);
         for (name, arg) in rewritten.iter().rev() {
             index = pprust::expr_to_string(&relative_index_expr(&index, name, arg));
+        }
+        if rewrite.representation == BindingRepresentation::NativeIndex {
+            return Some(utils::expr!(
+                "{}[({}) as usize]",
+                native_sequence(rewrite),
+                index
+            ));
         }
         let base_offset = base_offset_expr_for_index(rewrite, &index);
         let ptr = utils::expr!("{} as {}", base_offset, rewrite.ptr_ty);
@@ -4202,8 +4270,16 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
             && let Some(rewrite) = self.plan.by_hir_id.get(&hir_id)
             && rewrite_uses_index_rewrite(rewrite)
         {
-            let ptr = pointer_expr_for_index(rewrite);
-            *expr = utils::expr!("*({})", pprust::expr_to_string(&ptr));
+            *expr = if rewrite.representation == BindingRepresentation::NativeIndex {
+                utils::expr!(
+                    "{}[({}) as usize]",
+                    native_sequence(rewrite),
+                    rewrite.index_name
+                )
+            } else {
+                let ptr = pointer_expr_for_index(rewrite);
+                utils::expr!("*({})", pprust::expr_to_string(&ptr))
+            };
             self.changed = true;
             return;
         }
