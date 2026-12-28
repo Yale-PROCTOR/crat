@@ -14,5 +14,6 @@ pub mod example;
 pub mod macro_finder;
 pub mod mapper;
 pub mod mir;
+pub mod restricted_types;
 pub mod unsafe_finder;
 pub mod void_finder;
