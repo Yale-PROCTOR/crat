@@ -9,12 +9,22 @@ enum Place {
     Field(StructFieldSlot),
 }
 
+fn row_element(ty: ty::Ty<'_>) -> Option<ty::Ty<'_>> {
+    let ty::RawPtr(row, Mutability::Mut) = ty.kind() else { return None };
+    let ty::RawPtr(elem, Mutability::Mut) = row.kind() else { return None };
+    elem.is_numeric().then_some(*elem)
+}
+
 fn place(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<Place> {
-    if let Some(slot) = hir_struct_field_slot(tcx, e) {
-        Some(Place::Field(slot))
+    let ty = tcx.typeck(e.hir_id.owner).expr_ty(e);
+    if array_pointer(tcx, ty) {
+        if let Some(slot) = hir_struct_field_slot(tcx, e) {
+            return Some(Place::Field(slot));
+        }
     } else {
-        hir_unwrapped_local_id(e).map(Place::Local)
+        row_element(ty)?;
     }
+    hir_unwrapped_local_id(e).map(Place::Local)
 }
 
 // Fields are promoted for the whole type, but realloc must also read and
@@ -69,7 +79,8 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
         if let hir::StmtKind::Let(local) = stmt.kind
             && let hir::PatKind::Binding(_, id, _, _) = local.pat.kind
             && let Some(init) = local.init
-            && array_pointer(self.tcx, self.tcx.typeck(id.owner).node_type(id))
+            && let ty = self.tcx.typeck(id.owner).node_type(id)
+            && (array_pointer(self.tcx, ty) || row_element(ty).is_some())
         {
             self.arrays
                 .entry(Place::Local(id))
@@ -83,9 +94,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         let tcx = self.tcx;
         match expr.kind {
-            hir::ExprKind::Assign(lhs, rhs, _)
-                if array_pointer(tcx, tcx.typeck(lhs.hir_id.owner).expr_ty(lhs)) =>
-            {
+            hir::ExprKind::Assign(lhs, rhs, _) => {
                 if let Some(target) = place(tcx, lhs) {
                     let array = self.arrays.entry(target).or_default();
                     if let Some(call) = reallocation(tcx, lhs, rhs) {
@@ -130,9 +139,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
                 }
             }
             hir::ExprKind::Path(..) | hir::ExprKind::Field(..) => {
-                if array_pointer(tcx, tcx.typeck(expr.hir_id.owner).expr_ty(expr))
-                    && let Some(target) = place(tcx, expr)
-                {
+                if let Some(target) = place(tcx, expr) {
                     self.arrays
                         .entry(target)
                         .or_default()
@@ -149,6 +156,8 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
 #[derive(Default)]
 pub(super) struct ResizedArrays {
     pub(super) fields: FxHashMap<StructFieldSlot, PtrKind>,
+    pub(super) tables: FxHashMap<HirId, String>,
+    pub(super) rows: FxHashSet<HirId>,
     pub(super) assignments: FxHashMap<HirId, PtrKind>,
 }
 
@@ -180,6 +189,18 @@ pub(super) fn reallocation(
     } else {
         call
     };
+    if let hir::ExprKind::Call(_, [ptr, _, size]) = call.kind
+        && hir_call_matches_foreign_name(tcx, call, "reallocarray")
+        && same_place(lhs, ptr)
+        && let hir::ExprKind::Call(f, []) = size.kind
+    {
+        let typeck = tcx.typeck(lhs.hir_id.owner);
+        let ty::FnDef(did, args) = typeck.expr_ty(f).kind() else { return None };
+        let ty::RawPtr(elem, _) = typeck.expr_ty(lhs).kind() else { return None };
+        return (tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *did)
+            && args.type_at(0) == *elem)
+            .then_some(call.hir_id);
+    }
     let hir::ExprKind::Call(_, [ptr, bytes]) = call.kind else { return None };
     (hir_call_matches_foreign_name(tcx, call, "realloc")
         && same_place(lhs, ptr)
@@ -197,6 +218,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         for_each_hir_fn_body(tcx, |body, _| collector.visit_body(body));
         for (&place, array) in &collector.arrays {
             if let Place::Local(id) = place
+                && row_element(tcx.typeck(id.owner).node_type(id)).is_none()
                 && self.effective_ptr_kind(id) == Some(PtrKind::Raw(true))
                 && self.local_array_cursor(id, array).is_some()
             {
@@ -242,6 +264,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     continue;
                 }
                 _ => {}
+            }
+            if let Place::Local(id) = owner
+                && let Some(elem) = row_element(tcx.typeck(id.owner).node_type(id))
+            {
+                self.infer_row_ownership(id, array, elem);
+                continue;
             }
             let mut sources = Vec::new();
             let mut kind = PtrKind::BoxedSlice;
@@ -310,6 +338,91 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.resized_arrays.assignments.insert(id, kind);
             }
         }
+    }
+
+    // The table and each initialized row have independent owners. Empty
+    // boxes stand for unused slots only if neither level escapes or tests
+    // for null. Record the projections before changing any pointer kinds.
+    fn infer_row_ownership(
+        &mut self,
+        table: HirId,
+        array: &Array<'tcx>,
+        elem: ty::Ty<'tcx>,
+    ) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let [init] = array.initializers.as_slice() else { return None };
+        if !hir_is_null_like_ptr_arg(tcx, init) || super::super::epoch_split::captured(tcx, table) {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut allocations = Vec::new();
+        let mut calls = FxHashSet::default();
+        for &path in &array.uses {
+            let mut use_expr = parent_expr(tcx, path)?;
+            if let E::Cast(..) = use_expr.kind {
+                use_expr = parent_expr(tcx, use_expr.hir_id)?;
+            }
+            if array
+                .resizes
+                .iter()
+                .any(|&(assign, call)| [assign, call].contains(&use_expr.hir_id))
+                || hir_call_matches_foreign_name(tcx, use_expr, "free")
+            {
+                continue;
+            }
+            let E::MethodCall(method, base, [_], _) = use_expr.kind else { return None };
+            if base.hir_id != path || !matches!(method.ident.as_str(), "offset" | "add") {
+                return None;
+            }
+            let row = parent_expr(tcx, use_expr.hir_id)?;
+            let E::Unary(hir::UnOp::Deref, _) = row.kind else { return None };
+            rows.push(row.hir_id);
+            let usage = parent_expr(tcx, row.hir_id)?;
+            if let E::Assign(lhs, rhs, _) = usage.kind
+                && lhs.hir_id == row.hir_id
+                && allocation(tcx, rhs)
+            {
+                allocations.push(usage.hir_id);
+                continue;
+            }
+            if let E::Cast(..) = usage.kind
+                && hir_call_matches_foreign_name(tcx, parent_expr(tcx, usage.hir_id)?, "free")
+            {
+                continue;
+            }
+            if matches!(usage.kind, E::MethodCall(m, ..) if m.ident.as_str() == "is_null")
+                || !self.array_use(row.hir_id, None)
+            {
+                return None;
+            }
+            // Two arguments in the same call may select the same row.
+            for (id, node) in tcx.hir_parent_iter(row.hir_id) {
+                if let hir::Node::Expr(e) = node
+                    && matches!(e.kind, E::Call(..) | E::MethodCall(..))
+                    && !calls.insert(id)
+                {
+                    return None;
+                }
+            }
+        }
+        if allocations.is_empty() {
+            return None;
+        }
+        self.raw_bridge_bindings.remove(&table);
+        self.set_ownership_binding(
+            table,
+            PtrKind::BoxedSlice,
+            DecisionReason::OwningArrayBoxedSlice,
+        );
+        self.resized_arrays.tables.insert(table, self.ty_name(elem));
+        self.resized_arrays.rows.extend(rows);
+        for id in array.resizes.iter().map(|&(id, _)| id).chain(allocations) {
+            self.resized_arrays
+                .assignments
+                .insert(id, PtrKind::BoxedSlice);
+        }
+        Some(())
     }
 
     // Taking the box mutates the record. Follow direct forwarding through
@@ -383,7 +496,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                             .and_then(|sig| sig.input_decs.get(i).copied().flatten())
                             .is_some_and(is_borrow_like_decision);
                     }
-                    if hir_call_matches_foreign_name(tcx, expr, "realloc") {
+                    if hir_call_matches_foreign_name(tcx, expr, "realloc")
+                        || hir_call_matches_foreign_name(tcx, expr, "reallocarray")
+                    {
                         return owner.is_some_and(|a| {
                             a.resizes.iter().any(|&(_, call)| call == expr.hir_id)
                         });
@@ -471,14 +586,24 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return Some(allocation);
         }
         let ExprKind::Call(_, args) = &rhs.kind else { return None };
-        let [_, bytes] = &args[..] else { return None };
-        let bytes = pprust::expr_to_string(bytes);
         let dst = pprust::expr_to_string(lhs);
-        let len = format!(
-            "({bytes}) / ::std::mem::size_of::<{}>()",
-            self.ty_name(elem)
-        );
-        let default = pprust::expr_to_string(&self.default_value_expr(elem));
+        let len = match &args[..] {
+            [_, count, _] => pprust::expr_to_string(count),
+            [_, bytes] => format!(
+                "({}) / ::std::mem::size_of::<{}>()",
+                pprust::expr_to_string(bytes),
+                self.ty_name(elem)
+            ),
+            _ => return None,
+        };
+        let resize = if elem.is_raw_ptr() {
+            "resize_with(__crat_count, Box::default)".to_owned()
+        } else {
+            format!(
+                "resize(__crat_count, {})",
+                pprust::expr_to_string(&self.default_value_expr(elem))
+            )
+        };
         let (take, result) = if kind.is_optional() {
             (
                 format!("({dst}).take().unwrap_or_default()"),
@@ -491,7 +616,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             )
         };
         Some(utils::expr!(
-            "{{ let __crat_count = {len}; let mut __crat_data = {take}.into_vec(); __crat_data.resize(__crat_count, {default}); {result} }}"
+            "{{ let __crat_count = {len}; let mut __crat_data = {take}.into_vec(); __crat_data.{resize}; {result} }}"
         ))
     }
 

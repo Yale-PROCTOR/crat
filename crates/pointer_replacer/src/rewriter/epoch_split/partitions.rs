@@ -1,5 +1,4 @@
-//! Recover the backing storage of local byte buffer tables. Keep dynamic
-//! indexing and let the regular pointer pass borrow each selected row.
+//! Split one allocation into disjoint halves while retaining dynamic indexing.
 use rustc_ast::Stmt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{self as hir, ExprKind as E, HirId, def::Res};
@@ -11,7 +10,7 @@ use super::{binding as local, captured, parent};
 #[derive(Default)]
 pub(super) struct Partitions {
     pub(super) statements: FxHashMap<HirId, Stmt>,
-    pub(super) arguments: FxHashMap<HirId, (Option<String>, &'static str)>,
+    pub(super) arguments: FxHashMap<HirId, &'static str>,
 }
 
 fn literal(e: &hir::Expr<'_>, n: u128) -> bool {
@@ -73,34 +72,21 @@ impl Partitions {
         let hir::StmtKind::Semi(cleanup) = block.stmts.last()?.kind else { return None };
         let [arg] = foreign(tcx, cleanup, "free")? else { return None };
         let arg = uncast(arg);
-        let table = match arg.kind {
-            E::Index(t, index, _) if literal(index, 0) => local(t)?,
-            _ => local(arg)?,
-        };
+        let E::Index(t, _, _) = arg.kind else { return None };
+        let table = local(t)?;
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(table) else { return None };
         let start = block.stmts.iter().position(
             |s| matches!(s.kind, hir::StmtKind::Let(decl) if decl.hir_id == stmt.hir_id),
         )? + 1;
         let name = tcx.hir_name(table);
         let typeck = tcx.typeck(table.owner);
-        let ptr = match typeck.node_type(table).kind() {
-            ty::Array(ptr, len) if len.try_to_target_usize(tcx) == Some(2) => *ptr,
-            ty::RawPtr(ptr, hir::Mutability::Mut) if local(arg) == Some(table) => *ptr,
-            _ => return None,
-        };
+        let ty::Array(ptr, len) = typeck.node_type(table).kind() else { return None };
         let ty::RawPtr(elem, hir::Mutability::Mut) = ptr.kind() else { return None };
-        if ![tcx.types.i8, tcx.types.u8].contains(elem) || captured(tcx, table) {
+        if len.try_to_target_usize(tcx) != Some(2)
+            || ![tcx.types.i8, tcx.types.u8].contains(elem)
+            || captured(tcx, table)
+        {
             return None;
-        }
-        if super::is_null_init(stmt.init?) {
-            self.rows(tcx, table, ptr, *elem, arg.hir_id)?;
-            self.statements.insert(
-                stmt.hir_id,
-                utils::stmt!("let mut {name}: Box<[Box<[{elem}]>]> = Box::default();"),
-            );
-            self.statements
-                .insert(cleanup.hir_id, utils::stmt!("::std::mem::drop({name});"));
-            return Some(());
         }
 
         // Two halves of a single allocation. Match the same width in
@@ -153,10 +139,7 @@ impl Partitions {
             {
                 return None;
             }
-            arguments.push((
-                index.hir_id,
-                (None, argument(tcx, index.hir_id, &mut calls)?),
-            ));
+            arguments.push((index.hir_id, argument(tcx, index.hir_id, &mut calls)?));
         }
         let mut names = super::existing_names(tcx, tcx.hir_body_owned_by(table.owner.def_id));
         let owner = super::fresh_name("__crat_storage", &mut names);
@@ -175,107 +158,6 @@ impl Partitions {
             .insert(cleanup.hir_id, utils::stmt!("::std::mem::drop({owner});"));
         self.arguments.extend(arguments);
         remove.insert(stmt.hir_id);
-        Some(())
-    }
-
-    // Alternatively, one self-resizing table holds individually allocated
-    // rows. Empty boxes stand for uninitialized or released slots.
-    fn rows<'tcx>(
-        &mut self,
-        tcx: TyCtxt<'tcx>,
-        table: HirId,
-        ptr: ty::Ty<'tcx>,
-        elem: ty::Ty<'tcx>,
-        cleanup: HirId,
-    ) -> Option<()> {
-        let paths = path_uses(tcx, Res::Local(table));
-        let name = tcx.hir_name(table);
-        let typeck = tcx.typeck(table.owner);
-        let resize = paths.iter().find_map(|&id| {
-            let e = parent(tcx, id)?;
-            matches!(e.kind, E::Assign(lhs, _, _) if lhs.hir_id == id).then_some(e)
-        })?;
-        let E::Assign(lhs, rhs, _) = resize.kind else { return None };
-        let [old, count, bytes] = foreign(tcx, rhs, "reallocarray")? else { return None };
-        let E::Call(f, []) = bytes.kind else { return None };
-        let ty::FnDef(did, args) = typeck.expr_ty(f).kind() else { return None };
-        if local(uncast(old)) != Some(table)
-            || !tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *did)
-            || args.type_at(0) != ptr
-        {
-            return None;
-        }
-        let n = tcx.hir_name(local(count)?);
-        let mut statements = Vec::new();
-        let mut arguments = Vec::new();
-        let mut calls = FxHashSet::default();
-        let mut allocated = false;
-        for path in paths {
-            if [lhs.hir_id, uncast(old).hir_id, cleanup].contains(&path) {
-                continue;
-            }
-            let offset = parent(tcx, path)?;
-            let E::MethodCall(m, receiver, [i], _) = offset.kind else { return None };
-            let index = local(uncast(i))?;
-            let row = parent(tcx, offset.hir_id)?;
-            if receiver.hir_id != path
-                || !matches!(m.ident.as_str(), "add" | "offset")
-                || typeck.node_type(index) != tcx.types.usize
-                || !matches!(row.kind, E::Unary(hir::UnOp::Deref, _))
-                || row.span.hi() > tcx.hir_span(cleanup).lo()
-            {
-                return None;
-            }
-            let base = format!("{name}[{}]", tcx.hir_name(index));
-            let usage = parent(tcx, row.hir_id)?;
-            if let E::Assign(dst, rhs, _) = usage.kind
-                && dst.hir_id == row.hir_id
-            {
-                let [size] = foreign(tcx, rhs, "malloc")? else { return None };
-                let E::Path(hir::QPath::Resolved(_, p)) = uncast(size).kind else { return None };
-                let [seg] = p.segments else { return None };
-                let size = seg.ident;
-                statements.push((
-                    usage.hir_id,
-                    utils::stmt!("{base} = ::std::iter::repeat_n(0{elem}, {size} as usize).collect::<Vec<_>>().into_boxed_slice();"),
-                ));
-                allocated = true;
-            } else if let E::Cast(..) = usage.kind {
-                let call = parent(tcx, usage.hir_id)?;
-                let [_] = foreign(tcx, call, "free")? else { return None };
-                statements.push((
-                    call.hir_id,
-                    utils::stmt!("::std::mem::drop(::std::mem::take(&mut {base}));"),
-                ));
-            } else {
-                arguments.push((
-                    row.hir_id,
-                    (
-                        Some(format!("{base}[..]")),
-                        argument(tcx, row.hir_id, &mut calls)?,
-                    ),
-                ));
-            }
-        }
-        if !allocated {
-            return None;
-        }
-        for id in statements.iter().map(|(id, _)| *id).chain([resize.hir_id]) {
-            let hir::Node::Stmt(stmt) = tcx.parent_hir_node(id) else { return None };
-            if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
-                return None;
-            }
-        }
-        self.statements.insert(
-            resize.hir_id,
-            utils::stmt!(
-                "{name} = {{ let mut {name} = ::std::mem::take(&mut {name}).into_vec();
-                        {name}.resize_with({n}, Box::default);
-                        {name}.into_boxed_slice() }};"
-            ),
-        );
-        self.statements.extend(statements);
-        self.arguments.extend(arguments);
         Some(())
     }
 }

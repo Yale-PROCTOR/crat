@@ -4338,6 +4338,21 @@ unsafe fn example() -> u32 {
     assert!(s.contains("size_of::<u32>()"), "{s}");
     assert_eq!(s.matches("new_size()").count(), 2, "{s}");
     assert!(!s.contains("= realloc("), "{s}");
+
+    let counted = code
+        .replace(
+            "fn realloc(ptr: *mut c_void, n: usize)",
+            "fn reallocarray(ptr: *mut c_void, n: usize, width: usize)",
+        )
+        .replace(
+            "realloc(p as *mut c_void, new_size())",
+            "reallocarray(p as *mut c_void, new_size(), core::mem::size_of::<u32>())",
+        );
+    let (s, _) = rewrite_with_config(&counted, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("let __crat_count = new_size();"), "{s}");
+    assert_eq!(s.matches("new_size()").count(), 2, "{s}");
+    assert!(!s.contains("= reallocarray("), "{s}");
 }
 
 #[test]
@@ -7830,6 +7845,36 @@ unsafe fn read() -> u8 {
             "scan: &[u8]",
         ],
         &["*const u8", ".offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn mutable_caller_reborrows_suffix_from_shared_scanner() {
+    run_test(
+        r#"
+unsafe fn scan(input: *const u8) -> *mut u8 {
+    let mut found = input.offset(0);
+    let mut p = found;
+    while *p != 0 {
+        if *p == 32 { found = p; }
+        p = p.offset(1);
+    }
+    found as *mut u8
+}
+unsafe fn edit(input: *mut u8, n: usize) {
+    let mut tail = scan(input);
+    if *tail == 0 { tail = input; }
+    *tail.add(n) = 0;
+}
+unsafe fn read(input: *const u8) -> u8 { *scan(input) }
+"#,
+        &[
+            "fn scan<'a>",
+            "-> &'a [u8]",
+            "input.split_at_mut(input.len() -",
+            "tail: &mut [u8]",
+        ],
+        &["from_raw_parts", "as *mut", ".offset("],
     );
 }
 
@@ -13042,6 +13087,29 @@ pub unsafe fn write_offset(p: *mut i32, a: isize, b: isize) {
 }
 
 #[test]
+fn cursor_offset_can_borrow_the_cursor_before_projection() {
+    run_test(
+        r#"
+extern "C" { fn length(s: *mut u8) -> usize; }
+unsafe fn trim(mut s: *mut u8) -> *mut u8 {
+    let mut first = s;
+    let last = s.offset(length(s) as isize - 1);
+    while first < last && *first == 32 {
+        first = first.add(1);
+    }
+    *s.add(last.offset_from(first) as usize) = 0;
+    s
+}
+"#,
+        &[
+            "let __crat_offset_",
+            ".as_shared().offset_by(__crat_offset_",
+        ],
+        &["offset_by((length("],
+    );
+}
+
+#[test]
 fn test_mut_cursor_multi_offset_call_reborrows_once() {
     run_test(
         r#"
@@ -16149,7 +16217,7 @@ unsafe fn example(n: usize, mut i: bool) -> i8 {
 }
 
 #[test]
-fn test_epoch_split_growing_table_of_byte_rows() {
+fn growing_table_owns_individually_allocated_rows() {
     let source = r#"
 use core::ffi::c_void;
 extern "C" {
@@ -16184,21 +16252,76 @@ unsafe fn example(n: usize, size: usize) -> u8 {
 "#;
     let config = Config::default();
     let (s, changed) = rewrite_epoch_split_with_config(source, &config);
-    assert!(changed, "{s}");
+    assert!(!changed, "{s}");
     run_test(
-        &s,
-        &["Box<[Box<[u8]>]>", ".resize_with("],
-        &["from_raw_parts", "free(*pages", ".offset("],
+        source,
+        &[
+            "Box<[Box<[u8]>]>",
+            ".resize_with(",
+            "drop(::std::mem::take(&mut pages[",
+        ],
+        &[
+            "from_raw_parts",
+            "free(*pages",
+            ".offset(",
+            "reallocarray(pages",
+            "malloc(size)",
+        ],
     );
     for code in [
         source.replace("size_of::<*mut u8>()", "size_of::<u8>()"),
         source.replace("reallocarray(pages as", "reallocarray(0 as"),
         source.replace("fill(*pages", "let p = *pages.add(i); fill(*pages"),
+        source.replace(
+            "fill(*pages",
+            "if (*pages.add(i)).is_null() { break; } fill(*pages",
+        ),
         source.replace("malloc(size) as *mut u8", "0 as *mut u8"),
     ] {
-        let (s, changed) = rewrite_epoch_split_with_config(&code, &config);
-        assert!(!changed, "{s}");
+        run_test(
+            &code,
+            &["reallocarray(", "free("],
+            &["Box<[Box<", "resize_with("],
+        );
     }
+}
+
+#[test]
+fn row_table_preserves_typed_slots_across_resizes() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, bytes: usize) -> *mut c_void;
+    fn reallocarray(p: *mut c_void, count: usize, size: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+unsafe fn sample(n: usize, i: usize) -> u32 {
+    let mut rows: *mut *mut u32 = std::ptr::null_mut();
+    rows = reallocarray(rows as *mut c_void, n + 1, core::mem::size_of::<*mut u32>()) as *mut *mut u32;
+    *rows.add(n) = calloc(i + 1, core::mem::size_of::<u32>()) as *mut u32;
+    *(*rows.add(n)).add(i) = 42;
+    rows = realloc(rows as *mut c_void, (n + 2) * core::mem::size_of::<*mut u32>()) as *mut *mut u32;
+    let value = *(*rows.add(n)).add(i);
+    free(*rows.add(n) as *mut c_void);
+    free(rows as *mut c_void);
+    value
+}
+"#,
+        &[
+            "Box<[Box<[u32]>]>",
+            "let __crat_count = n + 1;",
+            "drop(rows)",
+        ],
+        &[
+            "from_raw_parts",
+            ".add(",
+            "realloc(rows",
+            "reallocarray(rows",
+            "calloc(i",
+        ],
+    );
 }
 
 #[test]
@@ -16217,7 +16340,10 @@ unsafe fn length(s: &mut Data, n: isize) -> isize {
     end.offset_from(start) + 1
 }
 "#;
-    let config = Config::default();
+    let config = Config {
+        skip_reused_locals: true,
+        ..Config::default()
+    };
     let (split, changed) = rewrite_epoch_split_with_config(code, &config);
     assert!(changed, "{split}");
     let (indexed, changed) = rewrite_array_local_provenance_with_config(&split, &config);
@@ -16271,8 +16397,7 @@ pub unsafe extern "C" fn f(mut a: *mut i8) -> *mut i8 {
 #[test]
 fn test_epoch_split_sequential_bases() {
     // two unrelated bases through one scratch local -> two epoch lets.
-    run_epoch_split_test(
-        r#"
+    let source = r#"
 pub unsafe extern "C" fn f(mut a: *mut i8, mut b: *mut i8) -> *mut i8 {
     let mut x: *mut i8 = 0 as *mut i8;
     x = a;
@@ -16280,7 +16405,14 @@ pub unsafe extern "C" fn f(mut a: *mut i8, mut b: *mut i8) -> *mut i8 {
     x = b;
     return x;
 }
-        "#,
+        "#;
+    let config = Config {
+        skip_reused_locals: true,
+        ..Config::default()
+    };
+    assert!(!rewrite_epoch_split_with_config(source, &config).1);
+    run_epoch_split_test(
+        source,
         &[
             "let mut x_0: *mut i8 = a",
             "let mut x_1: *mut i8 = b",
@@ -17227,7 +17359,12 @@ unsafe fn f(mut x: Pair, mut y: Pair) {
     ] {
         run_epoch_split_test(&other, &["src: *const Pair", "update(&mut x, &mut x)"], &[]);
     }
-    let mut config = Config::default();
+    let mut config = Config {
+        skip_in_place: true,
+        ..Config::default()
+    };
+    assert!(!rewrite_epoch_split_with_config(src, &config).1);
+    config.skip_in_place = false;
     config.c_exposed_fns.insert("update".to_owned());
     assert!(!rewrite_epoch_split_with_config(src, &config).1);
 }

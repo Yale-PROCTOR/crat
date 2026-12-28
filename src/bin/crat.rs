@@ -135,6 +135,16 @@ struct Args {
     pointer_skip_preprocessing: bool,
     #[arg(
         long,
+        help = "Keep reused pointer locals intact during pointer-epoch-split"
+    )]
+    pointer_skip_reused_locals: bool,
+    #[arg(
+        long,
+        help = "Keep separate input and output parameters for in-place record updates"
+    )]
+    pointer_skip_in_place: bool,
+    #[arg(
+        long,
         help = "Skip Andersen analysis and the pointer preprocessing rewrites that require it"
     )]
     pointer_skip_andersen: bool,
@@ -317,6 +327,8 @@ fn main() {
     config.inplace |= args.inplace;
     config.pointer.verbose |= args.pointer_verbose;
     config.pointer.skip_andersen |= args.pointer_skip_andersen;
+    config.pointer.skip_reused_locals |= args.pointer_skip_reused_locals;
+    config.pointer.skip_in_place |= args.pointer_skip_in_place;
     if let Some(solver) = args.pointer_solver {
         config.pointer.solver = solver;
     }
@@ -1047,9 +1059,11 @@ mod tests {
     }
 
     #[test]
-    fn pointer_skip_andersen_is_opt_in() {
+    fn pointer_skips_are_opt_in() {
         let defaults = Args::try_parse_from(["crat", "--pass", "pointer", "input"]).unwrap();
         assert!(!defaults.pointer_skip_andersen);
+        assert!(!defaults.pointer_skip_reused_locals);
+        assert!(!defaults.pointer_skip_in_place);
 
         let args = Args::try_parse_from([
             "crat",
@@ -1057,10 +1071,14 @@ mod tests {
             "pointer",
             "--pointer-skip-preprocessing",
             "--pointer-skip-andersen",
+            "--pointer-skip-reused-locals",
+            "--pointer-skip-in-place",
             "input",
         ])
         .unwrap();
         assert!(args.pointer_skip_andersen);
+        assert!(args.pointer_skip_reused_locals);
+        assert!(args.pointer_skip_in_place);
         assert!(args.pointer_skip_preprocessing);
     }
 

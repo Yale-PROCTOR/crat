@@ -87,6 +87,10 @@ pub struct Config {
     pub verbose: bool,
     #[serde(default)]
     pub skip_andersen: bool,
+    #[serde(default)]
+    pub skip_reused_locals: bool,
+    #[serde(default)]
+    pub skip_in_place: bool,
     /// The solver of the ownership analysis: CaDiCaL (the default) or z3.
     #[serde(default)]
     pub solver: crate::analyses::ownership::whole_program::OwnershipSolver,

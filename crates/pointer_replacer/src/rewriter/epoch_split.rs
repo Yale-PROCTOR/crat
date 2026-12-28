@@ -593,10 +593,11 @@ impl<'tcx> Visitor<'tcx> for BaseChangeScanner<'_, 'tcx> {
 // ── driver + finalization + name generation ───────────────────────────────────
 
 // entry point: analyze every body in the crate and build the split plan.
-fn analyze(tcx: TyCtxt<'_>) -> PointerEpochSplitPlan {
+fn analyze(tcx: TyCtxt<'_>, skip_reused_locals: bool) -> PointerEpochSplitPlan {
     let mut plan = PointerEpochSplitPlan::default();
     let mut driver = Driver {
         tcx,
+        skip_reused_locals,
         plan: &mut plan,
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut driver);
@@ -604,6 +605,7 @@ fn analyze(tcx: TyCtxt<'_>) -> PointerEpochSplitPlan {
 }
 
 struct Driver<'a, 'tcx> {
+    skip_reused_locals: bool,
     tcx: TyCtxt<'tcx>,
     plan: &'a mut PointerEpochSplitPlan,
 }
@@ -623,12 +625,17 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
     }
 
     fn visit_body(&mut self, body: &hir::Body<'tcx>) {
-        analyze_body(self.tcx, body, self.plan);
+        analyze_body(self.tcx, body, self.plan, self.skip_reused_locals);
         intravisit::walk_body(self, body);
     }
 }
 
-fn analyze_body<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>, plan: &mut PointerEpochSplitPlan) {
+fn analyze_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &hir::Body<'tcx>,
+    plan: &mut PointerEpochSplitPlan,
+    skip_reused_locals: bool,
+) {
     let candidates = collect_candidates(tcx, body);
     if candidates.is_empty() {
         return;
@@ -641,7 +648,7 @@ fn analyze_body<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>, plan: &mut Poin
     }
     let mut state = FnState::new(tcx, candidates);
     state.analyze_expr(body.value, EpochEnv::default());
-    finalize(tcx, body, &mut state, plan);
+    finalize(tcx, body, &mut state, plan, skip_reused_locals);
 }
 
 // commit accepted locals into `plan`, allocating fresh names for their epochs.
@@ -650,6 +657,7 @@ fn finalize<'tcx>(
     body: &hir::Body<'tcx>,
     state: &mut FnState<'tcx>,
     plan: &mut PointerEpochSplitPlan,
+    skip_reused_locals: bool,
 ) {
     let mut existing = existing_names(tcx, body);
 
@@ -691,9 +699,13 @@ fn finalize<'tcx>(
     }
     let should_split = |local: &HirId| {
         !state.rejected.contains(local)
-            && epoch_count
-                .get(local)
-                .is_some_and(|&count| count >= 2 || positions.contains(local))
+            && epoch_count.get(local).is_some_and(|&count| {
+                if count == 1 {
+                    positions.contains(local)
+                } else {
+                    !skip_reused_locals
+                }
+            })
     };
 
     // stable order: name epochs by allocation order so suffixes are deterministic.
@@ -843,8 +855,8 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
         if let Some(partition) = id.and_then(|id| self.plan.disjoint.calls.remove(id)) {
             partition.apply(expr);
         }
-        if let Some((base, method)) = id.and_then(|id| self.plan.partitions.arguments.remove(id)) {
-            let base = base.unwrap_or_else(|| pprust::expr_to_string(expr));
+        if let Some(method) = id.and_then(|id| self.plan.partitions.arguments.remove(id)) {
+            let base = pprust::expr_to_string(expr);
             *expr = utils::expr!("({base}).{method}()");
         }
         if let Some(publish) = id.and_then(|id| self.plan.end_slots.publish.get(id)) {
@@ -916,8 +928,10 @@ pub fn rewrite_epoch_split(config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
-    let mut plan = analyze(tcx);
-    in_place::collect(tcx, config, &mut plan);
+    let mut plan = analyze(tcx, config.skip_reused_locals);
+    if !config.skip_in_place {
+        in_place::collect(tcx, config, &mut plan);
+    }
     plan.disjoint = disjoint::plan(tcx, config);
     block_loop::collect(config, tcx, &mut plan.disjoint);
     let changed = !plan.partitions.statements.is_empty()

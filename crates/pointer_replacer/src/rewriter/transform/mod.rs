@@ -76,6 +76,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     endpoint_offsets: FxHashSet<HirId>,
+    suffix_inputs: FxHashMap<LocalDefId, usize>,
     nested_borrows: nested_borrows::NestedBorrows,
     recursive_links: recursive_links::RecursiveLinks,
     output_arrays: output_arrays::OutputArrays,
@@ -757,6 +758,11 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
         {
+            if let Some(elem) = self.resized_arrays.tables.get(&id) {
+                local.ty = Some(P(utils::ty!("Box<[Box<[{elem}]>]>")));
+                local.kind = LocalKind::Init(P(utils::expr!("Box::default()")));
+                return;
+            }
             if self.nested_borrows.loads.contains(&id) {
                 local.ty = None;
                 return;
@@ -1839,6 +1845,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             ExprKind::Unary(UnOp::Deref, e) => {
                 let hir_expr = self.ast_to_hir.get_expr(expr.id, self.tcx).unwrap();
+                if self.resized_arrays.rows.contains(&hir_expr.hir_id) {
+                    let ExprKind::MethodCall(call) = &unwrap_paren(e).kind else { unreachable!() };
+                    *expr = utils::expr!(
+                        "{}[({}) as usize]",
+                        pprust::expr_to_string(&call.receiver),
+                        pprust::expr_to_string(&call.args[0])
+                    );
+                    return;
+                }
                 if self.output_arrays.deref(hir_expr).is_some() {
                     if let Some(id) = hir_direct_raw_deref_local_id(hir_expr)
                         && self
@@ -2316,6 +2331,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             Some(&mut diagnostics),
         );
         let mut suffix_bindings = FxHashMap::default();
+        let mut suffix_inputs = FxHashMap::default();
         loop {
             let mut changed = false;
             for (&did, plan) in &lifetime_plans.functions {
@@ -2329,6 +2345,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 };
                 let sig = sig_decs.data.get_mut(&did).unwrap();
                 let before = sig.output_dec;
+                suffix_inputs.insert(did, index);
                 sig.set_input_dec(index, Some(PtrKind::Slice(m)));
                 sig.input_lifetimes[index] = plan.output_lifetime;
                 sig.set_output_dec(Some(PtrKind::Slice(m && before.unwrap().is_mut())));
@@ -2835,6 +2852,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             byte_pointers: FxHashMap::default(),
             endpoint_offsets: FxHashSet::default(),
+            suffix_inputs,
             nested_borrows: nested_borrows::NestedBorrows::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             output_arrays: output_arrays::OutputArrays::default(),
@@ -4225,7 +4243,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return None;
         }
         if let hir::ExprKind::Call(_, [arg]) = hir_expr.kind
-            && self.output_arrays.deref(hir_unwrap_casts(arg)).is_some()
+            && (self.output_arrays.deref(hir_unwrap_casts(arg)).is_some()
+                || self
+                    .resized_arrays
+                    .rows
+                    .contains(&hir_unwrap_casts(arg).hir_id))
             && hir_call_matches_foreign_name(self.tcx, hir_expr, "free")
         {
             return Some(utils::expr!(
@@ -6553,7 +6575,24 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     *ptr = self.plain_slice_from_expr(&base, m, lhs_inner_ty, source_inner_ty);
                     return PtrKind::Slice(m);
                 }
-                (PtrCtx::Rhs(PtrKind::Slice(m)) | PtrCtx::Deref(m), PtrKind::Slice(_)) => {
+                (PtrCtx::Rhs(PtrKind::Slice(m)) | PtrCtx::Deref(m), PtrKind::Slice(source_mut)) => {
+                    // A read-only scanner can return a suffix that a mutable caller
+                    // writes through. End the shared borrow before taking that suffix
+                    // from the original input. Only duplicate a simple binding.
+                    if m && !source_mut
+                        && pe.projs.is_empty()
+                        && lhs_inner_ty == rhs_inner_ty
+                        && let hir::ExprKind::Call(_, args) = pe.hir_base.kind
+                        && let Some(did) = hir_called_local_fn(self.tcx, pe.hir_base)
+                        && let Some(&index) = self.suffix_inputs.get(&did)
+                        && let Some(id) = hir_unwrapped_local_id(&args[index])
+                        && self.effective_ptr_kind(id) == Some(PtrKind::Slice(true))
+                    {
+                        let name = self.tcx.hir_name(id);
+                        let call = pprust::expr_to_string(pe.base);
+                        *ptr = utils::expr!("{name}.split_at_mut({name}.len() - ({call}).len()).1");
+                        return PtrKind::Slice(true);
+                    }
                     let base = self.projected_expr(&pe, m, false);
                     // can be used for deref, so type must be specified
                     *ptr = self.plain_slice_from_slice(&base, &pe, m, lhs_inner_ty, rhs_inner_ty);
@@ -6929,6 +6968,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     fn ptr_source_kind(&self, pe: &PtrExpr<'_, 'tcx>) -> Option<PtrKind> {
         if let PtrExprBaseKind::Path(Res::Local(hir_id)) = pe.base_kind {
             return self.effective_ptr_kind(hir_id);
+        }
+        if self.resized_arrays.rows.contains(&pe.hir_base.hir_id) {
+            return Some(PtrKind::BoxedSlice);
         }
         if let Some(kind) = self.output_arrays.deref(pe.hir_base) {
             return Some(kind);
@@ -9493,7 +9535,24 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                             );
                         }
                     } else if is_mut_cursor_base {
-                        if m {
+                        if let Some(id) = hir_unwrapped_local_id(pe.hir_base)
+                            && let Some(index) = self.ast_to_hir.get_expr(offset.id, self.tcx)
+                            && hir_local_ids_in_expr(index).contains(&id)
+                            && matches!(e.kind, ExprKind::Path(..))
+                        {
+                            // Evaluating the offset may need the cursor mutably.
+                            // Compute it before reborrowing the cursor for the view.
+                            let mut names =
+                                [self.tcx.hir_name(id).to_string()].into_iter().collect();
+                            let temp = super::epoch_split::fresh_name("__crat_offset", &mut names);
+                            let borrow = if m { "as_deref_mut" } else { "as_shared" };
+                            e = utils::expr!(
+                                "{{ let {temp} = ({}) as isize; ({}).{borrow}().offset_by({temp}) }}",
+                                pprust::expr_to_string(offset),
+                                pprust::expr_to_string(&e),
+                            );
+                            owns_cursor = true;
+                        } else if m {
                             if owns_cursor {
                                 e = utils::expr!(
                                     "({}).offset_by(({}) as isize)",
