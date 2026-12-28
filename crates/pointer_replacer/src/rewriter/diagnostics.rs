@@ -172,6 +172,7 @@ pub enum DecisionReason {
     AstRewriteUnsupportedScalarBoxAllocator,
     AstRewriteRawRhsLocal,
     RawPointerWrite,
+    RawPointerDrop,
     RawAlignmentCheck,
     ActiveBorrowOverlap,
     LocalAssignmentWhileBorrowed,
@@ -281,6 +282,7 @@ impl DecisionReason {
             }
             Self::AstRewriteRawRhsLocal => "ast_rewrite_raw_rhs_local",
             Self::RawPointerWrite => "raw_pointer_write",
+            Self::RawPointerDrop => "raw_pointer_drop",
             Self::RawAlignmentCheck => "raw_alignment_check",
             Self::ActiveBorrowOverlap => "active_borrow_overlap",
             Self::LocalAssignmentWhileBorrowed => "local_assignment_while_borrowed",

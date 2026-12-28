@@ -45,6 +45,7 @@ use crate::{
 };
 
 mod array_views;
+mod boxed_init;
 mod byte_buffers;
 mod byte_slice_arrays;
 mod callbacks;
@@ -70,6 +71,8 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     borrowed_raw_params: FxHashMap<HirId, BorrowedRawParamInfo>,
     raw_bridge_bindings: FxHashMap<HirId, RawBridgeInfo>,
     raw_scalar_bridge_fields: FxHashSet<StructFieldSlot>,
+    raw_storage: FxHashMap<HirId, DecisionReason>,
+    boxed_init: FxHashMap<HirId, boxed_init::Action>,
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     endpoint_offsets: FxHashSet<HirId>,
@@ -673,6 +676,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn flat_map_stmt(&mut self, s: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if !self.boxed_init.is_empty()
+            && let Some(id) = self.ast_to_hir.local_map.get(&s.id)
+            && let Some(action) = self.boxed_init.remove(id)
+        {
+            return self.rewrite_boxed_init(action, s).into_iter().collect();
+        }
         if let StmtKind::Semi(call) = &s.kind
             && let Some(id) = self.ast_to_hir.local_map.get(&call.id)
             && let Some(exec) = self.byte_slice_arrays.executions.remove(id)
@@ -812,13 +821,6 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             }
             let original_lhs_kind = lhs_kind;
             let mut fallback_events = Vec::new();
-            if is_borrow_like_decision(lhs_kind)
-                && let Some(reason) = raw_storage_method_reason(self.tcx, hir_id)
-            {
-                let raw = PtrKind::Raw(lhs_mutability.is_mut());
-                fallback_events.push((lhs_kind, raw, reason));
-                lhs_kind = raw;
-            }
             if !matches!(lhs_kind, PtrKind::Raw(_)) && self.search_result_address(hir_id) {
                 let raw = PtrKind::Raw(lhs_mutability.is_mut());
                 fallback_events.push((lhs_kind, raw, DecisionReason::SearchResultAddress));
@@ -2291,14 +2293,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         );
         let initial_sig_decs = sig_decs.clone();
         let tcx = rust_program.tcx;
+        let raw_storage = boxed_init::raw_storage(tcx);
         for (&did, sig) in &initial_sig_decs.data {
             if sig.signature_locked || fn_ptr_groups.fn_to_group.contains_key(&did) {
                 continue;
             }
             for (i, dec) in sig.input_decs.iter().enumerate() {
-                if dec.is_some_and(is_borrow_like_decision)
+                if dec.is_some_and(|k| !matches!(k, PtrKind::Raw(_)))
                     && let Some(id) = callee_input_param_binding(tcx, did, i)
-                    && let Some(reason) = raw_storage_method_reason(tcx, id)
+                    && let Some(&reason) = raw_storage.get(&id)
                     && force_signature_input_raw_for_binding(tcx, &mut sig_decs, id)
                 {
                     record_signature_input_event(&mut diagnostics, tcx, &sig_decs, did, i, reason);
@@ -2375,6 +2378,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             &forced_raw_bindings,
             DecisionReason::UnsupportedAllocatorRoot,
         );
+        for (&id, &reason) in &raw_storage {
+            if forced_raw_bindings.insert(id) {
+                record_binding_event(&mut diagnostics, tcx, &ptr_kinds, id, reason);
+            }
+        }
         normalize_forced_raw_bindings(rust_program.tcx, &mut ptr_kinds, &forced_raw_bindings);
         loop {
             normalize_owning_call_result_bindings(
@@ -2822,6 +2830,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             borrowed_raw_params,
             raw_bridge_bindings,
             raw_scalar_bridge_fields,
+            raw_storage,
+            boxed_init: FxHashMap::default(),
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             byte_pointers: FxHashMap::default(),
             endpoint_offsets: FxHashSet::default(),
@@ -2858,6 +2868,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
         }
         for &did in &rust_program.functions {
+            visitor.try_boxed_init(did, &config.c_exposed_fns);
             visitor.try_consuming_cleanup(did, &config.c_exposed_fns);
         }
         visitor.infer_byte_slice_arrays(rust_program, &config.c_exposed_fns);
@@ -4038,6 +4049,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             self.transform_return_rhs(rhs, hir_rhs, lhs_kind, lhs_inner_ty);
             return true;
         }
+        if self.raw_storage.contains_key(&lhs_hir_id) {
+            return false;
+        }
         let Some(current_info) = hir_raw_bridge_info(
             self.tcx,
             lhs_inner_ty,
@@ -4203,6 +4217,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         hir_expr: &'tcx hir::Expr<'tcx>,
         args: &[P<Expr>],
     ) -> Option<Expr> {
+        // Freeing uninitialized or explicitly dropped storage must not run a destructor.
+        if !self.raw_storage.is_empty()
+            && let Some(id) = boxed_init::freed_local(self.tcx, hir_expr)
+            && self.raw_storage.contains_key(&id)
+        {
+            return None;
+        }
         if let hir::ExprKind::Call(_, [arg]) = hir_expr.kind
             && self.output_arrays.deref(hir_unwrap_casts(arg)).is_some()
             && hir_call_matches_foreign_name(self.tcx, hir_expr, "free")
@@ -12094,27 +12115,6 @@ fn downgrade_foreign_mutable_local_struct_call_bindings<'tcx>(
         }
     }
     (changed, bindings)
-}
-
-// A reference requires aligned and initialized storage. Keep the raw pointer
-// where the caller is still checking alignment or initializing its pointee.
-fn raw_storage_method_reason(tcx: TyCtxt<'_>, hir_id: HirId) -> Option<DecisionReason> {
-    if !tcx.typeck(hir_id.owner).node_type(hir_id).is_raw_ptr() {
-        return None;
-    }
-    path_uses(tcx, Res::Local(hir_id)).iter().find_map(|&id| {
-        let hir::ExprKind::MethodCall(method, base, args, _) = parent_expr(tcx, id)?.kind else {
-            return None;
-        };
-        if base.hir_id != id {
-            return None;
-        }
-        match (method.ident.as_str(), args) {
-            ("write", [_]) => Some(DecisionReason::RawPointerWrite),
-            ("is_aligned", []) => Some(DecisionReason::RawAlignmentCheck),
-            _ => None,
-        }
-    })
 }
 
 fn is_borrow_like_decision(kind: PtrKind) -> bool {

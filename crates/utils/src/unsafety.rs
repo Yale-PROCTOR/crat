@@ -449,10 +449,15 @@ impl<'a, 'tcx, H: UnsafetyHandler> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tc
                     } else {
                         None
                     };
-                    if func_id.is_none_or(|func_id| {
-                        let name = self.tcx.item_name(func_id);
-                        name != rustc_span::sym::new_v1_formatted
-                    }) {
+                    // format_args! uses an internal unsafe constructor. A foreign
+                    // function with the same name is still a real operation.
+                    let format_args = func_id.is_some_and(|id| {
+                        !id.is_local()
+                            && self.tcx.item_name(id) == sym::new_v1_formatted
+                            && matches!(expr.ty.kind(), ty::Adt(adt, _)
+                                if self.tcx.is_lang_item(adt.did(), hir::LangItem::FormatArguments))
+                    });
+                    if !format_args {
                         self.requires_unsafe(expr.span, CallToUnsafeFunction(func_id));
                     }
                 } else if let &ty::FnDef(func_did, _) = fn_ty.kind() {

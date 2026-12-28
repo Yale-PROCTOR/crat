@@ -90,7 +90,7 @@ fn callers<'tcx>(
 }
 
 // path_uses does not traverse nested closure bodies.
-fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
+pub(super) fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
     tcx.typeck(id.owner)
         .closure_min_captures
         .items()

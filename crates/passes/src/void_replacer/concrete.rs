@@ -136,11 +136,26 @@ impl<'tcx> Gather<'_, 'tcx> {
         }
     }
 
-    fn call(&mut self, e: &Expr<'_>, callee: &Expr<'_>, args: &[Expr<'_>]) {
+    fn call(&mut self, e: &Expr<'_>) {
         let types = self.types;
         let tcx = self.tcx;
-        if let ty::FnDef(def, _) = types.expr_ty(callee).kind()
-            && let Some(f) = def.as_local()
+        let (def, args, first_arg) = match e.kind {
+            E::Call(callee, args) => {
+                let def = match types.expr_ty(callee).kind() {
+                    ty::FnDef(def, _) => Some(*def),
+                    _ => None,
+                };
+                (def, args, 0)
+            }
+            E::MethodCall(method, recv, args, _) => {
+                if void_ptr(tcx, types.expr_ty(recv)) && method.ident.name.as_str() != "is_null" {
+                    self.vars.blocked.insert(recv.hir_id);
+                }
+                (types.type_dependent_def_id(e.hir_id), args, 1)
+            }
+            _ => unreachable!(),
+        };
+        if let Some(f) = def.and_then(|def| def.as_local())
             && self.functions.contains(&f)
         {
             let body = tcx.hir_body_owned_by(f);
@@ -159,34 +174,32 @@ impl<'tcx> Gather<'_, 'tcx> {
             }
             connect(body.value.hir_id, e, sig.output());
         } else {
-            // Leave ABI boundaries unchanged. Keep casts only where a type
-            // actually flows into or out of rewritten storage.
-            let fixed = match types.expr_ty(callee).kind() {
-                ty::FnDef(def, _) => tcx
-                    .fn_sig(def)
-                    .instantiate_identity()
-                    .skip_binder()
-                    .inputs()
-                    .len(),
-                _ => 0,
-            };
+            // Preserve fixed ABI casts. For methods (including qualified
+            // calls) the receiver can fix a generic argument or result to
+            // a void pointer, so only cast at explicitly declared void slots.
+            let sig = def.map(|d| tcx.fn_sig(d).instantiate_identity().skip_binder());
+            let method = def.is_some_and(|d| tcx.def_kind(d) == DefKind::AssocFn);
             for (i, arg) in args.iter().enumerate() {
                 if let ty::RawPtr(elem, m) = types.expr_ty_adjusted(arg).kind()
                     && elem.is_c_void(tcx)
                 {
-                    // An untyped variadic word or an opaque callback gives no
-                    // evidence that the caller is allowed to borrow a pointee.
-                    if i >= fixed {
-                        self.vars.blocked.insert(arg.hir_id);
-                    } else {
+                    if let Some(declared) = sig.and_then(|s| s.inputs().get(first_arg + i).copied())
+                        && (!method || void_ptr(tcx, declared))
+                    {
                         self.vars.edits.insert(arg.hir_id, Edit::Erase(*m));
+                    } else {
+                        self.vars.blocked.insert(arg.hir_id);
                     }
                 }
             }
             if let ty::RawPtr(elem, m) = types.expr_ty(e).kind()
                 && elem.is_c_void(tcx)
             {
-                self.vars.edits.insert(e.hir_id, Edit::Cast(*m));
+                if method && sig.is_some_and(|s| !void_ptr(tcx, s.output())) {
+                    self.vars.blocked.insert(e.hir_id);
+                } else {
+                    self.vars.edits.insert(e.hir_id, Edit::Cast(*m));
+                }
             }
         }
     }
@@ -282,7 +295,7 @@ impl<'tcx> Visitor<'tcx> for Gather<'_, 'tcx> {
             E::Assign(lhs, rhs, _) | E::Binary(_, lhs, rhs) if erased(lhs) => {
                 self.flow(lhs.hir_id, rhs)
             }
-            E::Call(f, args) => self.call(e, f, args),
+            E::Call(..) | E::MethodCall(..) => self.call(e),
             E::Ret(Some(v)) => self.flow(self.result, v),
             E::Block(b, _) if erased(e) => {
                 if let Some(v) = b.expr {
@@ -300,12 +313,6 @@ impl<'tcx> Visitor<'tcx> for Gather<'_, 'tcx> {
             }
             E::AddrOf(_, _, x) | E::Unary(hir::UnOp::Deref, x) if erased(x) => {
                 self.vars.blocked.insert(x.hir_id);
-            }
-            E::MethodCall(method, recv, _, _)
-                if erased(recv) && method.ident.name.as_str() != "is_null" =>
-            {
-                self.vars.blocked.insert(recv.hir_id);
-                self.vars.blocked.insert(id);
             }
             _ if erased(e) => {
                 self.vars.blocked.insert(id);
@@ -417,6 +424,75 @@ mod tests {
         }
         "#;
         assert_eq!(check(code, &[]), code);
+    }
+
+    #[test]
+    fn method_argument_and_result_follow_the_receiver_type() {
+        let code = r#"
+        use std::ffi::c_void;
+        struct Slot<T = *mut c_void>(T);
+        impl<T: Copy> Slot<T> {
+            fn put(&mut self, key: usize, value: T) { self.0 = value; }
+            fn get(&self) -> T { self.0 }
+        }
+        fn store(slot: &mut Slot, p: *mut c_void) {
+            if !p.is_null() { slot.put(1, p); }
+        }
+        fn load(slot: &Slot) -> *mut c_void { slot.get() }
+        fn run(slot: &mut Slot, p: *mut i32) -> *mut i32 {
+            store(slot, p as *mut c_void);
+            load(slot) as *mut i32
+        }
+        "#;
+        assert_eq!(check(code, &[]), code);
+        let qualified = code
+            .replace("slot.put(1, p)", "Slot::put(slot, 1, p)")
+            .replace("slot.get()", "Slot::get(slot)");
+        assert_eq!(check(&qualified, &[]), qualified);
+    }
+
+    #[test]
+    fn method_constraints_are_specific_to_each_argument() {
+        let code = check(
+            r#"
+        use std::ffi::c_void;
+        struct Sink;
+        impl Sink {
+            fn send<T>(&self, first: *const c_void, second: T) {}
+        }
+        fn forward(s: &Sink, x: *mut c_void, y: *mut c_void) {
+            if !x.is_null() { s.send::<*mut c_void>(x, y); }
+        }
+        fn run(s: &Sink, x: *mut i32, y: *mut u8) {
+            forward(s, x as *mut c_void, y as *mut c_void);
+        }
+        "#,
+            &[],
+        );
+        assert!(
+            code.contains("fn forward(s: &Sink, x: *mut i32, y: *mut c_void)"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn external_pointer_constructor_still_allows_specialization() {
+        let code = check(
+            r#"
+        use std::ffi::c_void;
+        fn choose(take: bool, p: *mut c_void) -> *mut c_void {
+            if take { p } else { std::ptr::null_mut::<c_void>() }
+        }
+        fn run(take: bool, p: *mut i32) -> *mut i32 {
+            choose(take, p as *mut c_void) as *mut i32
+        }
+        "#,
+            &[],
+        );
+        assert!(
+            code.contains("fn choose(take: bool, p: *mut i32) -> *mut i32"),
+            "{code}"
+        );
     }
 
     #[test]

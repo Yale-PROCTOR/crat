@@ -1561,6 +1561,165 @@ unsafe fn find(p: *mut i32, mut count: usize) -> *mut i32 {
 }
 
 #[test]
+fn boxed_constructor_keeps_fallible_initialization_and_instantiated_borrows() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" { fn malloc(n: usize) -> *mut c_void; fn free(p: *mut c_void); }
+struct Items<T> { data: Vec<T> }
+unsafe fn make<T>(data: Option<Vec<T>>) -> *mut Items<T> {
+    let owner = malloc(std::mem::size_of::<Items<T>>()).cast::<Items<T>>();
+    if owner.is_null() { return owner; }
+    let Some(data) = data else {
+        free(owner.cast());
+        return std::ptr::null_mut();
+    };
+    owner.write(Items { data });
+    owner
+}
+unsafe fn release<T>(p: *mut Items<T>) {
+    p.drop_in_place();
+    free(p.cast());
+}
+unsafe fn size(p: *mut Items<i32>) -> usize { (*p).data.len() }
+unsafe fn run(data: Option<Vec<i32>>) -> usize {
+    let p = make(data);
+    if p.is_null() { return 0; }
+    let n = size(p as *mut Items<i32>);
+    release(p as *mut Items<i32>);
+    n
+}
+unsafe fn another(v: Vec<u8>) {
+    let p: *mut Items<u8> = make(Some(v));
+    if !p.is_null() { (*p).data.push(1); }
+}
+"#,
+        &[
+            "Option<Box<",
+            "Box::new(",
+            "return None",
+            "drop(p)",
+            ".push(1)",
+        ],
+        &[
+            ".drop_in_place()",
+            ".write(",
+            "free(owner",
+            "free(p.",
+            "malloc(std::",
+            "Box::from_raw",
+            "Box::into_raw",
+        ],
+    );
+}
+
+#[test]
+fn explicit_ptr_write_and_drop_in_place_share_a_box() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" { fn malloc(n: usize) -> *mut c_void; fn free(p: *mut c_void); }
+struct Owned(String);
+unsafe fn alloc(v: String) -> *mut Owned {
+    let p = malloc(std::mem::size_of::<Owned>()) as *mut Owned;
+    if p.is_null() { return std::ptr::null_mut(); }
+    (std::ptr::write(p, Owned(v)));
+    return p;
+}
+unsafe fn release(p: *mut Owned) {
+    std::ptr::drop_in_place(p);
+    free(p as *mut c_void);
+}
+unsafe fn run(v: String) {
+    let p = alloc(v);
+    if p.is_null() { return; }
+    release(p);
+}
+"#,
+        &["Box::new(", "drop(p)"],
+        &["drop_in_place", "ptr::write", "free(p as", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn externally_supplied_storage_is_never_dropped_through_a_borrow() {
+    run_test(
+        r#"
+extern "C" { fn free(p: *mut core::ffi::c_void); }
+struct Owned(Vec<u8>);
+unsafe fn release(p: *mut Owned) {
+    p.drop_in_place();
+    free(p.cast());
+}
+"#,
+        &["p: *mut", "p.drop_in_place()", "free(p.cast())"],
+        &["Box<", "Option<&mut"],
+    );
+}
+
+#[test]
+fn boxed_constructor_requires_exclusive_storage_and_known_callers() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" { fn malloc(n: usize) -> *mut c_void; fn free(p: *mut c_void); }
+struct Owned(String);
+unsafe fn make(v: String) -> *mut Owned {
+    let p = malloc(std::mem::size_of::<Owned>()).cast::<Owned>();
+    p.write(Owned(v));
+    p
+}
+unsafe fn release(p: *mut Owned) {
+    std::ptr::drop_in_place(p);
+    free(p as *mut c_void);
+}
+unsafe fn run(v: String) {
+    let p = make(v);
+    release(p);
+}
+"#;
+    for input in [
+        format!("{code} unsafe fn other(p: *mut Owned) {{ release(p); }}"),
+        format!("{code} unsafe fn leak(v: String) -> *mut Owned {{ make(v) }}"),
+        code.replace(".cast::<Owned>()", " as *mut Owned").replace(
+            "p.write",
+            "if v.is_empty() { free(p as *mut c_void); return std::ptr::null_mut(); }
+             let address = || p as usize; let _ = address(); p.write",
+        ),
+        code.replace(
+            "p.write",
+            "let address = || p as usize; let _ = address(); p.write",
+        ),
+        code.replace(
+            "release(p);",
+            "let address = || p as usize; let _ = address(); release(p);",
+        ),
+    ] {
+        run_test(
+            &input,
+            &["drop_in_place(p)", "free(p as", "p.write("],
+            &["Box::new(", "Box::from_raw"],
+        );
+    }
+}
+
+#[test]
+fn manually_dropped_storage_is_freed_without_a_second_drop() {
+    run_test(
+        r#"
+extern "C" { fn free(p: *mut std::ffi::c_void); }
+struct Owned(String);
+unsafe fn init_and_destroy(p: *mut Owned, v: String) {
+    p.write(Owned(v));
+    p.drop_in_place();
+    free(p as *mut std::ffi::c_void);
+}
+"#,
+        &["p.write(", "p.drop_in_place()", "free(p as"],
+        &["Box::from_raw", "Option<&mut"],
+    );
+}
+
+#[test]
 fn pointer_write_keeps_uninitialized_storage_raw() {
     run_test(
         r#"
