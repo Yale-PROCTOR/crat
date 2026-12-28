@@ -5529,6 +5529,25 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
 
         let e = unwrap_addr_of_deref(unwrap_cast_and_paren(ptr));
+        // A raw pointer's .cast() has the same role as an outer `as` cast.
+        // Retain the inferred destination in lhs_ty and borrow the source
+        // directly, before introducing a temporary with no type context.
+        let (e, hir_e, rhs_ty) = if matches!(
+            ctx,
+            PtrCtx::Rhs(PtrKind::OptRef(_) | PtrKind::Slice(_) | PtrKind::SliceCursor(_))
+        ) && let ExprKind::MethodCall(call) = &e.kind
+            && call.seg.ident.as_str() == "cast"
+            && let hir::ExprKind::MethodCall(_, receiver, [], _) = hir_e.kind
+            && typeck.expr_ty(receiver).is_raw_ptr()
+        {
+            (
+                unwrap_paren(&call.receiver),
+                receiver,
+                typeck.expr_ty(receiver),
+            )
+        } else {
+            (e, hir_e, rhs_ty)
+        };
         if let PtrCtx::Rhs(
             kind @ (PtrKind::OptRef(_) | PtrKind::Slice(_) | PtrKind::SliceCursor(_)),
         ) = ctx
@@ -8375,7 +8394,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         rhs_inner_ty: ty::Ty<'tcx>,
     ) -> Expr {
         let need_cast = lhs_inner_ty != rhs_inner_ty;
-        let cast_mut = if m && !m1 { " as *mut _" } else { "" };
+        let cast_mut = if !need_cast && m && !m1 {
+            " as *mut _"
+        } else {
+            ""
+        };
         // Keep the real extent when advancing a pointer into a borrowed view.
         if !need_cast
             && let ExprKind::MethodCall(call) = &e.kind
@@ -8611,7 +8634,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     ) -> Expr {
         self.raw_cursor.set(true);
         let need_cast = lhs_inner_ty != rhs_inner_ty;
-        let cast_mut = if m && !m1 { " as *mut _" } else { "" };
+        let cast_mut = if !need_cast && m && !m1 {
+            " as *mut _"
+        } else {
+            ""
+        };
         let cursor_ty = if m {
             "crate::slice_cursor::SliceCursorMut"
         } else {

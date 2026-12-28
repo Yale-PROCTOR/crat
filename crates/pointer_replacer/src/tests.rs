@@ -1159,6 +1159,40 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn cast_const_erased_pointer_to_mutable_slice_or_cursor() {
+    run_test(
+        r#"
+unsafe extern "C" fn fill(raw: *const core::ffi::c_void, i: usize) {
+    let values: *mut i32 = raw as *mut i32;
+    *values.add(i) = 1;
+}
+unsafe extern "C" fn fill_at(raw: *const core::ffi::c_void, i: isize) {
+    let values: *mut i32 = raw as *mut i32;
+    *values.offset(i) = 1;
+}
+"#,
+        &[
+            "std::slice::from_raw_parts_mut",
+            "SliceCursorMut::from_raw_parts_mut",
+        ],
+        &["as *mut _ as *mut _"],
+    );
+}
+
+#[test]
+fn cast_byte_string_pointer_borrows_the_literal() {
+    run_test(
+        r#"
+extern "C" { fn strlen(s: *const i8) -> usize; }
+unsafe fn length(s: *const i8) -> usize { strlen(s) }
+unsafe fn run() -> usize { length(b"abc\0".as_ptr().cast()) }
+"#,
+        &["s: &[i8]", "bytemuck::cast_slice"],
+        &["from_raw_parts", ".cast()"],
+    );
+}
+
+#[test]
 fn resolver_strings_forwarded_from_raw_storage_have_exact_extents() {
     run_test(
         r#"

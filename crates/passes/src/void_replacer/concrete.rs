@@ -144,10 +144,20 @@ impl<'tcx> Gather<'_, 'tcx> {
             && self.functions.contains(&f)
         {
             let body = tcx.hir_body_owned_by(f);
-            for (arg, param) in args.iter().zip(body.params) {
-                self.flow(param.pat.hir_id, arg);
+            let sig = tcx.fn_sig(f).instantiate_identity().skip_binder();
+            // A type parameter instantiated as a void pointer can be fixed by
+            // another argument. Only link pointers declared in the signature.
+            let mut connect = |id, value, declared| {
+                if void_ptr(tcx, declared) {
+                    self.flow(id, value);
+                } else if void_ptr(tcx, types.expr_ty(value)) {
+                    self.vars.blocked.insert(value.hir_id);
+                }
+            };
+            for ((arg, param), &ty) in args.iter().zip(body.params).zip(sig.inputs()) {
+                connect(param.pat.hir_id, arg, ty);
             }
-            self.flow(body.value.hir_id, e);
+            connect(body.value.hir_id, e, sig.output());
         } else {
             // Leave ABI boundaries unchanged. Keep casts only where a type
             // actually flows into or out of rewritten storage.
@@ -392,6 +402,23 @@ mod tests {
         );
         assert!(code.contains("observe(p: *const c_void)"), "{code}");
     }
+    #[test]
+    fn existing_generic_argument_and_result_keep_the_instantiated_pointer_type() {
+        let code = r#"
+        use std::ffi::c_void;
+        struct Slot<T = *mut c_void>(T);
+        fn put<T>(slot: &mut Slot<T>, value: T) { slot.0 = value; }
+        fn get<T: Copy>(slot: &Slot<T>) -> T { slot.0 }
+        fn store(slot: &mut Slot, p: *mut c_void) { put(slot, p); }
+        fn load(slot: &Slot) -> *mut c_void { get(slot) }
+        fn run(slot: &mut Slot, p: *mut i32) -> *mut i32 {
+            store(slot, p as *mut c_void);
+            load(slot) as *mut i32
+        }
+        "#;
+        assert_eq!(check(code, &[]), code);
+    }
+
     #[test]
     fn unknown_storage_and_untyped_arithmetic_are_not_reinterpreted() {
         let code = r#"

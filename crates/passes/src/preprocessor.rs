@@ -2170,9 +2170,24 @@ mod tests {
     }
 
     #[test]
+    fn search_read_only_array_by_key_first_comparator() {
+        let code = SEARCH
+            .replace("let mut rows", "let rows")
+            .replace("rows.as_mut_ptr()", "rows.as_ptr()")
+            .replace("result: *mut Row", "result: *const Row")
+            .replace("Cmp)) as *mut Row", "Cmp)) as *const Row");
+        run_test(
+            &code,
+            &["rows[..1].binary_search_by", "&rows[___idx] as *const _"],
+            &["bsearch(&key", "&mut rows"],
+        );
+    }
+
+    #[test]
     fn keep_opaque_or_reused_search_callbacks() {
         for (before, after) in [
             ("size_of::<Row>", "size_of::<i8>"),
+            ("rows.as_mut_ptr()", "rows.as_ptr()"),
             ("let result:", "let other = compare; let result:"),
             ("strcmp((*left)", "let alias = a; strcmp((*left)"),
             (

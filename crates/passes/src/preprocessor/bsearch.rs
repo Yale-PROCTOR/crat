@@ -25,14 +25,19 @@ fn search<'tcx>(
     let hir::Node::Expr(result) = tcx.parent_hir_node(call.hir_id) else { return None };
     let hir::ExprKind::Cast(..) = result.kind else { return None };
     let types = tcx.typeck(call.hir_id.owner);
-    let ty::RawPtr(element, Mutability::Mut) = types.expr_ty(result).kind() else { return None };
+    let ty::RawPtr(element, mutability) = types.expr_ty(result).kind() else { return None };
     let hir::ExprKind::AddrOf(_, _, key) = peel(key).kind else { return None };
     let hir::ExprKind::MethodCall(method, array, [], _) = peel(base).kind else { return None };
     local(key)?;
     local(array)?;
     let hir::ExprKind::Call(size_of, []) = size.kind else { return None };
     let ty::FnDef(def, generics) = types.expr_ty(size_of).kind() else { return None };
-    if method.ident.name.as_str() != "as_mut_ptr"
+    let accessor = if mutability.is_mut() {
+        "as_mut_ptr"
+    } else {
+        "as_ptr"
+    };
+    if method.ident.name.as_str() != accessor
         || !matches!(types.expr_ty(array).kind(), ty::Array(t, _) if t == element)
         || types.expr_ty(key) != *element
         || !tcx.is_diagnostic_item(sym::mem_size_of, *def)
@@ -100,12 +105,17 @@ pub(super) fn rewrite_call(expr: &Expr) -> Expr {
     let cmp = pprust::expr_to_string(unwrap_cast_and_paren(&some[0]));
     let key = pprust::expr_to_string(key);
     let array = pprust::expr_to_string(&base.receiver);
+    let (borrow, ptr) = if base.seg.ident.as_str() == "as_mut_ptr" {
+        ("&mut ", "*mut")
+    } else {
+        ("&", "*const")
+    };
     let n = pprust::expr_to_string(&args[2]);
     // C passes the key first. Rust asks how the candidate compares to the key.
     expr!(
         "if let Ok(___idx) = {array}[..{n}].binary_search_by(|___row|
             {cmp}(&{key}, ___row).cmp(&0).reverse()) {{
-            &mut {array}[___idx] as *mut _
-        }} else {{ 0 as *mut _ }}"
+            {borrow}{array}[___idx] as {ptr} _
+        }} else {{ 0 as {ptr} _ }}"
     )
 }
