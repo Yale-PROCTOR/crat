@@ -13,6 +13,10 @@ fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
         res.dependencies.xj_scanf.get(),
         res.code.contains("::xj_scanf::")
     );
+    assert_eq!(
+        res.dependencies.dns_lookup.get(),
+        res.code.contains("::dns_lookup::")
+    );
     let stripped = res
         .code
         .strip_prefix(FORMATTED_PREAMBLE.as_str())
@@ -826,6 +830,18 @@ fn format_os_error_as_a_nul_terminated_string() {
         }"#,
         &["from_raw_os_error(code)", "as_bytes_with_nul"],
         &["from_ptr", "strerror(code)"],
+    );
+}
+
+#[test]
+fn resolver_status_uses_gai_error_text_instead_of_errno() {
+    run_test(
+        r#"extern "C" { fn gai_strerror(code: i32) -> *const i8; }
+        unsafe fn print(code: i32) {
+            fprintf(stderr, b"%d %s\n\0" as *const u8 as *const i8, code, gai_strerror(code));
+        }"#,
+        &["::dns_lookup::LookupError::new(code)", "as_bytes_with_nul"],
+        &["from_ptr", "gai_strerror(code)", "from_raw_os_error"],
     );
 }
 

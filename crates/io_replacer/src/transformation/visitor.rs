@@ -494,13 +494,26 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
             && let [code] = args.as_slice()
             && let Some(HirLoc::Global(id)) = self.hir.bound_span_to_loc.get(&callee.span)
             && self.tcx.is_foreign_item(id.to_def_id())
-            && self.tcx.item_name(id.to_def_id()).as_str() == "strerror"
-        {
-            format!(
-                r#"::std::ffi::CString::new(::std::io::Error::from_raw_os_error({}).to_string()
-                    .split(" (os error ").next().unwrap()).unwrap().as_bytes_with_nul()"#,
-                pprust::expr_to_string(code)
+            && matches!(
+                self.tcx.item_name(id.to_def_id()).as_str(),
+                "strerror" | "gai_strerror"
             )
+        {
+            let code = pprust::expr_to_string(code);
+            let message = if self.tcx.item_name(id.to_def_id()).as_str() == "gai_strerror" {
+                self.dependencies.dns_lookup.set(true);
+                // Unix dns-lookup adds context to the native resolver message.
+                format!(
+                    r#"::dns_lookup::LookupError::new({code}).to_string()
+                    .trim_start_matches("failed to lookup address information: ")"#
+                )
+            } else {
+                format!(
+                    r#"::std::io::Error::from_raw_os_error({code}).to_string()
+                    .split(" (os error ").next().unwrap()"#
+                )
+            };
+            format!("::std::ffi::CString::new({message}).unwrap().as_bytes_with_nul()")
         } else {
             let (slice, ty) = self.byte_slice_from_as_ptr(e)?;
             if ty == self.tcx.types.i8 {

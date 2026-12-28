@@ -40,6 +40,7 @@ pub struct TransformationResult {
 #[derive(Debug, Default)]
 pub struct Dependencies {
     pub proctor_libc: Cell<bool>,
+    pub dns_lookup: Cell<bool>,
     pub tempfile: Cell<bool>,
     pub bytemuck: Cell<bool>,
     pub xj_scanf: Cell<bool>,

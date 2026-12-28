@@ -40,6 +40,17 @@ impl<'tcx> TransformVisitor<'tcx> {
         };
         calls.visit_crate(krate);
         let calls = calls.args;
+        // The address representation has to be known before deciding
+        // whether all operations on a socket can be translated together.
+        for (&id, &args) in &calls {
+            let hir::Node::Expr(call) = self.tcx.hir_node(id) else { continue };
+            if foreign_name(self.tcx, call).is_some_and(|s| s.as_str() == "getaddrinfo") {
+                let bytemuck = self.bytemuck;
+                if self.collect_address_list(call, args).is_none() {
+                    self.bytemuck = bytemuck;
+                }
+            }
+        }
         for (&id, &args) in &calls {
             let hir::Node::Expr(call) = self.tcx.hir_node(id) else { continue };
             let Some(name) = foreign_name(self.tcx, call) else { continue };
@@ -49,14 +60,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                 ..Default::default()
             };
             let open = match (name.as_str(), args) {
-                ("socket", [domain, kind, protocol]) => {
-                    let domain = pprust::expr_to_string(domain);
-                    let kind = pprust::expr_to_string(kind);
-                    let protocol = pprust::expr_to_string(protocol);
-                    expr!(
-                        "::socket2::Socket::new_raw(({domain}).into(), ({kind}).into(), Some(({protocol}).into())).ok()"
-                    )
-                }
+                ("socket", [_, _, _]) => None,
                 ("open", [path, flags]) => {
                     let Some(flags) = self.ast_to_hir.get_expr(unwrap_paren(flags).id, self.tcx)
                     else {
@@ -66,23 +70,23 @@ impl<'tcx> TransformVisitor<'tcx> {
                         continue;
                     }
                     let Some(bytes) = self.c_byte_slice(path) else { continue };
-                    expr!(
+                    Some(expr!(
                         "::std::fs::File::open(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
                             ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes())).ok()"
-                    )
+                    ))
                 }
                 ("open", [path, flags, mode]) => {
                     let Some(bytes) = self.c_byte_slice(path) else { continue };
                     let flags = pprust::expr_to_string(flags);
                     let mode = pprust::expr_to_string(mode);
                     edits.nix_fs = true;
-                    expr!(
+                    Some(expr!(
                         "::nix::fcntl::open(
                             ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap(),
                             ::nix::fcntl::OFlag::from_bits_retain({flags}),
                             ::nix::sys::stat::Mode::from_bits_truncate(({mode}) as _)
                         ).ok().map(::std::fs::File::from)"
-                    )
+                    ))
                 }
                 _ => continue,
             };
@@ -115,8 +119,39 @@ impl<'tcx> TransformVisitor<'tcx> {
             self.socket_returns.extend(edits.returns);
             self.unused_socket_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
-            self.replacements.insert(call.hir_id, open);
+            if let Some(open) = open {
+                self.replacements.insert(call.hir_id, open);
+            } else {
+                self.socket_constructors.insert(call.hir_id);
+            }
         }
+    }
+
+    // Read the arguments after visiting them, since they may refer to
+    // fields of a translated resolver entry.
+    pub(super) fn rewrite_socket_call(&self, expr: &mut Expr) -> bool {
+        let ExprKind::Call(callee, args) = &expr.kind else { return false };
+        let Some(id) = self.ast_to_hir.local_map.get(&expr.id) else { return false };
+        if self.socket_constructors.contains(id) {
+            let [domain, kind, protocol] = args.as_slice() else { unreachable!() };
+            *expr = expr!(
+                "::socket2::Socket::new_raw(({}).into(), ({}).into(), Some(({}).into())).ok()",
+                pprust::expr_to_string(domain),
+                pprust::expr_to_string(kind),
+                pprust::expr_to_string(protocol)
+            );
+        } else if let Some(address) = self.socket_addresses.get(id) {
+            // A descriptor that escapes still needs a native bind/connect.
+            // Keep the typed address alive for the duration of that call.
+            *expr = expr!(
+                "{{ let ___address = {address}; {}({}, ___address.as_ptr() as _, ___address.len() as _) }}",
+                pprust::expr_to_string(callee),
+                pprust::expr_to_string(&args[0])
+            );
+        } else {
+            return false;
+        }
+        true
     }
 
     fn descriptor_uses(
@@ -284,7 +319,13 @@ impl<'tcx> TransformVisitor<'tcx> {
                 ("setsockopt", [level, opt, val, len]) => {
                     self.socket_option(level, opt, val, len)?
                 }
-                ("bind", [addr, len]) => self.bind_address(addr, len)?,
+                ("bind", [addr, len]) => match self.socket_addresses.get(&call_id) {
+                    Some(address) => format!("bind(&{address})"),
+                    None => self.bind_address(addr, len)?,
+                },
+                ("connect", [_, _]) => {
+                    format!("connect(&{})", self.socket_addresses.get(&call_id)?)
+                }
                 ("getsockname", [addr, len]) => {
                     let (record, ty) = self.ipv4_record(addr, true)?;
                     let name = tcx.hir_name(record);
@@ -331,11 +372,14 @@ impl<'tcx> TransformVisitor<'tcx> {
                 _ => return None,
             };
             let check = parent_expr(tcx, call_id)?;
-            let test = if error_test(check, call_id)? {
-                "is_err"
+            let failed = if self.socket_addresses.contains_key(&call_id)
+                && error_test_zero(check, call_id)
+            {
+                matches!(check.kind, hir::ExprKind::Binary(op, ..) if op.node == hir::BinOpKind::Ne)
             } else {
-                "is_ok"
+                error_test(check, call_id)?
             };
+            let test = if failed { "is_err" } else { "is_ok" };
             edits
                 .replacements
                 .push((check.hir_id, expr!("{socket}.{operation}.{test}()")));

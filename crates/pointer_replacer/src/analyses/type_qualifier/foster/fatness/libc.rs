@@ -71,7 +71,7 @@ pub fn libc_call<'tcx>(
             mark_args_bottom(&args[1..2], local_decls, locals, struct_fields, database);
         }
         // first 2 ptr args are fat, no dest effect
-        "strncmp" | "strncasecmp" | "memcmp" | "setenv" | "rename" => {
+        "strncmp" | "strncasecmp" | "memcmp" | "setenv" | "rename" | "getaddrinfo" => {
             mark_args_bottom(
                 &args[..2.min(args.len())],
                 local_decls,

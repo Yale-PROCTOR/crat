@@ -1454,6 +1454,48 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         });
                     let Some(param_kind) = param_kind else { continue };
 
+                    // getaddrinfo distinguishes a null name/service from an
+                    // empty string (a one-byte slice containing a NUL).
+                    if i < 2
+                        && param_kind == PtrKind::Raw(false)
+                        && let hir::ExprKind::Path(_) = harg.kind
+                        && matches!(
+                            hir_path_source_kind(self.tcx, &self.ptr_kinds, harg),
+                            Some(PtrKind::Slice(_))
+                        )
+                        && hir_call_matches_foreign_name(self.tcx, hir_expr, "getaddrinfo")
+                    {
+                        let name = pprust::expr_to_string(arg);
+                        **arg = utils::expr!(
+                            "if ({name}).is_empty() {{ ::std::ptr::null() }} else {{ ({name}).as_ptr() }}"
+                        );
+                        continue;
+                    }
+
+                    // A raw C string forwarded to the resolver has an exact
+                    // extent, including its terminator. Preserve null as an
+                    // empty slice, distinct from an empty C string.
+                    if param_kind == PtrKind::Slice(false)
+                        && let ty::RawPtr(inner, _) = ty.kind()
+                        && *inner == self.tcx.types.i8
+                        && let hir::ExprKind::Path(_) = harg.kind
+                        && matches!(
+                            hir_path_source_kind(self.tcx, &self.ptr_kinds, harg),
+                            Some(PtrKind::Raw(_))
+                        )
+                        && let Some(callee) = hir_called_local_fn(self.tcx, hir_expr)
+                        && forwards_resolver_string(self.tcx, callee, i)
+                    {
+                        self.bytemuck.set(true);
+                        let name = pprust::expr_to_string(arg);
+                        **arg = utils::expr!(
+                            "if ({name}).is_null() {{ &[] }} else {{
+                                ::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({name}).to_bytes_with_nul())
+                            }}"
+                        );
+                        continue;
+                    }
+
                     // A native reference (including a method receiver)
                     // coerced to a raw argument already has a known extent.
                     if let PtrKind::Slice(m) = param_kind
@@ -13562,6 +13604,16 @@ fn hir_called_local_fn(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<LocalDef
     local_called_fn_def_id(tcx, expr)
 }
 
+fn forwards_resolver_string(tcx: TyCtxt<'_>, callee: LocalDefId, index: usize) -> bool {
+    let Some(binding) = callee_input_param_binding(tcx, callee, index) else { return false };
+    let uses = path_uses(tcx, Res::Local(binding));
+    let [id] = uses.as_slice() else { return false };
+    let Some(call) = parent_expr(tcx, *id) else { return false };
+    matches!(call.kind, hir::ExprKind::Call(_, [host, service, _, _])
+        if (*id == host.hir_id || *id == service.hir_id)
+            && hir_call_matches_foreign_name(tcx, call, "getaddrinfo"))
+}
+
 fn hir_is_borrow_only_foreign_buffer_arg(
     tcx: TyCtxt<'_>,
     expr: &hir::Expr<'_>,
@@ -15636,6 +15688,12 @@ fn collect_raw_local_assignment_bindings(
                     self.check_source(id, tail);
                 }
                 // Only shared borrows can point into a string literal.
+                hir::ExprKind::MethodCall(method, receiver, [], _)
+                    if method.ident.as_str() == "as_ptr"
+                        && matches!(receiver.kind, hir::ExprKind::Lit(_)) =>
+                {
+                    self.check_source(id, receiver);
+                }
                 hir::ExprKind::Lit(lit)
                     if kind.is_mut() && matches!(lit.node, LitKind::ByteStr(..)) =>
                 {

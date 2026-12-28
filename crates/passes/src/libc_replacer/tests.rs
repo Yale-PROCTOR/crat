@@ -2274,6 +2274,150 @@ pub unsafe fn run() {
     }
 }
 
+const ADDRESS_LIST: &str = r#"
+#[repr(C)]
+struct addrinfo {
+    ai_flags: i32, ai_family: i32, ai_socktype: i32, ai_protocol: i32,
+    ai_addrlen: u32, ai_addr: *mut u8, ai_next: *mut addrinfo,
+}
+extern "C" {
+    fn getaddrinfo(name: *const i8, service: *const i8, hints: *const addrinfo, out: *mut *mut addrinfo) -> i32;
+    fn freeaddrinfo(head: *mut addrinfo);
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+unsafe fn open_socket(hints: addrinfo, service: &[i8]) -> i32 {
+    let mut list: *mut addrinfo = std::ptr::null_mut();
+    let status = getaddrinfo(std::ptr::null(), service.as_ptr(), &hints, &mut list);
+    if status != 0 { return status; }
+    let mut item = list;
+    while !item.is_null() {
+        let fd = socket((*item).ai_family, (*item).ai_socktype, (*item).ai_protocol);
+        if fd != -1 {
+            if bind(fd, (*item).ai_addr, (*item).ai_addrlen) == 0 { break; }
+            close(fd);
+        }
+        item = (*item).ai_next;
+    }
+    freeaddrinfo(list);
+    item.is_null() as i32
+}
+"#;
+
+#[test]
+fn address_cursor_keeps_its_exhaustion_test_after_free() {
+    let res = run_test(
+        ADDRESS_LIST,
+        &[
+            "::dns_lookup::getaddrinfo",
+            "error_num()",
+            "Socket::new_raw",
+            ".bind(&::socket2::SockAddr::from(",
+            "drop(list.take())",
+            "item.is_none()",
+        ],
+        &["(*item)", "freeaddrinfo(list)", "from_ptr("],
+    );
+    assert!(res.dns_lookup && res.socket2);
+    assert_eq!(res.code.matches("::iter::Iterator::next").count(), 2);
+}
+
+#[test]
+fn address_lookup_preserves_nullable_slice_arguments_and_explicit_hints() {
+    let code = ADDRESS_LIST.replace(
+        "service.as_ptr()",
+        "if (service).is_empty() { std::ptr::null() } else { (service).as_ptr() }",
+    );
+    run_test(
+        &code,
+        &["::dns_lookup::getaddrinfo", "from_bytes_until_nul"],
+        &["freeaddrinfo(list)", "is_empty()"],
+    );
+    for unsupported in [
+        code.replace("&hints,", "std::ptr::null(),"),
+        code.replace("(service).is_empty()", "b\"\".is_empty()"),
+    ] {
+        run_test(&unsupported, &["freeaddrinfo(list)"], &["dns_lookup"]);
+    }
+}
+
+#[test]
+fn address_cursor_recognizes_only_the_pointer_pass_identity_conversion() {
+    let code = ADDRESS_LIST
+        .replace("bind(", "connect(")
+        .replace("ai_next: *mut addrinfo", "ai_next: Option<&'static mut addrinfo>")
+        .replace("let mut item = list;", "let mut item: *mut addrinfo = std::ptr::null_mut(); item = list;")
+        .replace("item = (*item).ai_next;", "item = (*item).ai_next.as_deref_mut().map_or(std::ptr::null_mut(), |node| node as *mut addrinfo);");
+    run_test(
+        &code,
+        &[
+            "while item.is_some()",
+            ".connect(&::socket2::SockAddr::from(",
+            "item.is_none()",
+        ],
+        &["as_deref_mut", "(*item)", "freeaddrinfo(list)"],
+    );
+    run_test(
+        &code.replace("node as *mut addrinfo", "std::ptr::null_mut()"),
+        &["as_deref_mut", "freeaddrinfo(list)"],
+        &["dns_lookup", "Socket::new_raw"],
+    );
+}
+
+#[test]
+fn native_connect_gets_a_live_address_and_preserves_cleanup_paths() {
+    let code = ADDRESS_LIST
+        .replace("bind(", "connect(")
+        .replace(
+            "if connect(fd, (*item).ai_addr, (*item).ai_addrlen) == 0",
+            "let rc = connect(fd, (*item).ai_addr, (*item).ai_addrlen); if rc == 0",
+        )
+        .replace(
+            "std::ptr::null(), service",
+            "b\"localhost\\0\".as_ptr() as _, service",
+        )
+        .replace(
+            "    freeaddrinfo(list);",
+            "    if item.is_null() { freeaddrinfo(list); return -1; }
+    freeaddrinfo(list);",
+        );
+    let res = run_test(
+        &code,
+        &[
+            "::dns_lookup::getaddrinfo",
+            "let ___address",
+            "___address.as_ptr()",
+            "___address.len()",
+        ],
+        &["(*item)", "freeaddrinfo(list)", "Socket::new_raw"],
+    );
+    assert!(res.dns_lookup && res.socket2);
+    assert_eq!(res.code.matches("drop(list.take())").count(), 2);
+}
+
+#[test]
+fn address_list_requires_one_read_only_forward_cursor() {
+    for stmt in [
+        "let _second = list;",
+        "item = list;",
+        "let _save = item;",
+        "let _next = (*item).ai_next;",
+        "(*item).ai_protocol = 0;",
+        "let _ptr = &raw mut (*item).ai_family;",
+        "let _len = (*item).ai_addrlen;",
+        "let _addr = (*item).ai_addr;",
+    ] {
+        let code = ADDRESS_LIST.replace("let fd =", &format!("{stmt} let fd ="));
+        let res = run_test(
+            &code,
+            &["freeaddrinfo(list)", "(*item).ai_next"],
+            &["dns_lookup", "Socket::new_raw"],
+        );
+        assert!(!res.dns_lookup && !res.socket2);
+    }
+}
+
 #[test]
 fn test_socket_listener_and_clients_change_ownership_together() {
     let server = r#"
@@ -2388,6 +2532,31 @@ pub unsafe fn write(mut out: Option<Box<[i8]>>, n: i64) -> i32 {
         ],
         &["sprintf(out."],
     );
+}
+
+#[test]
+fn memset_zeroes_nullable_fields_without_filling_arbitrary_bytes() {
+    let code = r#"
+#[repr(C)]
+struct Link<'a> { tag: i32, ptr: *mut u8, next: Option<&'a mut Link<'a>> }
+extern "C" { fn memset(p: *mut core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void; }
+unsafe fn clear(mut link: Link<'_>) {
+    memset(&raw mut link as *mut _, 0, std::mem::size_of::<Link>());
+}
+"#;
+    run_test(
+        code,
+        &["tag: 0", "ptr: ::std::ptr::null_mut()", "next: None"],
+        &["memset(&raw", "bytes_of_mut"],
+    );
+    for original in [
+        code.replace(", 0,", ", 1,"),
+        code.replace("size_of::<Link>", "size_of::<i32>"),
+        code.replace("Option<&'a mut Link<'a>>", "&'a mut Link<'a>"),
+        code.replace("memset(&raw", "let _ptr = memset(&raw"),
+    ] {
+        run_test(&original, &["memset(&raw"], &["next: None", "bytes_of_mut"]);
+    }
 }
 
 #[test]

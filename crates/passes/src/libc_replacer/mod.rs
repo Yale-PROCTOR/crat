@@ -23,6 +23,7 @@ use crate::libc_replacer::errno::ErrorCode;
 
 mod errno;
 mod mem_utils;
+mod resolver;
 mod socket;
 mod stdio_string;
 mod str_utils;
@@ -45,6 +46,7 @@ pub struct TransformationResult {
     pub rustix_features: Vec<&'static str>,
     pub fastrand: bool,
     pub socket2: bool,
+    pub dns_lookup: bool,
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -88,6 +90,10 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         uses: uses.locals,
         field_accesses: uses.fields,
         sockets: FxHashSet::default(),
+        socket_constructors: FxHashSet::default(),
+        address_lists: FxHashSet::default(),
+        address_cursors: FxHashSet::default(),
+        socket_addresses: FxHashMap::default(),
         files: FxHashSet::default(),
         file_params: FxHashSet::default(),
         socket_returns: FxHashSet::default(),
@@ -134,7 +140,8 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         nix_signal: visitor.nix_signal,
         rustix_features: visitor.rustix_features.into_iter().collect(),
         fastrand: visitor.fastrand,
-        socket2: !visitor.sockets.is_empty(),
+        socket2: !visitor.sockets.is_empty() || !visitor.socket_addresses.is_empty(),
+        dns_lookup: !visitor.address_lists.is_empty(),
     }
 }
 
@@ -144,6 +151,10 @@ struct TransformVisitor<'tcx> {
     uses: FxHashMap<HirId, Vec<HirId>>,
     field_accesses: Vec<&'tcx hir::Expr<'tcx>>,
     sockets: FxHashSet<HirId>,
+    socket_constructors: FxHashSet<HirId>,
+    address_lists: FxHashSet<HirId>,
+    address_cursors: FxHashSet<HirId>,
+    socket_addresses: FxHashMap<HirId, String>,
     files: FxHashSet<HirId>,
     file_params: FxHashSet<LocalDefId>,
     socket_returns: FxHashSet<LocalDefId>,
@@ -179,6 +190,12 @@ impl MutVisitor for TransformVisitor<'_> {
                 local.ty = Some(P(utils::ty!("&[::proctor_libc::Argument<'_>]")));
             } else if self.sockets.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::socket2::Socket>")));
+            } else if self.address_lists.contains(&binding) {
+                local.ty = Some(P(utils::ty!(
+                    "Option<::std::iter::Flatten<::dns_lookup::AddrInfoIter>>"
+                )));
+            } else if self.address_cursors.contains(&binding) {
+                local.ty = Some(P(utils::ty!("Option<::dns_lookup::AddrInfo>")));
             } else if self.files.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::std::fs::File>")));
             }
@@ -306,6 +323,9 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         mut_visit::walk_expr(self, expr);
+        if self.rewrite_socket_call(expr) {
+            return;
+        }
         if let Some(action) = self
             .ast_to_hir
             .local_map

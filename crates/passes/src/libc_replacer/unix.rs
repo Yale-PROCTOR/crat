@@ -365,13 +365,7 @@ impl TransformVisitor<'_> {
         else {
             return false;
         };
-        if let hir::ExprKind::Call(f, []) = e.kind
-            && let TyKind::FnDef(def, _) = self.tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
-        {
-            return self.tcx.crate_name(def.krate).as_str() == "core"
-                && matches!(self.tcx.item_name(*def).as_str(), "null_mut" | "null");
-        }
-        matches!(e.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
+        is_null_pointer(self.tcx, e)
     }
 
     pub(super) fn system_name(&mut self, args: &[P<Expr>]) -> Option<Expr> {
@@ -1004,4 +998,14 @@ impl TransformVisitor<'_> {
         };
         Some(expr!("({result}.map_or(-1i32, |_| 0i32))"))
     }
+}
+
+pub(super) fn is_null_pointer(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
+    if let hir::ExprKind::Call(f, []) = e.kind
+        && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
+    {
+        return tcx.crate_name(def.krate).as_str() == "core"
+            && matches!(tcx.item_name(*def).as_str(), "null_mut" | "null");
+    }
+    matches!(e.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
 }

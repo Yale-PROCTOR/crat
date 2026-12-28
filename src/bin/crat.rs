@@ -270,7 +270,20 @@ struct Config {
     analysis_output: Option<PathBuf>,
 }
 
-fn publish_stdio_dependencies(dir: &std::path::Path, proctor_libc: bool, xj_scanf: bool) {
+fn publish_library_dependencies(
+    dir: &std::path::Path,
+    proctor_libc: bool,
+    xj_scanf: bool,
+    dns_lookup: bool,
+) {
+    if dns_lookup {
+        utils::dependency::ensure_crates_io_dependency(
+            &dir.join("Cargo.toml"),
+            "dns-lookup",
+            "4.0.2",
+        )
+        .unwrap();
+    }
     if proctor_libc {
         utils::dependency::ensure_crates_io_dependency(
             &dir.join("Cargo.toml"),
@@ -599,7 +612,7 @@ fn main() {
                     libc_replacer::replace_libc_with_exports(tcx, &config.c_exposed_fns)
                 })
                 .unwrap();
-                publish_stdio_dependencies(&dir, res.proctor_libc, res.xj_scanf);
+                publish_library_dependencies(&dir, res.proctor_libc, res.xj_scanf, res.dns_lookup);
                 if res.nix || res.nix_fs || res.nix_signal {
                     let mut features = vec!["user"];
                     if res.nix_fs {
@@ -698,10 +711,11 @@ fn main() {
             }
             Pass::Io => {
                 let res = run_compiler_on_path(&file, io_replacer::replace_io).unwrap();
-                publish_stdio_dependencies(
+                publish_library_dependencies(
                     &dir,
                     res.dependencies.proctor_libc.get(),
                     res.dependencies.xj_scanf.get(),
+                    res.dependencies.dns_lookup.get(),
                 );
                 std::fs::write(&file, res.code).unwrap();
                 if res.dependencies.tempfile.get() {

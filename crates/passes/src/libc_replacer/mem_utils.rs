@@ -9,6 +9,53 @@ use rustc_middle::ty;
 use rustc_span::{Symbol, sym};
 use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
 
+// A zero fill only needs a valid zero value for each field. Unlike a
+// mutable byte view this also works for nullable links and padded records.
+fn zero_value<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, owner: LocalDefId) -> Option<String> {
+    Some(match ty.kind() {
+        ty::Int(_) | ty::Uint(_) => "0".into(),
+        ty::Float(_) => "0.0".into(),
+        ty::Bool => "false".into(),
+        ty::Char => "'\\0'".into(),
+        ty::RawPtr(inner, m) if inner.is_sized(tcx, ty::TypingEnv::post_analysis(tcx, owner)) => {
+            if m.is_mut() {
+                "::std::ptr::null_mut()"
+            } else {
+                "::std::ptr::null()"
+            }
+            .into()
+        }
+        ty::Adt(adt, args)
+            if utils::ir::is_option(adt.did(), tcx)
+                && matches!(args.type_at(0).kind(), ty::Ref(..) | ty::FnPtr(..)) =>
+        {
+            "None".into()
+        }
+        ty::Array(elem, _) => format!(
+            "::std::array::from_fn(|_| {})",
+            zero_value(tcx, *elem, owner)?
+        ),
+        ty::Adt(adt, args)
+            if adt.is_struct()
+                && adt.did().is_local()
+                && adt.non_enum_variant().ctor.is_none()
+                && !adt.has_dtor(tcx)
+                && matches!(tcx.def_kind(tcx.parent(adt.did())), DefKind::Mod) =>
+        {
+            let mut fields = String::new();
+            for field in adt.all_fields() {
+                if !field.vis.is_accessible_from(owner.to_def_id(), tcx) {
+                    return None;
+                }
+                let value = zero_value(tcx, field.ty(tcx, args), owner)?;
+                fields.push_str(&format!("{}: {value},", field.ident(tcx)));
+            }
+            format!("crate::{} {{ {fields} }}", tcx.def_path_str(adt.did()))
+        }
+        _ => return None,
+    })
+}
+
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn transform_pointer_copy(&mut self, call: &MethodCall) -> Option<Expr> {
         let [src, count] = call.args.as_slice() else { return None };
@@ -166,19 +213,27 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             && let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value)
             && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
             && self.size_matches_type(n, ty, value.hir_id.owner.def_id)
-            && self.bytemuck_derives.require_type(
+        {
+            if self.bytemuck_derives.require_type(
                 self.tcx,
                 &mut self.bytemuck_classifier,
                 ty,
                 BytemuckRequirement::Pod,
-            )
-        {
-            self.bytemuck = true;
-            return Some(utils::expr!(
-                "bytemuck::bytes_of_mut(&mut ({})).fill(({}) as u8)",
-                pprust::expr_to_string(pointee),
-                pprust::expr_to_string(c)
-            ));
+            ) {
+                self.bytemuck = true;
+                return Some(utils::expr!(
+                    "bytemuck::bytes_of_mut(&mut ({})).fill(({}) as u8)",
+                    pprust::expr_to_string(pointee),
+                    pprust::expr_to_string(c)
+                ));
+            }
+            let fill = self
+                .ast_to_hir
+                .get_expr(utils::ast::unwrap_paren(c).id, self.tcx)?;
+            if super::errno::eval_to_int(fill, self.tcx)? == 0 {
+                let init = zero_value(self.tcx, ty, value.hir_id.owner.def_id)?;
+                return Some(utils::expr!("{} = {init}", pprust::expr_to_string(pointee)));
+            }
         }
         let ptr = self.array_of_ptr_or_offset(s, true)?;
         if self.current_fn_has_raw_deref

@@ -1159,6 +1159,37 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn resolver_strings_forwarded_from_raw_storage_have_exact_extents() {
+    run_test(
+        r#"
+extern "C" {
+    fn config_string(index: i32) -> *mut i8;
+    fn getaddrinfo(host: *const i8, port: *const i8, hints: *const i32, out: *mut *mut i32) -> i32;
+}
+unsafe fn resolve(name: *const i8, service: *const i8) -> i32 {
+    let mut result = std::ptr::null_mut();
+    getaddrinfo(name, service, std::ptr::null(), &raw mut result)
+}
+pub unsafe fn run() -> i32 {
+    let mut name = config_string(0);
+    let mut service = config_string(1);
+    if name.is_null() { name = b"local\0".as_ptr() as *mut i8; }
+    if service.is_null() { service = b"8080\0".as_ptr() as *mut i8; }
+    resolve(name, service)
+}
+"#,
+        &[
+            "CStr::from_ptr(name)",
+            "CStr::from_ptr(service)",
+            "(name).is_empty()",
+            "(service).is_empty()",
+            "to_bytes_with_nul",
+        ],
+        &["2_000_000"],
+    );
+}
+
+#[test]
 fn native_reborrow_of_nullable_argument_in_tail_call() {
     run_test(
         r#"
