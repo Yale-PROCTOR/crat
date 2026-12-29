@@ -3,6 +3,65 @@
 //! Do not materialize a reference or index into the array at either position.
 use super::*;
 
+// A copy advanced only to measure its distance from the original can
+// count signed elements directly, even beyond the end of a borrowed view.
+pub(super) fn distance_only(tcx: TyCtxt<'_>, id: HirId, init: &hir::Expr<'_>) -> Option<()> {
+    use hir::ExprKind as E;
+    let origin = utils::hir::local_id(init)?;
+    let typeck = tcx.typeck(id.owner);
+    let ty::RawPtr(elem, _) = typeck.node_type(id).kind() else { return None };
+    if !elem.is_numeric()
+        || origin.owner != id.owner
+        || typeck.expr_ty(init) != typeck.node_type(id)
+    {
+        return None;
+    }
+    let mut measured = false;
+    for path in path_uses(tcx, Res::Local(id)) {
+        let parent = parent_expr(tcx, path)?;
+        match parent.kind {
+            E::Assign(lhs, rhs, _)
+                if lhs.hir_id == path
+                    && matches!(rhs.kind, E::MethodCall(m, p, [_], _)
+                    if m.ident.as_str() == "offset" && utils::hir::local_id(p) == Some(id)) => {}
+            E::MethodCall(m, p, [arg], _) if p.hir_id == path => match m.ident.as_str() {
+                "offset_from" if utils::hir::local_id(arg) == Some(origin) => measured = true,
+                "offset"
+                    if matches!(parent_expr(tcx, parent.hir_id)?.kind,
+                    E::Assign(lhs, _, _) if utils::hir::local_id(lhs) == Some(id)) => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    if !measured || byte_slice_arrays::captured(tcx, id) || byte_slice_arrays::captured(tcx, origin)
+    {
+        return None;
+    }
+    // The origin may have moved before entering the endpoint's block.
+    // Reject rebinding inside it and any escape of the pointer slot.
+    let (scope, _) = tcx
+        .hir_parent_iter(id)
+        .find(|(_, node)| matches!(node, hir::Node::Block(_)))?;
+    for path in path_uses(tcx, Res::Local(origin)) {
+        if path == init.hir_id {
+            continue;
+        }
+        match parent_expr(tcx, path)?.kind {
+            E::Assign(lhs, _, _)
+                if lhs.hir_id != path
+                    || !tcx.hir_parent_id_iter(path).any(|parent| parent == scope) => {}
+            E::MethodCall(..)
+                if typeck
+                    .expr_ty_adjusted(tcx.hir_expect_expr(path))
+                    .is_raw_ptr() => {}
+            E::Call(..) | E::Binary(..) | E::Unary(..) | E::Cast(..) | E::Ret(..) => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 impl<'tcx> TransformVisitor<'_, 'tcx> {
     pub(super) fn infer_comparison_endpoints(
         &mut self,

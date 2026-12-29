@@ -77,6 +77,10 @@ impl Sites<'_> {
                     edits = plan.clone();
                     self.stored_global(tcx, &mut edits, dst, reachable)
                 }
+                E::Assign(dst, _, _) if matches!(dst.kind, E::Index(..)) => {
+                    edits = plan.clone();
+                    self.stored_array(tcx, &mut edits, dst, reachable)
+                }
                 _ => continue,
             };
             if result.is_some() {
@@ -101,7 +105,61 @@ impl Sites<'_> {
         {
             return None;
         }
-        let mut uses = path_uses(tcx, path(dst)?).into_iter();
+        self.string_slots(tcx, plan, path_uses(tcx, path(dst)?), None, reachable)?;
+        plan.stored.globals.insert(def);
+        Some(())
+    }
+
+    // A local array of option strings can borrow argv for the whole scan.
+    // Only replace the element type when every use accesses one slot.
+    fn stored_array(
+        &self,
+        tcx: TyCtxt<'_>,
+        plan: &mut Plan,
+        dst: &hir::Expr<'_>,
+        reachable: &FxHashSet<LocalDefId>,
+    ) -> Option<()> {
+        let E::Index(base, _, _) = dst.kind else { return None };
+        let local = local_id(base)?;
+        let hir::Node::LetStmt(decl) = tcx.parent_hir_node(local) else { return None };
+        let E::Repeat(init, _) = decl.init?.kind else { return None };
+        let ty = tcx.typeck(local.owner).expr_ty(base);
+        let TyKind::Array(elem, n) = ty.kind() else { return None };
+        if plan.locals.contains_key(&decl.hir_id)
+            || !matches!(elem.kind(), TyKind::RawPtr(t, Mutability::Not) if *t == tcx.types.i8)
+            || !unix::is_null_pointer(tcx, peel(init))
+        {
+            return None;
+        }
+        let n = n.try_to_target_usize(tcx)?;
+        let slots = path_uses(tcx, Res::Local(local))
+            .into_iter()
+            .map(|id| {
+                let index = parent_expr(tcx, id)?;
+                matches!(index.kind, E::Index(a, _, _) if a.hir_id == id).then_some(index.hir_id)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.string_slots(tcx, plan, slots, Some(local), reachable)?;
+        plan.locals.insert(
+            decl.hir_id,
+            (utils::ty!("[&[i8]; {n}]"), expr!("[&[]; {n}]")),
+        );
+        Some(())
+    }
+
+    fn string_slots(
+        &self,
+        tcx: TyCtxt<'_>,
+        plan: &mut Plan,
+        slots: Vec<HirId>,
+        array: Option<HirId>,
+        reachable: &FxHashSet<LocalDefId>,
+    ) -> Option<()> {
+        let same_array = |e: &hir::Expr<'_>| {
+            matches!(e.kind, E::Index(a, _, _)
+            if array.is_some() && local_id(a) == array)
+        };
+        let mut uses = slots.into_iter();
         while let Some(id) = uses.next() {
             if !reachable.contains(&id.owner.def_id) {
                 return None;
@@ -110,10 +168,23 @@ impl Sites<'_> {
             let usage = use_of(tcx, id)?;
             match usage.kind {
                 E::Assign(lhs, value, _) if lhs.hir_id == id => {
-                    let view = self.stored_value(tcx, plan, peel(value))?;
+                    if same_array(value) {
+                        continue;
+                    }
+                    let view = if array.is_some()
+                        && let Some(view) = plan.views.get(&peel(value).hir_id)
+                    {
+                        expr!("{view}")
+                    } else {
+                        self.stored_value(tcx, plan, peel(value))?
+                    };
                     plan.edits.insert(value.hir_id, view);
                 }
+                E::Assign(lhs, value, _) if same_array(lhs) && value.hir_id == id => {}
                 E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null" => {
+                    if let E::Index(_, index, _) = tcx.hir_expect_expr(id).kind {
+                        errno::eval_to_int(index, tcx)?;
+                    }
                     if let Some((guard, ptr)) = self.raw_view(tcx, id) {
                         if uses.next()? != ptr {
                             return None;
@@ -143,7 +214,6 @@ impl Sites<'_> {
                 _ => return None,
             }
         }
-        plan.stored.globals.insert(def);
         Some(())
     }
 

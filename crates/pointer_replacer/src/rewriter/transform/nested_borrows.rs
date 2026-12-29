@@ -8,6 +8,7 @@ pub(super) struct NestedBorrows {
     pub(super) parameters: FxHashMap<(LocalDefId, usize), Ty>,
     pub(super) lifetimes: FxHashMap<LocalDefId, Vec<Symbol>>,
     pub(super) swaps: FxHashMap<LocalDefId, (Symbol, Symbol)>,
+    pub(super) deferred: FxHashSet<HirId>,
     pub(super) stores: FxHashMap<HirId, PtrKind>,
     pub(super) loads: FxHashSet<HirId>,
     pub(super) projections: FxHashMap<HirId, Expr>,
@@ -17,6 +18,7 @@ pub(super) struct NestedBorrows {
 struct Storage {
     slots: FxHashSet<HirId>,
     locals: FxHashSet<HirId>,
+    deferred: Vec<HirId>,
     loads: FxHashSet<HirId>,
     sources: FxHashSet<HirId>,
     stores: Vec<HirId>,
@@ -39,6 +41,18 @@ fn slot_arg(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<HirId> {
 fn init(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
     let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
     local.init
+}
+
+// A null initializer is dead if the first use assigns a stack address in
+// the declaration's block. Leave the borrow at its original assignment.
+fn first_assignment(tcx: TyCtxt<'_>, block: HirId, first: HirId) -> Option<&hir::Expr<'_>> {
+    let assign = parent_expr(tcx, first)?;
+    let hir::ExprKind::Assign(lhs, rhs, _) = assign.kind else { return None };
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(assign.hir_id) else { return None };
+    (lhs.hir_id == first
+        && tcx.parent_hir_id(stmt.hir_id) == block
+        && hir_addr_local(rhs).is_some())
+    .then_some(rhs)
 }
 
 fn slot_swap(tcx: TyCtxt<'_>, did: LocalDefId) -> Option<(HirId, HirId)> {
@@ -139,6 +153,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let mut pending = vec![first];
         let mut forwarding = Vec::new();
         let mut typ = None;
+        let mut roots = Vec::new();
+        let mut reborrowed = false;
         while let Some(id) = pending.pop() {
             if !group.slots.insert(id) {
                 continue;
@@ -172,16 +188,39 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     return None;
                 }
                 if group.locals.insert(local) {
-                    let init = init(tcx, local)?;
+                    let mut init = init(tcx, local)?;
+                    let block = tcx.hir_parent_id_iter(local).nth(2)?;
+                    let paths = path_uses(tcx, Res::Local(local));
+                    let mut paths = paths.as_slice();
                     if hir_is_null_like_ptr_arg(tcx, init) {
-                        group.nullable = true;
+                        if let [first, rest @ ..] = paths
+                            && let Some(rhs) = first_assignment(tcx, block, *first)
+                        {
+                            group.deferred.push(local);
+                            paths = rest;
+                            init = rhs;
+                        } else {
+                            group.nullable = true;
+                        }
                     } else if !matches!(hir_unwrap_casts(init).kind, hir::ExprKind::AddrOf(..)) {
                         return None;
                     }
-                    for path in path_uses(tcx, Res::Local(local)) {
+                    // Cover the entire loop or branch containing the last use.
+                    let last = *paths.last()?;
+                    let end = tcx
+                        .hir_parent_id_iter(last)
+                        .take_while(|&id| id != block)
+                        .last()
+                        .unwrap_or(last);
+                    roots.push((local, init, tcx.hir_span(end).hi()));
+                    for &path in paths {
                         let usage = parent_expr(tcx, path)?;
                         match usage.kind {
                             hir::ExprKind::AddrOf(..) => pending.push(slot_arg(tcx, usage)?),
+                            hir::ExprKind::Call(..) => {
+                                group.mutable |= self.slot_reborrow(local, usage, path)?;
+                                reborrowed = true;
+                            }
                             hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
                                 group.mutable |= utils::hir::is_lhs(usage, tcx)
                             }
@@ -283,6 +322,31 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
             }
         }
+        if reborrowed || !group.deferred.is_empty() {
+            if group.swaps.is_empty() || group.nullable {
+                return None;
+            }
+            // Either stack value may be in either slot after a swap.
+            for &(local, root, _) in &roots {
+                let hir::ExprKind::AddrOf(_, m, place) = hir_unwrap_casts(root).kind else {
+                    return None;
+                };
+                let end = roots
+                    .iter()
+                    .filter(|(id, _, _)| id.owner == local.owner)
+                    .map(|(_, _, end)| *end)
+                    .max()?;
+                let typeck = tcx.typeck(local.owner);
+                if group.mutable && !m.is_mut()
+                    || hir_unwrapped_local_id(place).is_none()
+                    || typeck.expr_ty(place) != unwrap_ptr_from_mir_ty(typeck.node_type(local))?.0
+                    || byte_slice_arrays::captured(tcx, local)
+                    || !resized_arrays::uninterrupted_borrow(tcx, place, end, &[])
+                {
+                    return None;
+                }
+            }
+        }
         // A wrapper forwarding the slot also forwards the lifetime of each
         // stored source. No lifetime relationship is needed at a local root.
         loop {
@@ -332,6 +396,29 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some(())
     }
 
+    fn slot_reborrow(&self, local: HirId, call: &hir::Expr<'_>, path: HirId) -> Option<bool> {
+        let tcx = self.tcx;
+        let param = slot_arg(tcx, tcx.hir_expect_expr(path))?;
+        let (did, i) = param_index_for_binding(tcx, param)?;
+        let sig = self.sig_decs.data.get(&did)?;
+        let kind = sig.input_decs[i]?;
+        if !matches!(
+            kind,
+            PtrKind::Ref(_) | PtrKind::OptRef(_) | PtrKind::Slice(_)
+        ) || hir_local_id_counts_in_expr(call).get(&local) != Some(&1)
+            || sig.input_lifetimes[i].is_some() && sig.input_lifetimes[i] != sig.output_lifetime
+        {
+            return None;
+        }
+        let result = tcx.typeck(local.owner).expr_ty(call);
+        (result.is_unit()
+            || result.is_numeric()
+            || result.is_bool()
+            || matches!(parent_expr(tcx, call.hir_id)?.kind,
+                hir::ExprKind::MethodCall(method, _, [], _) if method.ident.as_str() == "is_null"))
+        .then_some(kind.is_mut())
+    }
+
     fn apply_slots(&mut self, group: &Storage) {
         let tcx = self.tcx;
         let kind = if group.slice {
@@ -347,6 +434,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             self.raw_bridge_bindings.remove(&id);
         }
         self.nested_borrows.swaps.extend(&group.swaps);
+        self.nested_borrows.deferred.extend(&group.deferred);
         let stored = group.lifetime.unwrap_or_else(|| {
             Symbol::intern(&format!("stored{}", self.nested_borrows.parameters.len()))
         });

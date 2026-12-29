@@ -80,6 +80,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
     fresh_buffers: fresh_buffers::FreshBuffers,
     endpoint_offsets: FxHashSet<HirId>,
+    endpoint_distances: FxHashSet<HirId>,
     suffix_inputs: FxHashMap<LocalDefId, usize>,
     nested_borrows: nested_borrows::NestedBorrows,
     recursive_links: recursive_links::RecursiveLinks,
@@ -807,6 +808,14 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             if self.rewrite_record_local(id, local) {
                 return;
             }
+            if let Some(init) = stmt.init
+                && endpoints::distance_only(self.tcx, id, init).is_some()
+            {
+                self.endpoint_distances.insert(id);
+                local.ty = Some(P(utils::ty!("isize")));
+                local.kind = LocalKind::Init(P(utils::expr!("0")));
+                return;
+            }
             if let Some(elem) = self.resized_arrays.tables.get(&id) {
                 local.ty = Some(P(utils::ty!("Box<[Box<[{elem}]>]>")));
                 local.kind = LocalKind::Init(P(utils::expr!("Box::default()")));
@@ -815,6 +824,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             if self.nested_borrows.loads.contains(&id) {
                 local.ty = None;
                 return;
+            }
+            if self.nested_borrows.deferred.contains(&id) {
+                local.kind = LocalKind::Decl;
             }
             if self.byte_slice_arrays.storage.contains(&id) {
                 local.ty = Some(P(utils::ty!("Vec<Vec<i8>>")));
@@ -1212,6 +1224,17 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     // Destructuring assignments lower to a block with no single target.
                     return;
                 };
+                if let Some(id) = utils::hir::local_id(hir_lhs)
+                    && self.endpoint_distances.contains(&id)
+                    && let ExprKind::MethodCall(call) = &unwrap_paren(rhs).kind
+                {
+                    **rhs = utils::expr!(
+                        "{} + ({})",
+                        pprust::expr_to_string(lhs),
+                        pprust::expr_to_string(&call.args[0])
+                    );
+                    return;
+                }
                 if self.borrow_c_string(rhs, hir_rhs) {
                     return;
                 }
@@ -1917,6 +1940,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 ..
             }) if seg.ident.name.as_str() == "offset_from" => {
                 let hir_receiver = self.ast_to_hir.get_expr(receiver.id, self.tcx).unwrap();
+                if let Some(id) = utils::hir::local_id(hir_receiver)
+                    && self.endpoint_distances.contains(&id)
+                {
+                    *expr = (**receiver).clone();
+                    return;
+                }
                 let typeck = self.tcx.typeck(hir_receiver.hir_id.owner);
                 let ty::RawPtr(elem, _) = *typeck.expr_ty(hir_receiver).kind() else { return };
                 self.transform_ptr(receiver, hir_receiver, PtrCtx::Rhs(PtrKind::Raw(true)));
@@ -3029,6 +3058,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             byte_pointers: FxHashMap::default(),
             fresh_buffers: fresh_buffers::FreshBuffers::default(),
             endpoint_offsets: FxHashSet::default(),
+            endpoint_distances: FxHashSet::default(),
             suffix_inputs,
             nested_borrows: nested_borrows::NestedBorrows::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),

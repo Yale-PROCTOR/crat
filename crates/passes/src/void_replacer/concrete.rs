@@ -25,6 +25,7 @@ enum Edit {
     Erase(ast::Mutability),
     Null(ast::Mutability),
     Strip,
+    ArrayAddress,
 }
 
 impl<'tcx> Constraints<'tcx> {
@@ -63,7 +64,25 @@ impl<'tcx> Constraints<'tcx> {
                 types.extend(self.evidence.get(&id).copied());
                 pending.extend(self.links.remove(&id).unwrap_or_default());
             }
-            if blocked || types.len() != 1 {
+            if blocked {
+                continue;
+            }
+            // A read-only byte view can originate in a wider numeric
+            // array. Keep the element cast at the array, so offsets in
+            // helpers still count bytes. Never reconcile conflicting
+            // typed accesses this way.
+            let byte_view = types.len() > 1;
+            if byte_view {
+                types = group
+                    .iter()
+                    .filter(|id| !matches!(self.edits.get(id), Some(Edit::ArrayAddress)))
+                    .filter_map(|id| self.evidence.get(id).copied())
+                    .collect();
+                if !types.contains(&tcx.types.i8) && !types.contains(&tcx.types.u8) {
+                    continue;
+                }
+            }
+            if types.len() != 1 {
                 continue;
             }
             let elem = *types.iter().next().unwrap();
@@ -94,8 +113,11 @@ impl<'tcx> Constraints<'tcx> {
                     Some(Edit::Null(m)) => {
                         plan.replace.insert(id, format!("0 as {}", ptr(m, &name)));
                     }
-                    Some(Edit::Strip) => {
+                    Some(Edit::Strip | Edit::ArrayAddress) => {
                         plan.strip.insert(id);
+                        if byte_view && self.evidence.get(&id).is_some_and(|&ty| ty != elem) {
+                            plan.casts.insert(id, ptr(ast::Mutability::Not, &name));
+                        }
                     }
                     None => (),
                 }
@@ -276,7 +298,19 @@ impl<'tcx> Visitor<'tcx> for Gather<'_, 'tcx> {
                             self.vars.evidence.insert(raw.hir_id, *elem);
                             if matches!(ty(raw).kind(),ty::RawPtr(_,n) if m==n) {
                                 self.vars.link(id, raw.hir_id);
-                                self.vars.edits.insert(id, Edit::Strip);
+                                let edit = if erased(e)
+                                    && *m == ast::Mutability::Not
+                                    && elem.is_numeric()
+                                    && let E::MethodCall(method, base, [], _) = inner.kind
+                                    && method.ident.as_str() == "as_ptr"
+                                    && matches!(ty(base).peel_refs().kind(),
+                                        ty::Array(t, _) | ty::Slice(t) if t == elem)
+                                {
+                                    Edit::ArrayAddress
+                                } else {
+                                    Edit::Strip
+                                };
+                                self.vars.edits.insert(id, edit);
                             }
                         } else {
                             self.vars.blocked.insert(raw.hir_id);
@@ -527,6 +561,33 @@ mod tests {
             code.contains("value: *mut i32") && code.contains("value: 0 as *mut i32"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn numeric_tables_can_supply_a_shared_byte_view() {
+        let code = r#"
+        use std::ffi::c_void;
+        unsafe fn at(p: *const c_void, offset: isize) -> i8 {
+            *(p as *const i8).offset(offset)
+        }
+        unsafe fn relay(q: *const c_void, offset: isize) -> i8 { at(q, offset) }
+        unsafe fn read(a: &[u32; 3], b: &[u16]) -> i8 {
+            relay(a.as_ptr() as *const c_void, 3) ^ relay(b.as_ptr() as *const c_void, 1)
+        }
+        "#;
+        let result = check(code, &[]);
+        assert!(result.contains("q: *const i8"), "{result}");
+        assert!(result.contains("as *const i8, 3)"), "{result}");
+        assert!(!result.contains("as *const c_void"), "{result}");
+        for incompatible in [
+            code.replace("as *const i8", "as *const u32")
+                .replace("offset(offset)", "offset(offset) as i8"),
+            code.replace("b: &[u16]", "b: *const u16")
+                .replace("b.as_ptr()", "b"),
+            code.replace("u32", "bool"),
+        ] {
+            assert_eq!(check(&incompatible, &[]), incompatible);
+        }
     }
 
     #[test]

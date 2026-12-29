@@ -20057,6 +20057,80 @@ fn nested_borrow_storage_matches_callers() {
 }
 
 #[test]
+fn swapped_borrows_survive_repeated_calls() {
+    run_test(
+        r#"
+struct Item { value: i32 }
+unsafe fn exchange(a: *mut *mut Item, b: *mut *mut Item) {
+    let tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+unsafe fn reset(p: *mut Item) { (*p.add(0)).value = 0; }
+unsafe fn advance(p: *mut Item, n: i32) -> *mut Item {
+    if (*p).value >= n { return std::ptr::null_mut(); }
+    (*p).value += 1;
+    p
+}
+unsafe fn read(p: *const Item) -> i32 { (*p).value }
+unsafe fn collect(n: i32) -> i32 {
+    let mut x = Item { value: 0 };
+    let mut y = Item { value: 0 };
+    let mut a = 0 as *mut Item;
+    let mut b = std::ptr::null_mut::<Item>();
+    let mut sum = 0;
+    a = &mut x;
+    b = &mut y;
+    reset(a);
+    reset(b);
+    while !advance(a, n).is_null() {
+        sum += read(a) + (*b).value;
+        exchange(&mut a, &mut b);
+    }
+    sum + x.value + y.value
+}
+"#,
+        &[
+            "std::mem::swap(",
+            "std::slice::from_mut(",
+            "exchange(&mut a, &mut b)",
+        ],
+        &["*mut", "*const", "from_raw_parts", "panic!"],
+    );
+}
+
+#[test]
+fn swapped_borrows_require_initialized_exclusive_storage() {
+    for body in [
+        "if flag { a = &mut x; } exchange(&mut a, &mut b);",
+        "a = &mut x; while flag { exchange(&mut a, &mut b); x += 1; }",
+        "a = &mut x; let saved = retain(a); exchange(&mut a, &mut b); *saved += 1;",
+    ] {
+        run_test(
+            &format!(
+                r#"
+unsafe fn exchange(a: *mut *mut i32, b: *mut *mut i32) {{
+    let tmp = *a;
+    *a = *b;
+    *b = tmp;
+}}
+unsafe fn retain(p: *mut i32) -> *mut i32 {{ p }}
+unsafe fn choose(flag: bool) {{
+    let mut x = 1;
+    let mut y = 2;
+    let mut a = 0 as *mut i32;
+    let mut b = &mut y as *mut i32;
+    {body}
+}}
+"#
+            ),
+            &["*mut i32"],
+            &["std::mem::swap(", "panic!"],
+        );
+    }
+}
+
+#[test]
 fn array_output_grows_across_forwarded_calls() {
     run_test(
         r#"
@@ -20530,6 +20604,52 @@ pub unsafe fn run(p: *mut u8, n: isize) -> usize { fill(p, p.offset(n)) }
         &["let __crat_end", ".wrapping_offset(n)", ".as_slice_mut()"],
         &[".first()", ".offset_by(", "end: Option<&"],
     );
+}
+
+#[test]
+fn distance_only_endpoint_tracks_signed_element_steps() {
+    run_test(
+        r#"
+unsafe fn length(mut p: *mut u32, mut count: usize, step: isize) -> isize {
+    p = p.offset(1);
+    if count > 0 {
+        let mut end: *mut u32 = p;
+        while count > 0 {
+            end = end.offset(step);
+            count -= 1;
+        }
+        return end.offset_from(p);
+    }
+    0
+}
+"#,
+        &["let mut end: isize = 0", "end = end +", "return end;"],
+        &["end.offset(", "offset_from(", "size_of::<u32>"],
+    );
+}
+
+#[test]
+fn distance_only_endpoint_requires_a_stable_origin_and_no_data_access() {
+    for extra in [
+        "p = p.offset(1);",
+        "let _byte = *end;",
+        "let _alias = &mut p;",
+    ] {
+        run_test(
+            &format!(
+                r#"
+unsafe fn length(mut p: *mut u8, step: isize) -> isize {{
+    let mut end = p;
+    end = end.offset(step);
+    {extra}
+    end.offset_from(p)
+}}
+"#
+            ),
+            &[],
+            &["end: isize"],
+        );
+    }
 }
 
 #[test]

@@ -3118,6 +3118,37 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
 }
 
 #[test]
+fn getopt_retains_lengths_in_local_operand_slots() {
+    let code = getopt_program(
+        r#"
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    let mut words: [*const i8; 2] = [0 as *const i8; 2];
+    words[1] = b"-\0" as *const u8 as *const i8;
+    words[0] = words[1];
+    while getopt(n, args.as_ptr(), b"x:\0" as *const u8 as *const i8) != -1 {
+        words[1] = optarg;
+    }
+    if optind < n { words[0] = args[optind as usize]; }
+    let input = if words[0].is_null() { &[] } else {
+        std::slice::from_raw_parts(words[0], 2_000_000)
+    };
+    input.len() as i32
+}
+"#,
+    );
+    run_test(
+        &code,
+        &["words: [&[i8]; 2]", "words[0] = words[1]"],
+        &["from_raw_parts", ".leak()"],
+    );
+    run_test(
+        &code.replace("let input =", "let _escape = &words; let input ="),
+        &["words: [*const i8; 2]"],
+        &["words: [&[i8]; 2]"],
+    );
+}
+
+#[test]
 fn getopt_tracks_literal_defaults_and_operands_across_foreign_reads() {
     let code = getopt_program(
         r#"
