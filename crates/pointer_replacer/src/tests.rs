@@ -2983,6 +2983,77 @@ fn argument_array_can_edit_one_private_string_and_read_an_indexed_suffix() {
 }
 
 #[test]
+fn writable_argument_can_lend_a_local_read_only_suffix() {
+    let code = argument_array_program(
+        r#"
+        let mut text: *mut i8 = std::ptr::null_mut();
+        text = *words.add(1);
+        let pos = count as usize;
+        *text.add(pos) = 0;
+        let tail: *mut i8 = text.add(pos + 1);
+        atoi(tail)
+    "#,
+    );
+    for input in [
+        code.clone(),
+        code.replace(
+            "text.add(pos + 1)",
+            "&mut *text.offset((pos + 1) as isize) as *mut i8",
+        ),
+    ] {
+        run_test(
+            &input,
+            &["words[1].to_vec()", "tail: &[i8]", "atoi((tail).as_ptr())"],
+            &[".into_raw()", "from_raw_parts", "text.add(", "text.offset("],
+        );
+    }
+    for other in [
+        "*tail = 1; atoi(tail)",
+        "*text = 1; atoi(tail)",
+        "let _capture = || *tail; atoi(tail)",
+        "extern \"C\" { fn save(p: *const i8); } save(tail); atoi(tail)",
+    ] {
+        run_test(
+            &code.replace("atoi(tail)", other),
+            &[".into_raw()"],
+            &["words: &[&[i8]]"],
+        );
+    }
+}
+
+#[test]
+fn writable_argument_search_result_must_only_supply_an_address() {
+    let code = argument_array_program(
+        r#"
+        extern "C" { fn strchr(s: *const i8, c: i32) -> *mut i8; }
+        let text = *words.add(1);
+        let mark: *const i8 = strchr(text, 61);
+        if !mark.is_null() {
+            let i = mark.offset_from(text);
+            *text.offset(i) = 0;
+        }
+        atoi(text)
+    "#,
+    );
+    run_test(
+        &code,
+        &[
+            "words[1].to_vec()",
+            "strchr((text).as_ptr()",
+            ".addr().wrapping_sub(",
+        ],
+        &[".into_raw()", "offset_from", "from_raw_parts"],
+    );
+    for other in ["let _capture = || *mark;", "let _copy = mark;"] {
+        run_test(
+            &code.replace("if !mark", &format!("{other} if !mark")),
+            &[".into_raw()"],
+            &["words: &[&[i8]]"],
+        );
+    }
+}
+
+#[test]
 fn writable_argument_requires_private_storage_and_a_local_conversion_end() {
     let code = argument_array_program(
         r#"

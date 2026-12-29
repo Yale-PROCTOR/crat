@@ -149,18 +149,24 @@ fn local_end_marker(
     Some(())
 }
 
-// Returns whether this path writes a byte. A pointer stored elsewhere or
-// returned by a search function would require a separate alias analysis.
-fn argument_write(visitor: &TransformVisitor<'_, '_>, path: HirId) -> Option<bool> {
+enum ArgumentUse {
+    Read,
+    Write,
+    Suffix(HirId),
+}
+
+fn argument_use(visitor: &TransformVisitor<'_, '_>, path: HirId) -> Option<ArgumentUse> {
     use hir::ExprKind as E;
 
     let tcx = visitor.tcx;
-    let mut ptr = indexed_pointer(tcx, path);
-    let expr = parent_expr(tcx, ptr)?;
-    if let E::Unary(hir::UnOp::Deref, _) = expr.kind {
+    let indexed = indexed_pointer(tcx, path);
+    let mut ptr = indexed;
+    if let Some(expr) = parent_expr(tcx, ptr)
+        && let E::Unary(hir::UnOp::Deref, _) = expr.kind
+    {
         match visitor.expr_ctx(expr) {
-            ExprCtx::Rvalue => return Some(false),
-            ExprCtx::Lvalue => return Some(true),
+            ExprCtx::Rvalue => return Some(ArgumentUse::Read),
+            ExprCtx::Lvalue => return Some(ArgumentUse::Write),
             ExprCtx::ImmediatelyAddrTaken => ptr = parent_expr(tcx, expr.hir_id)?.hir_id,
             ExprCtx::AddrTaken(_) => return None,
         }
@@ -170,6 +176,21 @@ fn argument_write(visitor: &TransformVisitor<'_, '_>, path: HirId) -> Option<boo
     {
         ptr = cast.hir_id;
     }
+    if indexed != path
+        && let hir::Node::LetStmt(local) = tcx.parent_hir_node(ptr)
+        && let hir::PatKind::Binding(_, id, _, None) = local.pat.kind
+        && matches!(tcx.typeck(id.owner).node_type(id).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8)
+    {
+        return Some(ArgumentUse::Suffix(id));
+    }
+    if let Some(method) = parent_expr(tcx, ptr)
+        && let E::MethodCall(seg, receiver, [origin], _) = method.kind
+        && seg.ident.as_str() == "offset_from"
+        && origin.hir_id == ptr
+        && visitor.search_result_address(hir_unwrapped_local_id(receiver)?)
+    {
+        return Some(ArgumentUse::Read);
+    }
     // Only accept known consumers. Even a const parameter can escape.
     let call = string_read(tcx, ptr)?;
     let E::Call(callee, args) = call.kind else { return None };
@@ -177,14 +198,20 @@ fn argument_write(visitor: &TransformVisitor<'_, '_>, path: HirId) -> Option<boo
     if !tcx.is_foreign_item(*def) {
         return None;
     }
+    if let hir::Node::LetStmt(local) = tcx.parent_hir_node(call.hir_id)
+        && visitor.search_result_address(local.pat.hir_id)
+        && !captured(tcx, local.pat.hir_id)
+    {
+        return Some(ArgumentUse::Read);
+    }
     match tcx.item_name(*def).as_str() {
         "atoi" | "atol" | "atoll" | "strlen" | "strnlen" | "strcspn" | "strspn" | "strcmp"
         | "strncmp" | "printf" | "fprintf" | "err" | "puts" | "getpwnam" | "getgrnam" => {
-            Some(false)
+            Some(ArgumentUse::Read)
         }
         name @ ("strtol" | "strtoul" | "strtoimax" | "strtoumax" | "strtod") => {
             local_end_marker(visitor, args.get(1)?, name)?;
-            Some(false)
+            Some(ArgumentUse::Read)
         }
         _ => None,
     }
@@ -263,17 +290,36 @@ impl ByteSliceArrays {
             return None;
         }
         let mut written = false;
+        let mut suffix = None;
         for id in path_uses(tcx, Res::Local(binding)) {
             if Some(id) == assignment {
                 continue;
             }
-            if tcx.hir_span(id).lo() < stmt.span.hi() {
+            // A shared suffix can take over at the last use of the buffer.
+            if tcx.hir_span(id).lo() < stmt.span.hi() || suffix.is_some() {
                 return None;
             }
-            written |= argument_write(visitor, id)?;
+            match argument_use(visitor, id)? {
+                ArgumentUse::Read => {}
+                ArgumentUse::Write => written = true,
+                ArgumentUse::Suffix(alias) => {
+                    if captured(tcx, alias)
+                        || visitor.forced_raw_bindings.contains(&alias)
+                        || !path_uses(tcx, Res::Local(alias)).into_iter().all(|path| {
+                            matches!(argument_use(visitor, path), Some(ArgumentUse::Read))
+                        })
+                    {
+                        return None;
+                    }
+                    suffix = Some(alias);
+                }
+            }
         }
         if !written {
             return None;
+        }
+        if let Some(alias) = suffix {
+            self.string_kinds.insert(alias, PtrKind::Slice(false));
         }
         let name = tcx.hir_name(binding);
         let array = tcx.hir_name(param);
