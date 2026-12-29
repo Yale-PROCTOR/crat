@@ -984,7 +984,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     *rhs = utils::expr!("Box::default()");
                     return;
                 }
-                if self.byte_slice_arrays.reads.contains(&hir_rhs.hir_id) {
+                if self.byte_slice_arrays.reads.contains(&hir_rhs.hir_id)
+                    || self.borrow_c_string(rhs, hir_rhs)
+                {
                     return;
                 }
                 if let PtrKind::Slice(m) = lhs_kind
@@ -1202,12 +1204,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     // Destructuring assignments lower to a block with no single target.
                     return;
                 };
-                if self.array_views.c_strings.contains(&hir_rhs.hir_id) {
-                    let raw = pprust::expr_to_string(rhs);
-                    self.bytemuck.set(true);
-                    **rhs = utils::expr!(
-                        "::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({raw}).to_bytes_with_nul())"
-                    );
+                if self.borrow_c_string(rhs, hir_rhs) {
                     return;
                 }
                 if let Some(duplicate) = self.duplicated_string(hir_rhs.hir_id) {
@@ -3071,7 +3068,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_buffer_loans();
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
         visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
-        visitor.preserve_forwarded_struct_pointers(rust_program, &config.c_exposed_fns);
+        visitor.preserve_forwarded_pointers(rust_program, &config.c_exposed_fns);
         visitor.record_field_decisions();
         visitor
     }
@@ -5127,8 +5124,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
     // A slice loses null on the way back to raw, while an optional reference
     // maps a non-null empty array to None. Preserve the address in wrappers
-    // that only forward it to an unpromoted field or callee.
-    fn preserve_forwarded_struct_pointers(
+    // that only forward it to an unpromoted field, callee or return.
+    fn preserve_forwarded_pointers(
         &mut self,
         program: &RustProgram<'tcx>,
         exposed: &FxHashSet<String>,
@@ -5160,10 +5157,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         // between two pointers) can make the same lossy round trip.
         for (&id, &kind) in &self.ptr_kinds {
             if matches!(kind, PtrKind::Slice(_) | PtrKind::OptRef(_))
-                && matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_))
+                && let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id)
                 && let ty = tcx.typeck(id.owner).node_type(id)
                 && let ty::RawPtr(_, m) = ty.kind()
-                && raw_pointer_pointee_is_local_struct(tcx, ty)
+                && (raw_pointer_pointee_is_local_struct(tcx, ty)
+                    || matches!(kind, PtrKind::Slice(_))
+                        && stmt.init.is_some_and(|e| {
+                            utils::hir::foreign_name(tcx, hir_unwrap_casts(e)).is_some()
+                        })
+                        && matches!(
+                            effective_callee_output_kind(
+                                tcx,
+                                &self.sig_decs,
+                                &self.ptr_kinds,
+                                id.owner.def_id
+                            ),
+                            Some(PtrKind::Raw(_))
+                        ))
             {
                 candidates.push((id, PtrKind::Raw(m.is_mut())));
             }
@@ -5189,8 +5199,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
     fn forwarded_raw_use(&self, id: HirId) -> Option<DecisionReason> {
         let mut reason = None;
+        let did = id.owner.def_id;
+        let raw_return = matches!(
+            effective_callee_output_kind(self.tcx, &self.sig_decs, &self.ptr_kinds, did),
+            Some(PtrKind::Raw(_))
+        );
         for path in path_uses(self.tcx, Res::Local(id)) {
             let path = self.skip_identity_casts(path);
+            if raw_return && last_fn_expr(self.tcx, did).is_some_and(|expr| expr.hir_id == path) {
+                reason = Some(DecisionReason::RawStoragePointer);
+                continue;
+            }
             if let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(path)
                 && let hir::PatKind::Binding(_, dest, _, _) = stmt.pat.kind
                 && matches!(self.effective_ptr_kind(dest), Some(PtrKind::Raw(_)))
@@ -5200,6 +5219,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             let parent = parent_expr(self.tcx, path)?;
             match parent.kind {
+                hir::ExprKind::Ret(_) if raw_return => {
+                    reason = Some(DecisionReason::RawStoragePointer)
+                }
+                hir::ExprKind::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null" => {}
                 hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == path => {}
                 hir::ExprKind::Binary(op, ..)
                     if matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne) => {}
@@ -5253,8 +5276,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         forwards: bool,
     ) -> bool {
         let tcx = self.tcx;
-        let body = tcx.hir_body_owned_by(owner.owner.def_id);
-        let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
+        let Some(block) = tcx.hir_parent_iter(owner).find_map(|(_, node)| {
+            if let hir::Node::Block(block) = node {
+                Some(block)
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
         let mut live = true;
         for path in path_uses(tcx, Res::Local(owner)) {
             let source = self.skip_identity_casts(path);
@@ -5535,7 +5565,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
     fn forced_local_callee_output_kind(&self, hir_expr: &hir::Expr<'tcx>) -> Option<PtrKind> {
         let id = hir_unwrap_casts(hir_expr).hir_id;
-        if self.fresh_buffers.allocations.contains(&id) || self.fresh_buffers.copies.contains(&id) {
+        if let Some(&kind) = self.fresh_buffers.allocations.get(&id) {
+            return Some(kind);
+        }
+        if self.fresh_buffers.copies.contains(&id) {
             return Some(PtrKind::OptBoxedSlice);
         }
         if let Some(&write) = self
@@ -5687,6 +5720,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         {
             self.transform_rhs(expr, original, PtrKind::Ref(mutable));
         }
+    }
+
+    fn borrow_c_string(&self, rhs: &mut Expr, hir_rhs: &hir::Expr<'_>) -> bool {
+        if !self.array_views.c_strings.contains(&hir_rhs.hir_id) {
+            return false;
+        }
+        let raw = pprust::expr_to_string(rhs);
+        self.bytemuck.set(true);
+        *rhs = utils::expr!(
+            "::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({raw}).to_bytes_with_nul())"
+        );
+        true
     }
 
     fn transform_rhs(
@@ -7781,10 +7826,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         target_kind: PtrKind,
         lhs_inner_ty: ty::Ty<'tcx>,
     ) -> Option<PtrKind> {
+        let product;
         let alloc_root =
-            if hir_expr.is_some_and(|e| self.fresh_buffers.allocations.contains(&e.hir_id)) {
+            if hir_expr.is_some_and(|e| self.fresh_buffers.allocations.contains_key(&e.hir_id)) {
                 let ExprKind::Call(_, args) = &expr.kind else { return None };
-                AllocatorRoot::Malloc { bytes: &args[0] }
+                let bytes = match &args[..] {
+                    [bytes] => &**bytes,
+                    [count, size] => {
+                        product = utils::expr!(
+                            "usize::checked_mul({}, {}).unwrap()",
+                            pprust::expr_to_string(count),
+                            pprust::expr_to_string(size)
+                        );
+                        &product
+                    }
+                    _ => return None,
+                };
+                AllocatorRoot::Malloc { bytes }
             } else {
                 self.allocator_root(expr)?
             };

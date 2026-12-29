@@ -511,6 +511,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let mut owners = FxHashSet::default();
         let mut guards = Vec::new();
         let mut allocated = false;
+        let mut forwarded = Vec::new();
         while let Some(owner) = pending.pop() {
             let did = owner.owner.def_id;
             if matches!(tcx.parent_hir_node(owner), hir::Node::Param(_)) {
@@ -557,6 +558,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 continue;
             }
             let callee = hir_called_local_fn(tcx, init)?;
+            if let hir::ExprKind::Call(_, [bytes]) = init.kind
+                && hir_size_of_call_matches_expected(tcx, bytes, inner)
+                && utils::hir::forwarding_allocator(tcx, callee)
+            {
+                forwarded.push(init.hir_id);
+                allocated = true;
+                continue;
+            }
             let tail = last_fn_expr(tcx, callee)?;
             let hir::ExprKind::Ret(Some(result)) = tail.kind else { return None };
             pending.push(hir_unwrapped_local_id(result)?);
@@ -577,11 +586,21 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         self.boxed_init.extend(guards);
+        self.fresh_buffers
+            .allocations
+            .extend(forwarded.into_iter().map(|id| (id, PtrKind::OptBox)));
         for did in constructors {
-            self.sig_decs
-                .data
-                .get_mut(&did)?
-                .set_output_dec(Some(PtrKind::OptBox));
+            let sig = self.sig_decs.data.get_mut(&did)?;
+            let before = sig.output_dec;
+            sig.set_output_dec(Some(PtrKind::OptBox));
+            self.diagnostics.record(
+                DecisionSubject::Return { did },
+                DecisionStage::ReturnInference,
+                before,
+                sig.output_dec,
+                DecisionReason::ConsumingCleanup,
+                None,
+            );
         }
         self.sig_decs
             .data

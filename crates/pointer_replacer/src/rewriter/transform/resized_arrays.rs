@@ -255,6 +255,18 @@ pub(super) fn allocation(tcx: TyCtxt<'_>, rhs: &hir::Expr<'_>) -> bool {
     hir_is_supported_boxed_slice_allocator_root(tcx, rhs) && hir_called_local_fn(tcx, rhs).is_none()
 }
 
+fn array_allocation(tcx: TyCtxt<'_>, rhs: &hir::Expr<'_>, forwarded: &mut Vec<HirId>) -> bool {
+    let call = hir_unwrap_casts(rhs);
+    if let Some(did) = hir_called_local_fn(tcx, call)
+        && matches!(tcx.typeck(call.hir_id.owner).expr_ty(call).kind(), ty::RawPtr(elem, _) if ty_is_byte_sized_raw_inner(*elem))
+        && utils::hir::forwarding_allocator(tcx, did)
+    {
+        forwarded.push(call.hir_id);
+        return true;
+    }
+    allocation(tcx, rhs)
+}
+
 // C2Rust's append idiom casts the result of the entire conditional.
 pub(super) fn reallocation(
     tcx: TyCtxt<'_>,
@@ -316,8 +328,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             if let Place::Local(id) = place
                 && row_element(tcx.typeck(id.owner).node_type(id)).is_none()
                 && let Some(PtrKind::Raw(write)) = self.effective_ptr_kind(id)
-                && let Some(comparisons) = self.local_array_cursor(id, array, write)
+                && let Some((comparisons, pending)) = self.local_array_cursor(id, array, write)
             {
+                if let Some(owner) = pending {
+                    self.fresh_buffers.cursors.insert(owner, id);
+                    continue;
+                }
                 self.resized_arrays.borrowed_addresses.extend(comparisons);
                 self.set_ownership_binding(
                     id,
@@ -377,8 +393,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             let mut kind = PtrKind::BoxedSlice;
             let mut growth = Vec::new();
             let mut reborrows = Vec::new();
+            let mut forwarded = Vec::new();
             for &init in &array.initializers {
-                if allocation(tcx, init) {
+                if array_allocation(tcx, init, &mut forwarded) {
                     continue;
                 }
                 if hir_is_null_like_ptr_arg(tcx, init) {
@@ -395,7 +412,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     let earlier = &local.uses[..position];
                     let later = &local.uses[position + 1..];
                     if let [root] = local.initializers.as_slice()
-                        && allocation(tcx, root)
+                        && array_allocation(tcx, root, &mut forwarded)
                         && later.is_empty()
                         && earlier.iter().all(|&id| self.array_use(id, None))
                     {
@@ -505,6 +522,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             self.resized_arrays.temporary_growth.extend(growth);
             self.resized_arrays.reborrows.extend(reborrows);
+            self.fresh_buffers
+                .allocations
+                .extend(forwarded.into_iter().map(|id| (id, PtrKind::BoxedSlice)));
             for (id, source_kind) in sources {
                 self.raw_bridge_bindings.remove(&id);
                 self.set_ownership_binding(id, source_kind, DecisionReason::OwningArrayBoxedSlice);
@@ -1012,6 +1032,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         });
                     }
                     return (owner.is_some() && hir_call_matches_foreign_name(tcx, expr, "free"))
+                        || (i == 0 && hir_call_matches_foreign_name(tcx, expr, "puts"))
                         || hir_is_borrow_only_foreign_buffer_arg(tcx, expr, i)
                         || (i >= 2 && hir_call_matches_foreign_name(tcx, expr, "fscanf"))
                         || hir_call_name(expr).is_some_and(|name| {
@@ -1265,7 +1286,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         id: HirId,
         array: &Array<'tcx>,
         write: bool,
-    ) -> Option<Vec<HirId>> {
+    ) -> Option<(Vec<HirId>, Option<HirId>)> {
         let tcx = self.tcx;
         let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
         if !array.resizes.is_empty() {
@@ -1299,6 +1320,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 && tcx.typeck(id.owner).expr_ty(recv).is_array())
             .then_some(hir_unwrapped_local_id(recv)?)
         };
+        let mut pending = None;
         let owner = match base.kind {
             _ if !write => {
                 let owner = offset_owner(base)?;
@@ -1316,7 +1338,16 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     self.effective_ptr_kind(owner),
                     Some(PtrKind::BoxedSlice | PtrKind::OptBoxedSlice)
                 ) {
-                    return None;
+                    // A fresh buffer returned after the walk still needs its
+                    // callers checked before either binding can be promoted.
+                    if local.init?.hir_id != base.hir_id
+                        || byte_slice_arrays::captured(tcx, id)
+                        || hir_unwrapped_local_id(sole_return_value(tcx, id.owner.def_id)?)?
+                            != owner
+                    {
+                        return None;
+                    }
+                    pending = Some(owner);
                 }
                 owner
             }
@@ -1405,7 +1436,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 _ => return None,
             }
         }
-        Some(comparisons)
+        Some((comparisons, pending))
     }
 
     pub(super) fn boxed_slice_view(

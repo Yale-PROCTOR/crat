@@ -905,6 +905,39 @@ mod parameter_alias_tests {
     }
 
     #[test]
+    fn checked_allocations_distinguish_call_sites_and_preserve_reused_pointers() {
+        let aliases = parameter_aliases(
+            r#"
+use core::ffi::c_void;
+extern "C" {
+    fn reallocarray(ptr: *mut c_void, count: usize, size: usize) -> *mut c_void;
+    fn abort() -> !;
+}
+unsafe fn resize<T>(ptr: *mut T, count: usize, size: usize) -> *mut T {
+    let result = reallocarray(ptr as *mut c_void, count, size) as *mut T;
+    if result.is_null() { abort(); }
+    result
+}
+unsafe fn allocate<T>(count: usize, size: usize) -> *mut T {
+    resize(0 as *mut T, count, size)
+}
+unsafe fn distinct(dst: *mut u8, src: *const u8) {}
+unsafe fn shared(dst: *mut u8, src: *const u8) {}
+unsafe fn caller() {
+    let left = allocate::<u8>(4, 1);
+    let right = allocate::<u8>(4, 1);
+    distinct(left, right);
+    shared(left, left);
+}
+"#,
+        );
+        assert_eq!(
+            aliases,
+            [("shared".to_owned(), 1, 2), ("shared".to_owned(), 2, 1)]
+        );
+    }
+
+    #[test]
     fn variadic_calls_without_optional_arguments_have_no_synthetic_aliases() {
         assert!(
             parameter_aliases(

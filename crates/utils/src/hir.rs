@@ -5,6 +5,10 @@ use rustc_hir::{
     *,
 };
 use rustc_middle::ty::{TyCtxt, TyKind};
+use rustc_span::{
+    Symbol,
+    def_id::{DefId, LocalDefId},
+};
 
 pub fn unwrap_drop_temps<'a, 'tcx>(expr: &'a Expr<'tcx>) -> &'a Expr<'tcx> {
     if let ExprKind::DropTemps(e) = expr.kind {
@@ -55,10 +59,25 @@ pub fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&Expr<'_>> {
 }
 
 pub fn foreign_name(tcx: TyCtxt<'_>, call: &Expr<'_>) -> Option<rustc_span::Symbol> {
-    let ExprKind::Call(func, _) = call.kind else { return None };
-    let ExprKind::Path(QPath::Resolved(_, path)) = func.kind else { return None };
-    let Res::Def(DefKind::Fn, def) = path.res else { return None };
+    let def = called_function(call)?;
     tcx.is_foreign_item(def).then(|| tcx.item_name(def))
+}
+
+pub fn foreign_c_symbol(tcx: TyCtxt<'_>, callee: DefId) -> Option<Symbol> {
+    (tcx.is_foreign_item(callee)
+        && matches!(
+            tcx.fn_sig(callee)
+                .instantiate_identity()
+                .skip_binder()
+                .abi
+                .name(),
+            "C" | "C-unwind" | "system" | "system-unwind"
+        ))
+    .then(|| {
+        tcx.codegen_fn_attrs(callee)
+            .link_name
+            .unwrap_or_else(|| tcx.item_name(callee))
+    })
 }
 
 fn constant_integer(tcx: TyCtxt<'_>, res: Res) -> Option<i128> {
@@ -102,6 +121,157 @@ pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
             && matches!(tcx.item_name(*def).as_str(), "null_mut" | "null");
     }
     matches!(e.kind, ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
+}
+
+fn return_parts<'a>(body: &'a Body<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
+    let ExprKind::Block(block, _) = body.value.kind else { return None };
+    let (stmts, tail) = if let Some(tail) = block.expr {
+        (block.stmts, tail)
+    } else {
+        let (last, stmts) = block.stmts.split_last()?;
+        let StmtKind::Semi(tail) = last.kind else { return None };
+        (stmts, tail)
+    };
+    let value = if let ExprKind::Ret(Some(v)) = tail.kind {
+        v
+    } else {
+        tail
+    };
+    Some((stmts, value))
+}
+
+// Split off the check immediately preceding the returned pointer. Each caller
+// verifies the initialization, the precise failure condition and its exit.
+pub fn allocation_check<'a>(
+    body: &'a Body<'a>,
+) -> Option<(&'a [Stmt<'a>], HirId, &'a Expr<'a>, &'a Block<'a>)> {
+    let (stmts, result) = return_parts(body)?;
+    let (guard, init) = stmts.split_last()?;
+    let StmtKind::Expr(guard) = guard.kind else { return None };
+    let ExprKind::If(cond, failure, None) = guard.kind else { return None };
+    let ExprKind::Block(failure, _) = failure.kind else { return None };
+    Some((init, local_id(result)?, unwrap_drop_temps(cond), failure))
+}
+
+pub fn tests_null(e: &Expr<'_>, ptr: HirId) -> bool {
+    matches!(unwrap_drop_temps(e).kind, ExprKind::MethodCall(m, value, [], _)
+        if m.ident.as_str() == "is_null" && local_id(value) == Some(ptr))
+}
+
+fn pointer_cast_source<'a>(tcx: TyCtxt<'_>, mut e: &'a Expr<'a>) -> &'a Expr<'a> {
+    while let ExprKind::Cast(value, _) = e.kind
+        && tcx.typeck(e.hir_id.owner).expr_ty(e).is_raw_ptr()
+    {
+        e = value;
+    }
+    e
+}
+
+fn called_function(e: &Expr<'_>) -> Option<DefId> {
+    let ExprKind::Call(f, _) = e.kind else { return None };
+    let ExprKind::Path(QPath::Resolved(_, path)) = f.kind else { return None };
+    let Res::Def(DefKind::Fn, did) = path.res else { return None };
+    Some(did)
+}
+
+fn failure_exits(tcx: TyCtxt<'_>, failure: &Block<'_>) -> bool {
+    let exit = match (failure.stmts, failure.expr) {
+        (
+            [
+                Stmt {
+                    kind: StmtKind::Semi(e),
+                    ..
+                },
+            ],
+            None,
+        ) => *e,
+        ([], Some(e)) => e,
+        _ => return false,
+    };
+    let ExprKind::Call(_, []) = exit.kind else { return false };
+    let Some(did) = called_function(exit) else { return false };
+    if tcx.typeck(exit.hir_id.owner).expr_ty(exit).is_never() {
+        return true;
+    }
+    // C helpers sometimes discard the never type of a terminating call.
+    let Some(id) = did.as_local() else { return false };
+    if tcx.hir_maybe_body_owned_by(id).is_none() {
+        return false;
+    }
+    let mir = tcx.mir_drops_elaborated_and_const_checked(id);
+    !mir.is_stolen()
+        && !mir.borrow().basic_blocks.iter().any(|b| {
+            matches!(
+                b.terminator().kind,
+                rustc_middle::mir::TerminatorKind::Return
+            )
+        })
+}
+
+// A typed wrapper can pass malloc's result through a null check, or call a
+// checked reallocarray with a null base. In either case the caller supplies
+// the exact allocation size and the success path only forwards the result.
+pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    use ExprKind as E;
+    let Some(body) = tcx.hir_maybe_body_owned_by(did) else { return false };
+    let Some(([], call)) = return_parts(body) else { return false };
+    let E::Call(_, args) = call.kind else { return false };
+    let types = tcx.typeck(did);
+    if !types.expr_ty(call).is_raw_ptr()
+        || !body
+            .params
+            .iter()
+            .all(|p| types.node_type(p.pat.hir_id).is_usize())
+    {
+        return false;
+    }
+    let Some(check) =
+        called_function(call).and_then(|f| tcx.hir_maybe_body_owned_by(f.as_local()?))
+    else {
+        return false;
+    };
+    let Some((init, ptr, mut cond, failure)) = allocation_check(check) else { return false };
+    let foreign = |e| called_function(e).and_then(|f| foreign_c_symbol(tcx, f));
+    match (body.params, args, check.params, init) {
+        ([size], [alloc], [p], []) if p.pat.hir_id == ptr => {
+            let alloc = pointer_cast_source(tcx, alloc);
+            let E::Call(_, [bytes]) = alloc.kind else { return false };
+            if foreign(alloc).is_none_or(|name| name.as_str() != "malloc")
+                || local_id(bytes) != Some(size.pat.hir_id)
+            {
+                return false;
+            }
+        }
+        ([n, size], [base, count, bytes], [p, a, b], [first]) => {
+            let StmtKind::Let(local) = first.kind else { return false };
+            let Some(alloc) = local.init else { return false };
+            let alloc = pointer_cast_source(tcx, alloc);
+            let E::Call(_, [old, x, y]) = alloc.kind else { return false };
+            if !is_null_pointer(tcx, pointer_cast_source(tcx, base))
+                || local_id(count) != Some(n.pat.hir_id)
+                || local_id(bytes) != Some(size.pat.hir_id)
+                || local.pat.hir_id != ptr
+                || foreign(alloc).is_none_or(|name| name.as_str() != "reallocarray")
+                || local_id(pointer_cast_source(tcx, old)) != Some(p.pat.hir_id)
+                || local_id(x) != Some(a.pat.hir_id)
+                || local_id(y) != Some(b.pat.hir_id)
+            {
+                return false;
+            }
+            // The null base short-circuits the check for zero-sized resizes.
+            if let E::Binary(op, test, gate) = cond.kind
+                && op.node == BinOpKind::And
+            {
+                let E::Binary(or, empty, _) = gate.kind else { return false };
+                if or.node != BinOpKind::Or || !tests_null(empty, p.pat.hir_id) {
+                    return false;
+                }
+                cond = test;
+            }
+        }
+        _ => return false,
+    }
+    tests_null(cond, ptr) && failure_exits(tcx, failure)
 }
 
 /// Recover the original option behind a nullable pointer reborrow.

@@ -119,6 +119,25 @@ impl Rewrite<'_, '_> {
         } else if let TyKind::RawPtr(b, m) = ty.kind()
             && *b == tcx.types.i8
         {
+            // A lookup can initialize the search cursor directly. Borrow
+            // the vector in this let so that it lives until the block ends.
+            if let LocalKind::Init(value) = &mut l.kind
+                && let Some(storage) = self.environment_value(value)
+            {
+                let (role, ty, init) = if m.is_mut() {
+                    (Role::Buffer, utils::ty!("Vec<i8>"), storage)
+                } else {
+                    (
+                        Role::String,
+                        utils::ty!("&[i8]"),
+                        expr!("&{}", text(&storage)),
+                    )
+                };
+                self.plan.roles.insert(id, role);
+                l.ty = Some(P(ty));
+                **value = init;
+                return;
+            }
             let init = match tcx.parent_hir_node(id) {
                 hir::Node::LetStmt(decl) => decl.init,
                 _ => None,

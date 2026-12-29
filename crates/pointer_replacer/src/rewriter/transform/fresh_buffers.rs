@@ -17,9 +17,10 @@ pub(super) struct FreshBuffers {
     pub(super) callback_args: FxHashSet<HirId>,
     pub(super) callback_calls: FxHashSet<HirId>,
     pub(super) reborrows: FxHashMap<HirId, Symbol>,
-    pub(super) allocations: FxHashSet<HirId>,
+    pub(super) allocations: FxHashMap<HirId, PtrKind>,
     pub(super) copies: FxHashSet<HirId>,
     pub(super) outputs: FxHashSet<LocalDefId>,
+    pub(super) cursors: FxHashMap<HirId, HirId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -219,27 +220,11 @@ fn checked_allocator(
     resize: bool,
 ) -> Option<()> {
     let body = tcx.hir_body_owned_by(did);
-    let E::Block(block, _) = body.value.kind else { return None };
+    let (mut stmts, ptr, cond, failure) = utils::hir::allocation_check(body)?;
     let size = callee_input_param_binding(tcx, did, usize::from(resize))?;
     if body.params.len() != 1 + usize::from(resize) || !tcx.typeck(did).node_type(size).is_usize() {
         return None;
     }
-    let mut stmts = block.stmts;
-    let tail = last_fn_expr(tcx, did)?;
-    let ret = if let E::Ret(Some(v)) = tail.kind {
-        v
-    } else {
-        tail
-    };
-    if block.expr.is_none() {
-        stmts = stmts.split_last()?.1;
-    }
-    let E::Path(_) = ret.kind else { return None };
-    let ptr = hir_unwrapped_local_id(ret)?;
-    let tests_null = |e: &hir::Expr<'_>| {
-        matches!(utils::hir::unwrap_drop_temps(e).kind,
-        E::MethodCall(m, p, [], _) if m.ident.as_str() == "is_null" && hir_unwrapped_local_id(p) == Some(ptr))
-    };
     let mut returns = return_values(tcx, did)?;
     returns.pop()?;
     if resize
@@ -252,7 +237,7 @@ fn checked_allocator(
         let hir::StmtKind::Semi(e) = stmt.kind else { return None };
         let E::Ret(Some(call)) = e.kind else { return None };
         let E::Call(_, [bytes]) = call.kind else { return None };
-        if !tests_null(cond)
+        if !utils::hir::tests_null(cond, ptr)
             || returns.pop()?.hir_id != call.hir_id
             || !allocators.contains(&hir_called_local_fn(tcx, call)?)
             || !matches!(bytes.kind, E::Path(_))
@@ -265,7 +250,7 @@ fn checked_allocator(
     if !returns.is_empty() {
         return None;
     }
-    let [alloc, check] = stmts else { return None };
+    let [alloc] = stmts else { return None };
     let call = match alloc.kind {
         hir::StmtKind::Let(binding) if !resize && binding.pat.hir_id == ptr => binding.init?,
         hir::StmtKind::Semi(e) if resize && callee_input_param_binding(tcx, did, 0)? == ptr => {
@@ -285,9 +270,6 @@ fn checked_allocator(
     {
         return None;
     }
-    let hir::StmtKind::Expr(check) = check.kind else { return None };
-    let E::If(cond, failure, None) = check.kind else { return None };
-    let cond = utils::hir::unwrap_drop_temps(cond);
     let cond = if resize
         && let E::Binary(op, gate, test) = cond.kind
         && op.node == BinOpKind::And
@@ -303,12 +285,11 @@ fn checked_allocator(
     } else {
         cond
     };
-    let E::Block(failure, _) = failure.kind else { return None };
     let exit = failure.expr.or_else(|| match failure.stmts.last()?.kind {
         hir::StmtKind::Semi(e) => Some(e),
         _ => None,
     })?;
-    (tests_null(cond) && tcx.typeck(did).expr_ty(exit).is_never()).then_some(())
+    (utils::hir::tests_null(cond, ptr) && tcx.typeck(did).expr_ty(exit).is_never()).then_some(())
 }
 
 // A C pointer copy can move an owner only if the source is dead afterwards,
@@ -640,6 +621,22 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     ) -> Option<Flow> {
         let tcx = self.tcx;
         let mut flow = Flow::default();
+        let mut builders = FxHashSet::default();
+        for (&owner, &cursor) in &self.fresh_buffers.cursors {
+            let hir::Node::LetStmt(local) = tcx.parent_hir_node(owner) else { continue };
+            let Some(init) = local.init else { continue };
+            let Some(alloc) = hir_called_local_fn(tcx, init) else { continue };
+            if !byte_pointer(tcx.typeck(owner.owner).node_type(owner))
+                || !utils::hir::forwarding_allocator(tcx, alloc)
+            {
+                continue;
+            }
+            let hir::Node::LetStmt(borrow) = tcx.parent_hir_node(cursor) else { continue };
+            let Some(path) = borrow.init else { continue };
+            builders.insert(owner.owner.def_id);
+            flow.allocators.insert(alloc);
+            flow.transfers.insert(path.hir_id);
+        }
         for (&did, info) in &self.alloc_wrappers {
             if matches!(info, AllocWrapperInfo::Bytes { bytes_param: 0 })
                 && checked_allocator(tcx, did, &flow.allocators, false).is_some()
@@ -666,17 +663,18 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             let ty = tcx.fn_sig(did).instantiate_identity().skip_binder();
             if byte_pointer(ty.output())
-                && ty
-                    .inputs()
-                    .iter()
-                    .zip(&sig.input_decs)
-                    .any(|(&input, &kind)| {
-                        byte_pointer(input)
-                            && matches!(
-                                kind,
-                                Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false))
-                            )
-                    })
+                && (builders.contains(&did)
+                    || ty
+                        .inputs()
+                        .iter()
+                        .zip(&sig.input_decs)
+                        .any(|(&input, &kind)| {
+                            byte_pointer(input)
+                                && matches!(
+                                    kind,
+                                    Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false))
+                                )
+                        }))
                 && let Some(values) = return_values(tcx, did)
             {
                 flow.getters.push(did);
@@ -829,8 +827,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         for &did in &flow.getters {
             for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
                 if !flow.transfers.contains(&path)
-                    && !parent_expr(tcx, path)
-                        .is_some_and(|call| flow.transfers.contains(&call.hir_id))
+                    && !parent_expr(tcx, path).is_some_and(|call| {
+                        flow.transfers.contains(&call.hir_id)
+                            || (hir_called_local_fn(tcx, call) == Some(did)
+                                && self.buffer_use(call.hir_id, PtrKind::Slice(false)))
+                    })
                 {
                     flow.blocked.insert(Slot::Output(did));
                 }
@@ -890,7 +891,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let active = |id: HirId, slot| scopes.contains(&id.owner.def_id) && owners.contains(&slot);
         for (call, slot) in flow.allocations {
             if active(call, slot) {
-                self.fresh_buffers.allocations.insert(call);
+                self.fresh_buffers
+                    .allocations
+                    .insert(call, PtrKind::OptBoxedSlice);
             }
         }
         for (call, slot) in flow.copies {
@@ -976,6 +979,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     PtrKind::OptBoxedSlice,
                     DecisionReason::OwningArrayBoxedSlice,
                 );
+                if let Some(&cursor) = self.fresh_buffers.cursors.get(&id) {
+                    self.set_ownership_binding(
+                        cursor,
+                        PtrKind::SliceCursor(true),
+                        DecisionReason::ArrayNeedsCursor,
+                    );
+                }
                 self.raw_bridge_bindings.remove(&id);
             }
         }

@@ -135,7 +135,11 @@ pub fn collect_diffs_with_diagnostics<'tcx>(
                 decision
             } else if let Some(sig_input_dec) = sig_input_dec {
                 Some(sig_input_dec)
-            } else if let Some(returned_kind) = returned_output_locals.get(&local).copied() {
+            } else if let Some(returned_kind) = returned_output_locals.get(&local).copied()
+                // A scalar return can borrow the first element of a buffer.
+                // Preserve the local's full extent until that final borrow.
+                && !decision_maker.array_pointers[local]
+            {
                 decision_info = Some(DecisionInfo {
                     kind: Some(returned_kind),
                     events: vec![super::decision::DecisionInfoEvent {

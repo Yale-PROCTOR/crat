@@ -25,7 +25,7 @@ pub fn byte_string_source(expr: &Expr) -> &Expr {
     }
 }
 
-fn byte_literal(expr: &Expr) -> Option<String> {
+pub fn byte_literal(expr: &Expr) -> Option<String> {
     let lit = byte_string_source(expr);
     matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
         .then(|| pprust::expr_to_string(lit))
@@ -249,6 +249,21 @@ pub fn size_matches_type<'tcx>(
     ty: ty::Ty<'tcx>,
     def_id: LocalDefId,
 ) -> bool {
+    let bytes = |ty| {
+        let env = ty::TypingEnv::post_analysis(tcx, def_id);
+        tcx.layout_of(env.as_query_input(ty))
+            .ok()
+            .map(|layout| layout.size.bytes())
+    };
+    if let Some(size) = map.get_expr(crate::ast::unwrap_paren(size_expr).id, tcx)
+        && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = size.kind
+        && let Res::Def(DefKind::Const, id) = path.res
+        && tcx.typeck(size.hir_id.owner).expr_ty(size).is_usize()
+        && let Ok(constant) = tcx.const_eval_poly(id)
+        && let Some(value) = constant.try_to_scalar_int()
+    {
+        return bytes(ty).is_some_and(|n| value.to_bits(value.size()) == u128::from(n));
+    }
     if let ExprKind::Call(func, args) = &unwrap_cast_and_paren(size_expr).kind
         && let ExprKind::Path(_, call_path) = &func.kind
         && args.is_empty()
@@ -261,7 +276,7 @@ pub fn size_matches_type<'tcx>(
     {
         let typeck = tcx.typeck(ty_generic.hir_id.owner);
         let ty_generic = typeck.node_type(ty_generic.hir_id);
-        crate::ir::ty_size(ty_generic, def_id, tcx) == crate::ir::ty_size(ty, def_id, tcx)
+        bytes(ty).is_some_and(|size| bytes(ty_generic) == Some(size))
     } else {
         false
     }

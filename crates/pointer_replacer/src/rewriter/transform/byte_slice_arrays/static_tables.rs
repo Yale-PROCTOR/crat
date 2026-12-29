@@ -42,9 +42,28 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 matches!(tcx.parent_hir_node(*id), hir::Node::Param(_))
                     && is_c_exposed_fn(tcx, id.owner.def_id, exposed)
             })
+            || plan.selectors.iter().any(|(&did, uses)| {
+                is_c_exposed_fn(tcx, did, exposed)
+                    || path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()))
+                        .iter()
+                        .any(|path| !uses.contains(path))
+            })
         {
             return;
         }
+        for did in plan.selectors.keys() {
+            let sig = self.sig_decs.data.get_mut(did).unwrap();
+            sig.input_decs.fill(Some(PtrKind::Slice(false)));
+            sig.output_dec = Some(PtrKind::Slice(false));
+        }
+        for id in plan.strings {
+            self.set_ownership_binding(
+                id,
+                PtrKind::Slice(false),
+                DecisionReason::ReturnBorrowLifetimePlan,
+            );
+        }
+        self.array_views.c_strings.extend(plan.c_strings);
         let arrays = &mut self.byte_slice_arrays;
         arrays.tables.extend(plan.statics);
         arrays.table_bindings.extend(plan.bindings);
@@ -61,6 +80,9 @@ struct Tables {
     statics: FxHashMap<LocalDefId, Expr>,
     bindings: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
+    selectors: FxHashMap<LocalDefId, FxHashSet<HirId>>,
+    strings: FxHashSet<HirId>,
+    c_strings: FxHashSet<HirId>,
     has_literal: bool,
     cast: bool,
 }
@@ -71,25 +93,124 @@ fn table_type<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Option<bool> {
         .then_some(matches!(ty.kind(), ty::Array(..)))
 }
 
-fn literal_table(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<Expr> {
-    let hir::ExprKind::Array(values) = expr.kind else { return None };
-    let mut entries = Vec::new();
-    for value in values {
-        let lit = hir_unwrap_casts(value);
-        if let hir::ExprKind::Lit(l) = lit.kind
-            && matches!(&l.node, LitKind::ByteStr(s, _) if s.last() == Some(&0))
-        {
-            entries.push(tcx.sess.source_map().span_to_snippet(lit.span).ok()?);
-        } else if hir_is_null_like_ptr_arg(tcx, value) {
-            entries.push("&[]".to_string());
-        } else {
-            return None;
-        }
+fn array_base<'a>(value: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
+    let value = hir_unwrap_casts(value);
+    match value.kind {
+        hir::ExprKind::MethodCall(method, base, [], _) if method.ident.as_str() == "as_ptr" => base,
+        _ => value,
     }
-    Some(utils::expr!("&[{}]", entries.join(", ")))
+}
+
+fn literal(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<String> {
+    let lit = array_base(value);
+    let hir::ExprKind::Lit(l) = lit.kind else { return None };
+    if !matches!(&l.node, LitKind::ByteStr(s, _) if s.last() == Some(&0)) {
+        return None;
+    }
+    tcx.sess.source_map().span_to_snippet(lit.span).ok()
 }
 
 impl Tables {
+    // A helper may choose one of several literal strings or its translation.
+    // Preserve the existing borrow lifetime, widening the inputs and result
+    // together. A scalar reference to the first byte has no string extent.
+    fn selector(&mut self, v: &TransformVisitor<'_, '_>, did: LocalDefId) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = v.tcx;
+        let sig = v.sig_decs.data.get(&did)?;
+        let shared = |kind| matches!(kind, Some(PtrKind::Ref(false) | PtrKind::Slice(false)));
+        if sig.signature_locked
+            || !shared(sig.output_dec)
+            || sig.output_lifetime.is_none()
+            || !sig.input_decs.iter().copied().all(shared)
+            || sig
+                .input_lifetimes
+                .iter()
+                .any(|lt| *lt != sig.output_lifetime)
+        {
+            return None;
+        }
+        let params = tcx.hir_body_owned_by(did).params;
+        let mut bindings: FxHashSet<_> = params.iter().map(|p| p.pat.hir_id).collect();
+        let mut reads = FxHashSet::default();
+        let mut values = return_values(tcx, did)?;
+        while let Some(value) = values.pop() {
+            let value = value.peel_blocks();
+            if let E::If(_, then, Some(other)) = value.kind {
+                values.extend([then, other]);
+                continue;
+            }
+            let id = utils::hir::local_id(value)?;
+            reads.insert(value.hir_id);
+            if bindings.insert(id) {
+                let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
+                let init = local.init?;
+                let E::Call(func, [arg]) = init.kind else { return None };
+                let ty::FnDef(def, _) = tcx.typeck(did).expr_ty(func).kind() else { return None };
+                if crate::analyses::mir::foreign_c_symbol(tcx, *def)?.as_str() != "gettext"
+                    || !matches!(
+                        tcx.parent_hir_node(utils::hir::local_id(arg)?),
+                        hir::Node::Param(_)
+                    )
+                {
+                    return None;
+                }
+                reads.insert(arg.hir_id);
+                self.c_strings.insert(init.hir_id);
+            }
+        }
+        for id in bindings {
+            if !matches!(tcx.typeck(did).node_type(id).kind(), ty::RawPtr(byte, Mutability::Not) if *byte == tcx.types.i8)
+                || !shared(v.effective_ptr_kind(id))
+                || captured(tcx, id)
+            {
+                return None;
+            }
+            for path in path_uses(tcx, Res::Local(id)) {
+                if !reads.contains(&path)
+                    && !matches!(parent_expr(tcx, path)?.kind,
+                        E::Binary(op, ..) if matches!(op.node, BinOpKind::Eq | BinOpKind::Ne))
+                {
+                    return None;
+                }
+            }
+            self.strings.insert(id);
+        }
+        Some(())
+    }
+
+    fn entry(&mut self, v: &TransformVisitor<'_, '_>, value: &hir::Expr<'_>) -> Option<String> {
+        let tcx = v.tcx;
+        if let Some(bytes) = literal(tcx, value) {
+            return Some(bytes);
+        }
+        if hir_is_null_like_ptr_arg(tcx, value) {
+            return Some("&[]".to_string());
+        }
+        let hir::ExprKind::Call(func, args) = value.kind else { return None };
+        if tcx
+            .hir_body_const_context(value.hir_id.owner.def_id)
+            .is_some()
+        {
+            return None;
+        }
+        let did = hir_called_local_fn(tcx, value)?;
+        if !self.selectors.contains_key(&did) {
+            self.selector(v, did)?;
+        }
+        self.selectors.entry(did).or_default().insert(func.hir_id);
+        let mut inputs = Vec::new();
+        for arg in args {
+            inputs.push(format!("bytemuck::cast_slice({})", literal(tcx, arg)?));
+        }
+        self.cast = true;
+        Some(format!(
+            "bytemuck::cast_slice({}({}))",
+            hir_expr_snippet(tcx, func)?,
+            inputs.join(", ")
+        ))
+    }
+
     fn input(&mut self, v: &TransformVisitor<'_, '_>, expr: &hir::Expr<'_>) -> Option<Expr> {
         let tcx = v.tcx;
         if hir_is_null_like_ptr_arg(tcx, expr) {
@@ -99,17 +220,15 @@ impl Tables {
             hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr?,
             _ => expr,
         };
-        let expr = hir_unwrap_casts(expr);
-        let base = match expr.kind {
-            hir::ExprKind::MethodCall(method, base, [], _) if method.ident.as_str() == "as_ptr" => {
-                base
-            }
-            _ => expr,
-        };
-        if matches!(base.kind, hir::ExprKind::Array(_)) {
+        let base = array_base(expr);
+        if let hir::ExprKind::Array(values) = base.kind {
             table_type(tcx, tcx.typeck(base.hir_id.owner).expr_ty(base))?;
             self.has_literal = true;
-            return literal_table(tcx, base);
+            let entries = values
+                .iter()
+                .map(|value| self.entry(v, value))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(utils::expr!("&[{}]", entries.join(", ")));
         }
         let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = base.kind else { return None };
         self.follow(v, path.res)?;

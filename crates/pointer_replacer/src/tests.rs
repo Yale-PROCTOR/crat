@@ -3116,6 +3116,61 @@ unsafe fn run(text: *const i8, path: *const i8) -> i32 {
 }
 
 #[test]
+fn nullable_foreign_buffer_forwarded_to_a_raw_result_keeps_null() {
+    let code = r#"
+unsafe extern "C" {
+    fn getcwd(buf: *mut i8, size: usize) -> *mut i8;
+    fn strlen(s: *const i8) -> usize;
+}
+unsafe fn current() -> *mut i8 {
+    let p: *mut i8 = getcwd(std::ptr::null_mut(), 0);
+    if p.is_null() && std::hint::black_box(false) { std::process::abort(); }
+    return p;
+}
+pub unsafe fn read() -> usize {
+    let name = current();
+    if name.is_null() { return 0; }
+    strlen(name)
+}
+"#;
+    for input in [code.to_owned(), code.replace("return p;", "p")] {
+        run_test(
+            &input,
+            &["p: *mut i8", "p.is_null()"],
+            &["from_raw_parts_mut"],
+        );
+    }
+}
+
+#[test]
+fn translated_format_keeps_the_full_string_argument() {
+    let input = r#"
+unsafe extern "C" {
+    fn gettext(msg: *const i8) -> *mut i8;
+    fn dcgettext(domain: *const i8, msg: *const i8, category: i32) -> *mut i8;
+    fn printf(fmt: *const i8, ...) -> i32;
+}
+pub unsafe fn emit(name: *const i8) {
+    printf(gettext(b"%.*s\0" as *const u8 as *const i8), 8, name);
+}
+"#;
+    run_test(
+        input,
+        &["name: &[i8]", "printf(gettext("],
+        &["(name).first()"],
+    );
+    let domain = input
+        .replace("printf(gettext(", "printf(dcgettext(0 as *const i8, ")
+        .replace("), 8, name", ", 5), 8, name");
+    run_test(&domain, &["name: &[i8]", "printf(dcgettext("], &[]);
+    run_test(
+        &input.replace("%.*s", "%.*p"),
+        &["printf(gettext("],
+        &["name: &[i8]"],
+    );
+}
+
+#[test]
 fn sprintf_keeps_the_entire_selected_format() {
     run_test(
         r#"
@@ -3601,6 +3656,50 @@ pub unsafe fn named() {{
     run_test(&mixed, &[], &["&[&[u8]]"]);
     let unterminated = code.replace(r"two words\0", "two words");
     run_test(&unterminated, &[], &["&[&[u8]]"]);
+}
+
+#[test]
+fn inline_table_preserves_the_extent_of_selected_strings() {
+    let code = r#"
+unsafe extern "C" {
+    fn gettext(msg: *const i8) -> *mut i8;
+    fn fprintf(out: i32, format: *const i8, ...) -> i32;
+}
+unsafe fn choose(first: *const i8, other: *const i8) -> *const i8 {
+    let translated: *const i8 = gettext(first);
+    return if translated != first { translated } else if other != first { other } else { first };
+}
+unsafe fn print(rows: *const *const i8) {
+    if !(*rows.offset(1)).is_null() {
+        fprintf(1, gettext(b"%s %s\0" as *const u8 as *const i8), *rows, *rows.offset(1));
+    }
+}
+pub unsafe fn run() {
+    print([choose(b"two words\0" as *const u8 as *const i8, b"\0".as_ptr() as *const i8),
+           b"last\0" as *const u8 as *const i8, 0 as *const i8].as_ptr());
+}
+"#;
+    run_test(
+        code,
+        &[
+            "rows: &[&[u8]]",
+            "-> &'a [i8]",
+            "translated: &[i8]",
+            "CStr::from_ptr(gettext(",
+            "(translated).as_ptr() != (first).as_ptr()",
+            "rows[1].is_empty()",
+            "rows[1].as_ptr()",
+            r#"b"two words\0""#,
+        ],
+        &[".first()", "from_raw_parts", "*const *const i8"],
+    );
+    let unknown = code.replace("fn gettext", r#"#[link_name = "unknown"] fn gettext"#);
+    run_test(&unknown, &[], &["&[&[u8]]", "CStr::from_ptr"]);
+    let unterminated = code.replace(r"two words\0", "two words");
+    run_test(&unterminated, &[], &["&[&[u8]]", "CStr::from_ptr"]);
+    let escaped =
+        format!("{code} pub unsafe fn extra(p: *const i8) -> *const i8 {{ choose(p, p) }}");
+    run_test(&escaped, &[], &["&[&[u8]]", "CStr::from_ptr"]);
 }
 
 #[test]
@@ -8640,6 +8739,138 @@ pub unsafe fn clear(p: *mut Storage) {
     );
 }
 
+const CHECKED_ALLOCATION_WRAPPERS: &str = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn reallocarray(p: *mut c_void, count: usize, bytes: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+    fn memcpy(dst: *mut c_void, src: *const c_void, bytes: usize) -> *mut c_void;
+    fn puts(s: *const i8) -> i32;
+}
+unsafe fn fail() { std::process::abort(); }
+unsafe fn require<T>(p: *mut T) -> *mut T {
+    if p.is_null() { fail(); }
+    return p;
+}
+unsafe fn reserve<T>(len: usize) -> *mut T {
+    return require::<T>(malloc(len) as *mut T);
+}
+unsafe fn resize<T>(p: *mut T, n: usize, size: usize) -> *mut T {
+    let result = reallocarray(p as *mut c_void, n, size) as *mut T;
+    if result.is_null() && (p.is_null() || n != 0 && size != 0) { fail(); }
+    return result;
+}
+const EMPTY: *mut c_void = 0 as *mut c_void;
+unsafe fn reserve_many<T>(n: usize, size: usize) -> *mut T {
+    return resize::<T>(EMPTY as *mut T, n, size);
+}
+"#;
+
+#[test]
+fn checked_allocations_move_from_a_temporary_into_an_owned_array_field() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+#[derive(Clone, Copy)]
+struct Packet { len: usize, data: *mut i8 }
+unsafe fn new_packet(n: usize) -> *mut Packet {
+    let mut p = reserve::<Packet>(core::mem::size_of::<Packet>());
+    (*p).len = n;
+    (*p).data = reserve::<i8>((*p).len);
+    *(*p).data.offset(0) = 0;
+    return p;
+}
+unsafe fn expand(p: *mut Packet) {
+    let n = (*p).len;
+    let mut replacement = reserve_many::<i8>(4, n);
+    memcpy(replacement.offset(1) as *mut c_void, (*p).data as *const c_void, n);
+    free((*p).data as *mut c_void);
+    (*p).data = replacement;
+    (*p).len = 4 * n;
+}
+unsafe fn destroy(mut p: *mut Packet) {
+    free((*p).data as *mut c_void);
+    free(p as *mut c_void);
+}
+pub unsafe fn run(n: usize) {
+    if n > 0 {
+        let mut p = new_packet(n);
+        expand(p);
+        puts((*p).data.offset(1));
+        destroy(p);
+    }
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &[
+            "data: Box<[i8]>",
+            "Option<Box<crate::Packet>>",
+            "replacement: Box<[i8]>",
+            "usize::checked_mul",
+        ],
+        &[
+            "reserve::<Packet>",
+            "reserve_many::<i8>",
+            "free((*p)",
+            "Box::from_raw",
+        ],
+    );
+    for rejected in [
+        code.replace("malloc(len)", "malloc(len + 1)"),
+        code.replace("EMPTY as *mut T", "1usize as *mut T"),
+        code.replace(
+            "return p;\n}\nunsafe fn reserve",
+            "return 0 as *mut T;\n}\nunsafe fn reserve",
+        ),
+    ] {
+        run_test(&rejected, &["data: *mut i8"], &["usize::checked_mul"]);
+    }
+}
+
+#[test]
+fn checked_allocations_support_a_temporary_cursor_before_return() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+unsafe fn repeated(n: usize) -> *mut i8 {
+    let mut data = reserve_many::<i8>(n, 2);
+    let mut cursor = data;
+    let mut i = 0;
+    while i < n {
+        *cursor = 42;
+        cursor = cursor.offset(2);
+        i += 1;
+    }
+    *cursor.offset(-1) = 0;
+    return data;
+}
+unsafe fn read(s: *const i8) -> i8 { *s.offset(0) }
+unsafe fn direct(n: usize) -> i8 { read(repeated(n)) }
+unsafe fn saved(n: usize) -> i8 {
+    let mut copy = repeated(n);
+    let first = read(copy);
+    free(copy as *mut c_void);
+    first
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &["Option<Box<[i8]>>", "SliceCursorMut", "usize::checked_mul"],
+        &["reserve_many::<i8>", "from_raw_parts("],
+    );
+    run_test(
+        &code.replace("*cursor = 42;", "*data = 0; *cursor = 42;"),
+        &["reserve_many::<i8>"],
+        &["usize::checked_mul"],
+    );
+}
+
 #[test]
 fn fresh_buffer_wrapper_returns_preserve_ownership_across_growth_and_moves() {
     run_test(
@@ -10463,6 +10694,54 @@ pub unsafe fn maybe(flag: bool, x: *mut i32) -> *mut i32 {
             "None",
         ],
         &["-> &'a mut i32", "panic!()"],
+    );
+}
+
+#[test]
+fn returning_one_element_preserves_a_nullable_buffer_until_return() {
+    run_test(
+        r#"
+struct Storage { inline: [u8; 8], saved: *mut u8 }
+unsafe fn fill(dst: *mut u8) {
+    *dst.offset(3) = 42;
+}
+unsafe fn first(storage: *mut Storage) -> *mut u8 {
+    let mut dst = (*storage).saved;
+    if dst.is_null() {
+        dst = (*storage).inline.as_mut_ptr();
+    }
+    fill(dst);
+    dst
+}
+"#,
+        &["dst: &mut [u8]", "dst.is_empty()", ".first_mut()"],
+        &["if false", "std::slice::from_mut("],
+    );
+}
+
+#[test]
+fn a_returned_buffer_keeps_its_extent_through_a_shared_forwarder() {
+    run_test(
+        r#"
+struct Storage { inline: [u8; 8] }
+unsafe fn buffer(storage: *mut Storage, active: bool) -> *mut u8 {
+    let result = if active {
+        (*storage).inline.as_mut_ptr()
+    } else {
+        core::ptr::null_mut()
+    };
+    result
+}
+unsafe fn view(storage: *mut Storage, active: bool) -> *const u8 {
+    buffer(storage, active)
+}
+unsafe fn read(storage: *mut Storage, active: bool) -> u8 {
+    let ptr = view(storage, active);
+    if ptr.is_null() { 0 } else { *ptr.offset(3) }
+}
+"#,
+        &["-> &'a mut [u8]", "-> &'a [u8]", "ptr.is_empty()"],
+        &[".first_mut()", "from_raw_parts"],
     );
 }
 

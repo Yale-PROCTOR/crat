@@ -35,9 +35,30 @@ fn zero_value<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, owner: LocalDefId) 
             "::std::array::from_fn(|_| {})",
             zero_value(tcx, *elem, owner)?
         ),
-        ty::Adt(adt, _) if adt.is_union() => {
-            let name = super::resource::counter(tcx, ty)?;
-            format!("crate::{} {{ {name}: 0 }}", tcx.def_path_str(adt.did()))
+        // Initializing one full-width member also zeroes the other numeric views.
+        ty::Adt(adt, args)
+            if adt.is_union()
+                && adt.did().is_local()
+                && adt.repr().c()
+                && matches!(tcx.def_kind(tcx.parent(adt.did())), DefKind::Mod)
+                && adt
+                    .all_fields()
+                    .all(|f| is_numeric_or_numeric_array(f.ty(tcx, args))) =>
+        {
+            let env = ty::TypingEnv::post_analysis(tcx, owner);
+            let size = tcx.layout_of(env.as_query_input(ty)).ok()?.size;
+            let field = adt.all_fields().find(|f| {
+                f.vis.is_accessible_from(owner.to_def_id(), tcx)
+                    && tcx
+                        .layout_of(env.as_query_input(f.ty(tcx, args)))
+                        .is_ok_and(|layout| layout.size == size)
+            })?;
+            let value = zero_value(tcx, field.ty(tcx, args), owner)?;
+            format!(
+                "crate::{} {{ {}: {value} }}",
+                tcx.def_path_str(adt.did()),
+                field.ident(tcx)
+            )
         }
         ty::Adt(adt, args)
             if adt.is_struct()
@@ -209,20 +230,34 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     pub fn transform_memset(&mut self, s: &Expr, c: &Expr, n: &Expr) -> Option<Expr> {
-        if let ExprKind::AddrOf(_, Mutability::Mut, pointee) = &unwrap_cast_and_paren(s).kind
+        let ptr = self.array_of_ptr_or_offset(s, true);
+        let record = if let ExprKind::AddrOf(_, Mutability::Mut, pointee) =
+            &unwrap_cast_and_paren(s).kind
             && let Some(value) = self
                 .ast_to_hir
                 .get_expr(utils::ast::unwrap_paren(pointee).id, self.tcx)
             && super::unix::record_place(self.tcx, value)
-            && let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value)
-            && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
-            && utils::ir::bytes::size_matches_type(
-                &self.ast_to_hir,
-                self.tcx,
-                n,
+        {
+            let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value);
+            Some((
+                pprust::expr_to_string(pointee),
                 ty,
                 value.hir_id.owner.def_id,
-            )
+            ))
+        } else if let Some(ptr) = &ptr
+            && let Some(base) = self.ast_to_hir.get_expr(ptr.array.id, self.tcx)
+        {
+            Some((
+                format!("{}[0]", ptr.slice(true)),
+                ptr.ty,
+                base.hir_id.owner.def_id,
+            ))
+        } else {
+            None
+        };
+        if let Some((place, ty, owner)) = record
+            && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
+            && utils::ir::bytes::size_matches_type(&self.ast_to_hir, self.tcx, n, ty, owner)
         {
             if self.bytemuck_derives.require_type(
                 self.tcx,
@@ -232,8 +267,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             ) {
                 self.bytemuck = true;
                 return Some(utils::expr!(
-                    "bytemuck::bytes_of_mut(&mut ({})).fill(({}) as u8)",
-                    pprust::expr_to_string(pointee),
+                    "bytemuck::bytes_of_mut(&mut ({place})).fill(({}) as u8)",
                     pprust::expr_to_string(c)
                 ));
             }
@@ -241,11 +275,11 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 .ast_to_hir
                 .get_expr(utils::ast::unwrap_paren(c).id, self.tcx)?;
             if super::errno::eval_to_int(fill, self.tcx)? == 0 {
-                let init = zero_value(self.tcx, ty, value.hir_id.owner.def_id)?;
-                return Some(utils::expr!("{} = {init}", pprust::expr_to_string(pointee)));
+                let init = zero_value(self.tcx, ty, owner)?;
+                return Some(utils::expr!("{place} = {init}"));
             }
         }
-        let ptr = self.array_of_ptr_or_offset(s, true)?;
+        let ptr = ptr?;
         if self.current_fn_has_raw_deref
             && (!ptr.is_plain() || (!ptr.ty.is_numeric() && !is_i8_or_u8(ptr.ty, self.tcx)))
         {
@@ -387,26 +421,14 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 (&*call.receiver, &*call.args[0]),
                 (&*call.args[0], &*call.receiver),
             ] {
-                if let ExprKind::Call(func, args) = &unwrap_cast_and_paren(operand_1).kind
-                    && let ExprKind::Path(_, call_path) = &func.kind
-                    && let Some(func_name) = get_fn_name_from_expr(func)
-                    && func_name == sym::size_of
-                    && args.is_empty()
-                    && let Some(last_seg) = call_path.segments.last()
-                    && let Some(box GenericArgs::AngleBracketed(AngleBracketedArgs {
-                        args, ..
-                    })) = &last_seg.args
-                    && let Some(AngleBracketedArg::Arg(GenericArg::Type(box ty_generic))) =
-                        args.first()
-                    && let Some(ty_generic) = self.ast_to_hir.get_ty(ty_generic.id, self.tcx)
-                {
-                    let typeck = self.tcx.typeck(ty_generic.hir_id.owner);
-                    let ty_generic = typeck.node_type(ty_generic.hir_id);
-                    if utils::ir::ty_size(ty_generic, def_id, self.tcx)
-                        == utils::ir::ty_size(ty, def_id, self.tcx)
-                    {
-                        return Some(operand_2.clone());
-                    }
+                if utils::ir::bytes::size_matches_type(
+                    &self.ast_to_hir,
+                    self.tcx,
+                    operand_1,
+                    ty,
+                    def_id,
+                ) {
+                    return Some(operand_2.clone());
                 }
             }
         }
@@ -519,6 +541,15 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         } else {
             expr
         };
+        if !mutable && let Some(literal) = utils::ir::bytes::byte_literal(expr) {
+            return Some(ArrayPtr {
+                array: expr,
+                ty: self.tcx.types.u8,
+                slice_expr: Some(literal),
+                reborrow: false,
+                offset: None,
+            });
+        }
         if let Some((array, ty)) = utils::ir::array_of_as_ptr(expr, &self.ast_to_hir, self.tcx) {
             if mutable && shared_address(expr) {
                 return None;
@@ -527,7 +558,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             return Some(ArrayPtr {
                 array,
                 ty,
-                cursor_slice: None,
+                slice_expr: None,
                 reborrow: self
                     .tcx
                     .typeck(hir.hir_id.owner)
@@ -544,7 +575,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             return Some(ArrayPtr {
                 array: &call.receiver,
                 ty,
-                cursor_slice: Some(slice),
+                slice_expr: Some(slice),
                 reborrow: false,
                 offset: None,
             });
@@ -567,7 +598,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             Some(ArrayPtr {
                 array,
                 ty,
-                cursor_slice: None,
+                slice_expr: None,
                 reborrow: false,
                 offset: Some(&call.args[0]),
             })
@@ -594,14 +625,14 @@ fn addr_of_pointee(expr: &Expr) -> Option<&Expr> {
 struct ArrayPtr<'e, 'tcx> {
     array: &'e Expr,
     ty: ty::Ty<'tcx>,
-    cursor_slice: Option<String>,
+    slice_expr: Option<String>,
     reborrow: bool,
     offset: Option<&'e Expr>,
 }
 
 impl ArrayPtr<'_, '_> {
     fn slice(&self, mutable: bool) -> String {
-        if let Some(slice) = &self.cursor_slice {
+        if let Some(slice) = &self.slice_expr {
             return slice.clone();
         }
         let array = pprust::expr_to_string(self.array);
@@ -630,7 +661,7 @@ impl ArrayPtr<'_, '_> {
     // pointer arithmetic emitted by pointer. Only repeatable places can
     // identify a common allocation without evaluating a receiver twice.
     fn copy_range(&self) -> Option<(&Expr, String)> {
-        if self.cursor_slice.is_some() {
+        if self.slice_expr.is_some() {
             return None;
         }
         let mut base = utils::ast::unwrap_paren(self.array);
@@ -666,7 +697,7 @@ impl ArrayPtr<'_, '_> {
     }
 
     fn is_plain(&self) -> bool {
-        self.offset.is_none() && self.cursor_slice.is_none()
+        self.offset.is_none() && self.slice_expr.is_none()
     }
 }
 
@@ -683,14 +714,4 @@ fn is_numeric_or_numeric_array(ty: ty::Ty<'_>) -> bool {
 
 fn is_i8_or_u8<'tcx>(ty: ty::Ty<'tcx>, tcx: ty::TyCtxt<'tcx>) -> bool {
     ty == tcx.types.i8 || ty == tcx.types.u8
-}
-
-fn get_fn_name_from_expr(expr: &Expr) -> Option<Symbol> {
-    if let ExprKind::Path(_, path) = &expr.kind
-        && let Some(segment) = path.segments.last()
-    {
-        Some(segment.ident.name)
-    } else {
-        None
-    }
 }

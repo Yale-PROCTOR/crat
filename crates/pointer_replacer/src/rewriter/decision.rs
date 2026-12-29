@@ -98,7 +98,7 @@ pub struct DecisionMaker<'tcx> {
     tcx: TyCtxt<'tcx>,
     pub(crate) opaque_pointer_fields: bool,
     mutable_pointers: IndexVec<Local, bool>,
-    array_pointers: IndexVec<Local, bool>,
+    pub(super) array_pointers: IndexVec<Local, bool>,
     _owning_pointers: IndexVec<Local, bool>,
     _output_params: DenseBitSet<Local>,
     promoted_mut_refs: DenseBitSet<Local>,
@@ -545,7 +545,9 @@ impl SigDecision {
                 *lifetime = None;
             }
         }
-        if !decision_carries_lifetime(self.output_dec) {
+        if !decision_carries_lifetime(self.output_dec)
+            && !matches!(self.output_dec, Some(PtrKind::Slice(_)))
+        {
             self.output_lifetime = None;
         }
     }
@@ -817,6 +819,10 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
 
     let return_kind = if slice_element {
         PtrKind::OptRef(false)
+    } else if decision_maker.array_pointers[return_local]
+        && !decision_maker.needs_cursor.contains(return_local)
+    {
+        PtrKind::Slice(output_mutability.is_mut())
     } else if return_nullable {
         PtrKind::OptRef(output_mutability.is_mut())
     } else {

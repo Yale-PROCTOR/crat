@@ -53,22 +53,7 @@ pub enum CallKind {
     Dynamic,
 }
 
-pub fn foreign_c_symbol(tcx: TyCtxt<'_>, callee: DefId) -> Option<Symbol> {
-    (tcx.is_foreign_item(callee)
-        && matches!(
-            tcx.fn_sig(callee)
-                .instantiate_identity()
-                .skip_binder()
-                .abi
-                .name(),
-            "C" | "C-unwind" | "system" | "system-unwind"
-        ))
-    .then(|| {
-        tcx.codegen_fn_attrs(callee)
-            .link_name
-            .unwrap_or_else(|| tcx.item_name(callee))
-    })
-}
+pub use utils::hir::foreign_c_symbol;
 
 impl CallKind {
     pub fn new<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> CallKind {

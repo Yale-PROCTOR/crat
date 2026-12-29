@@ -439,6 +439,21 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                     }
                 }
                 CallKind::LibC(ident) => {
+                    // Translated formats retain the source argument types, even
+                    // if a translation reorders them. Infer extents from the
+                    // message id and leave the actual lookup in the program.
+                    let message = match (ident.as_str(), args) {
+                        ("gettext", [msg])
+                        | ("dgettext", [_, msg])
+                        | ("dcgettext", [_, msg, _]) => Some(msg),
+                        _ => None,
+                    };
+                    if let Some(msg) = message.and_then(|m| m.node.place())
+                        && let Some(&format) = self.string_literals.get(&msg.local)
+                        && let Some(result) = destination.as_local()
+                    {
+                        self.string_literals.insert(result, format);
+                    }
                     libc_call(
                         destination,
                         args,

@@ -13,6 +13,7 @@ pub(super) fn find_alloc_funcs(
     tcx: TyCtxt<'_>,
 ) -> FxHashSet<LocalDefId> {
     let mut call_graph = FxHashMap::default();
+    let mut typed = Vec::new();
     let mut assigns = FxHashMap::default();
     for item_id in tcx.hir_free_items() {
         let item = tcx.hir_item(item_id);
@@ -26,6 +27,9 @@ pub(super) fn find_alloc_funcs(
             continue;
         };
         if !ty.is_c_void(tcx) {
+            if utils::hir::forwarding_allocator(tcx, local_def_id) {
+                typed.push(local_def_id);
+            }
             continue;
         }
         let body = if config.use_optimized_mir {
@@ -60,6 +64,9 @@ pub(super) fn find_alloc_funcs(
             }
         }
     }
+    // The void-pointer search accepts any allocating return path. Keep it
+    // separate from typed wrappers that always forward a fresh allocation.
+    alloc_fns.extend(typed);
     alloc_fns
 }
 

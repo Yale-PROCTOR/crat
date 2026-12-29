@@ -2220,6 +2220,47 @@ pub unsafe fn write(mut out: Option<Box<[i8]>>, n: i64) -> i32 {
 }
 
 #[test]
+fn memcpy_keeps_the_byte_count_when_copying_from_a_literal() {
+    run_test(
+        r#"
+extern "C" { fn memcpy(p: *mut core::ffi::c_void, q: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void; }
+unsafe fn copy(dst: &mut [i8]) {
+    memcpy(dst.as_mut_ptr() as *mut _, b"a\0b\0" as *const u8 as *const _, 3);
+}
+"#,
+        &["copy_from_slice", r#"b"a\0b\0""#],
+        &["memcpy(dst.", "CStr::"],
+    );
+}
+
+#[test]
+fn memset_zeroes_one_record_through_a_slice_with_a_full_word_union() {
+    let input = r#"
+#[repr(C)]
+union Word { tag: u8, number: u32, bytes: [u8; 4] }
+#[repr(C)]
+struct Record { length: i32, value: Word }
+const BYTES: usize = core::mem::size_of::<Record>();
+extern "C" { fn memset(p: *mut core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void; }
+unsafe fn reset(buf: &mut [Record]) {
+    memset(buf.as_mut_ptr() as *mut _, 0, BYTES);
+}
+"#;
+    run_test(
+        input,
+        &["[0] =", "length: 0", "number: 0"],
+        &["memset(buf.", "tag: 0"],
+    );
+    for code in [
+        input.replace("size_of::<Record>", "size_of::<Word>"),
+        input.replace(", 0, BYTES", ", 1, BYTES"),
+        input.replace("tag: u8", "tag: *mut i8"),
+    ] {
+        run_test(&code, &["memset(buf."], &["number: 0"]);
+    }
+}
+
+#[test]
 fn memset_zeroes_nullable_fields_without_filling_arbitrary_bytes() {
     let code = r#"
 #[repr(C)]
@@ -4173,6 +4214,23 @@ fn spawn_preserves_path_offsets_and_requires_whole_command_views() {
 
 #[test]
 fn spawn_search_borrows_the_environment_while_the_cursor_advances() {
+    let direct = FORWARDED_COMMAND
+        .replace(
+            "fn calloc(",
+            "fn getenv(name: *const i8) -> *mut i8; fn calloc(",
+        )
+        .replace(
+            "launch(actions, argv, file)",
+            r#"
+            let path: *const i8 = getenv(b"PATH\0" as *const u8 as *const i8);
+            if path.is_null() { return 1; }
+            launch(actions, argv, path)"#,
+        );
+    run_test(
+        &direct,
+        &["path: &[i8]", "::std::env::var_os", "is_empty()"],
+        &["getenv(b"],
+    );
     let code = FORWARDED_COMMAND
         .replace(
             "fn calloc(",
