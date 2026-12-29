@@ -3240,3 +3240,216 @@ pub unsafe fn run(out:&mut[i8])->i32 {
         &["Argument::"],
     );
 }
+
+fn getopt_program(functions: &str) -> String {
+    format!(
+        r#"
+extern "C" {{
+    fn getopt(n: i32, v: *const *mut i8, spec: *const i8) -> i32;
+    fn getopt_long(n: i32, v: *const *mut i8, spec: *const i8, opts: *const Opt, index: *mut i32) -> i32;
+    static mut optarg: *mut i8;
+    static mut optind: i32;
+    static mut opterr: i32;
+    static mut optopt: i32;
+}}
+#[repr(C)]
+struct Opt {{ name: *const i8, has_arg: i32, flag: *mut i32, val: i32 }}
+{functions}
+pub fn main() {{
+    let mut args: Vec<*mut i8> = Vec::new();
+    for arg in std::env::args() {{
+        args.push(std::ffi::CString::new(arg).unwrap().into_raw());
+    }}
+    args.push(std::ptr::null_mut());
+    unsafe {{ std::process::exit(entry((args.len() - 1) as i32, &mut args)) }}
+}}
+"#
+    )
+}
+
+#[test]
+fn getopt_preserves_the_ordered_views_and_advances_the_option_value() {
+    let code = getopt_program(
+        r#"
+unsafe fn entry(n: i32, mut args: &mut [*mut i8]) -> i32 {
+    opterr = 0;
+    let mut saved: &[i8] = &[];
+    loop {
+        let c = getopt(n, args.as_ptr(), b"-a:h\0" as *const u8 as *const i8);
+        if c == -1 { break; }
+        if c == 97 {
+            if *optarg == 45 { optarg = optarg.offset(1); }
+            saved = if optarg.is_null() { &[] } else { std::slice::from_raw_parts(optarg, 2_000_000) };
+        } else if c == 63 { return optopt; }
+    }
+    if optind < n {
+        let value = if args[optind as usize].is_null() { &[] }
+            else { std::slice::from_raw_parts(args[optind as usize], 2_000_000) };
+        return (saved == value) as i32;
+    }
+    0
+}"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "::proctor_libc::Getopt::new()",
+            "args_os()",
+            "&mut [&[i8]]",
+            "___options.opterr = 0",
+            "___options.getopt(",
+            "Some(&___options.optarg.unwrap()",
+            "return ___options.optopt",
+            "args[___options.optind as usize]",
+        ],
+        &[
+            ".into_raw()",
+            "from_raw_parts",
+            "*optarg",
+            "args[optind as",
+            "getopt(n, args",
+        ],
+    );
+    assert!(result.bytemuck && result.proctor_libc);
+}
+
+#[test]
+fn getopt_long_maps_flags_table_sentinel_and_selected_index() {
+    let code = getopt_program(
+        r#"
+const REQUIRED: i32 = 1;
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let mut mode = 0;
+    let mut index = -1;
+    let opts = [
+        { let init = Opt {name: b"one\0" as *const u8 as *const i8, has_arg: 0, flag: &mut mode, val: 1}; init },
+        Opt {name: b"two\0" as *const u8 as *const i8, has_arg: REQUIRED, flag: &mut mode, val: 2},
+        Opt {name: b"three\0" as *const u8 as *const i8, has_arg: 2, flag: std::ptr::null_mut(), val: 4},
+        Opt {name: 0 as *const i8, has_arg: 0, flag: 0 as *mut i32, val: 0}
+    ];
+    loop {
+        let result = getopt_long(n, v.as_ptr(), b"+a\0" as *const u8 as *const i8, opts.as_ptr(), &mut index);
+        if result == -1 { return mode + index; }
+    }
+}"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "___options.getopt_long(",
+            "OptionArgument::None",
+            "OptionArgument::Required",
+            "OptionArgument::Optional",
+            "mode = ___flag",
+            "index = ___index",
+        ],
+        &["let opts =", "opts.as_ptr()", "flag: Some(1)"],
+    );
+    assert_eq!(
+        result.code.matches("::proctor_libc::LongOption {").count(),
+        3
+    );
+    assert_eq!(result.code.matches("flag: Some(0)").count(), 2);
+}
+
+#[test]
+fn getopt_threads_state_through_private_helpers_and_uses_the_whole_argument_array() {
+    let code = getopt_program(
+        r#"
+unsafe fn position() -> i32 { optind }
+unsafe fn helper() -> i32 { position() + 1 }
+unsafe fn scan(n: i32, v: Option<&mut *mut i8>) {
+    while getopt(n, v.as_deref().map_or(std::ptr::null(), |p| p), b"f\0" as *const u8 as *const i8) != -1 {}
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    scan(n, v.first_mut());
+    helper() + optind
+}"#,
+    );
+    run_test(
+        &code,
+        &[
+            "scan<'___args>",
+            "___options.getopt(",
+            "___options.optind",
+            "helper(&___options)",
+            "position(&___options)",
+        ],
+        &[".first_mut()", ".map_or("],
+    );
+}
+
+#[test]
+fn getopt_keeps_the_permuted_slots_alive_for_a_returned_operand_pointer() {
+    let code = getopt_program(
+        r#"
+unsafe fn scan(n: i32, v: &mut [*mut i8]) -> *mut *mut i8 {
+    while getopt(n, v.as_ptr(), b"h\0" as *const u8 as *const i8) != -1 {}
+    v.as_mut_ptr().add(optind as usize)
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let rest = scan(n, v);
+    (*rest).is_null() as i32
+}"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "___arg_ptrs: &mut Vec<*mut i8>",
+            "___options.optind as usize",
+            "let mut ___arg_ptrs = Vec::new()",
+            "scan(n, v, &mut ___options, &mut ___arg_ptrs)",
+        ],
+        &[".into_raw()"],
+    );
+    let scan = result.code.find("___options.getopt(").unwrap();
+    let project = result.code.find("*___arg_ptrs =").unwrap();
+    assert!(scan < project);
+}
+
+#[test]
+fn getopt_keeps_the_original_state_for_indirect_readers() {
+    let code = getopt_program(
+        r#"
+unsafe fn position() -> i32 { optind }
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let read: unsafe fn() -> i32 = position;
+    while getopt(n, v.as_ptr(), b"f\0" as *const u8 as *const i8) != -1 {}
+    read()
+}"#,
+    );
+    run_test(
+        &code,
+        &["getopt(n, v.as_ptr()", ".into_raw()"],
+        &["::proctor_libc::Getopt", "___options"],
+    );
+}
+
+#[test]
+fn getopt_keeps_unrecognized_and_unsafe_to_borrow_scans_intact() {
+    let source = r#"
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    loop {
+        let c = getopt(n, v.as_ptr(), b"f:\0" as *const u8 as *const i8);
+        if c == -1 { break; }
+        ACTION
+    }
+    optind
+}"#;
+    for action in [
+        "*optarg = 0;",
+        "optarg.write(0);",
+        "if v[*optarg as usize].is_null() { break; }",
+        "optarg = std::ptr::null_mut();",
+        "optarg = optarg.offset(-1);",
+        "let mut p; p = optarg.offset(1);",
+        "let _p = &raw mut optind;",
+        "let _ = getopt(n, v.as_ptr(), b\"x\\0\" as *const u8 as *const i8);",
+    ] {
+        run_test(
+            &getopt_program(&source.replace("ACTION", action)),
+            &["getopt(n, v.as_ptr()", ".into_raw()"],
+            &["::proctor_libc::Getopt", "___options"],
+        );
+    }
+}

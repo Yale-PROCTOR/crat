@@ -122,6 +122,19 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     fn byte_slice(&mut self, s: &Expr, signed: bool, mutable: bool) -> Option<String> {
+        if !mutable
+            && let Some(id) = self
+                .ast_to_hir
+                .local_map
+                .get(&utils::ast::unwrap_cast_and_paren(s).id)
+            && let Some(view) = self.option_views.get(id)
+        {
+            if signed {
+                return Some(view.clone());
+            }
+            self.bytemuck = true;
+            return Some(format!("::bytemuck::cast_slice::<_, u8>({view})"));
+        }
         // A const-to-mut pointer cast does not change a read-only byte view.
         let s = if !mutable
             && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind

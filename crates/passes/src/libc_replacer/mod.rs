@@ -22,6 +22,7 @@ use utils::{
 use crate::libc_replacer::errno::ErrorCode;
 
 mod errno;
+mod getopt;
 mod mem_utils;
 mod resolver;
 mod socket;
@@ -100,6 +101,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
+        option_views: FxHashMap::default(),
         end_views: FxHashMap::default(),
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
@@ -120,6 +122,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     };
     visitor.collect_descriptors(&krate);
     visitor.collect_forwarders(&krate, exports);
+    visitor.recover_getopt(&mut krate, exports);
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
@@ -162,6 +165,7 @@ struct TransformVisitor<'tcx> {
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
+    option_views: FxHashMap<HirId, String>,
     end_views: FxHashMap<HirId, strto::EndView>,
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
