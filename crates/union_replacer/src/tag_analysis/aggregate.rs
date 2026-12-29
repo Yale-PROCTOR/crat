@@ -320,9 +320,7 @@ mod tree {
         .unwrap()
     }
 
-    #[test]
-    fn indexed_constructor_preserves_initializers_and_copies_before_recursive_calls() {
-        let src = r#"
+    const INDEXED_SOURCE: &str = r#"
 mod pool {
     const DATA: u32 = 2;
     const LINK: u32 = 7;
@@ -360,6 +358,10 @@ mod pool {
     }
 }
 "#;
+
+    #[test]
+    fn indexed_constructor_preserves_initializers_and_copies_before_recursive_calls() {
+        let src = INDEXED_SOURCE;
         let code = rewrite(src).unwrap();
         run_compiler_on_str(&code, utils::type_check).expect(&code);
         for expected in [
@@ -391,6 +393,45 @@ mod pool {
                 "(*item).data.link.left = 0; if (*item).kind",
             ),
             src.replace("(*n).kind = kind;", "let _seen = kind; (*n).kind = kind;"),
+        ] {
+            assert!(rewrite(&unsupported).is_none(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn indexed_constructor_delays_borrow_of_a_temporary_slot_until_after_calls() {
+        let src = INDEXED_SOURCE
+            .replace(
+                "unsafe fn edge(p: *mut Pool, take: fn() -> usize) {",
+                "unsafe fn take(p: *mut Pool) -> usize { (*p).next -= 1; (*p).next }
+             unsafe fn edge(p: *mut Pool) {",
+            )
+            .replace(
+                "(*(*p).nodes.add(j)).data.link.right = take();
+        (*(*p).nodes.add(j)).data.link.left = take();",
+                "let mut slot = &mut *(*p).nodes.offset(j as isize) as *mut Node;
+             (*slot).data.link.right = take(p);
+             (*slot).data.link.left = take(p);",
+            );
+        let code = rewrite(&src).unwrap();
+        run_compiler_on_str(&code, utils::type_check).expect(&code);
+        assert!(!code.contains("slot"), "{code}");
+        assert!(
+            code.contains("(*(*p).nodes.offset(j as isize)).data"),
+            "{code}"
+        );
+        assert_eq!(code.matches("take(p)").count(), 2);
+        assert!(code.find("right: take(p)").unwrap() < code.find("left: take(p)").unwrap());
+
+        for unsupported in [
+            src.replace("offset(j as isize)", "offset(0)"),
+            src.replace("left = take(p);", "left = take(p); (*slot).used = 1;"),
+            src.replace("left = take(p);", "left = (*slot).used as usize;"),
+            src.replace("(*p).next -= 1;", "(*p).nodes = (*p).nodes.add(1);"),
+            src.replace(
+                "unsafe fn take(p: *mut Pool) -> usize { (*p).next -= 1; (*p).next }",
+                "extern \"C\" { fn take(p: *mut Pool) -> usize; }",
+            ),
         ] {
             assert!(rewrite(&unsupported).is_none(), "{unsupported}");
         }

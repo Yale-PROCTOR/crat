@@ -19,7 +19,7 @@ struct Slot {
     index: HirId,
 }
 
-fn slot(tcx: TyCtxt<'_>, obj: &Expr<'_>) -> Option<Slot> {
+fn slot<'tcx>(tcx: TyCtxt<'tcx>, obj: &'tcx Expr<'tcx>) -> Option<(Slot, &'tcx Expr<'tcx>)> {
     let E::Unary(UnOp::Deref, mut ptr) = obj.kind else { return None };
     if let Some(id) = local(ptr) {
         let Node::LetStmt(stmt) = tcx.parent_hir_node(id) else { return None };
@@ -49,11 +49,50 @@ fn slot(tcx: TyCtxt<'_>, obj: &Expr<'_>) -> Option<Slot> {
     } else {
         arg
     };
-    Some(Slot {
+    let place = Slot {
         owner,
         array,
         index: local(index)?,
-    })
+    };
+    Some((place, ptr))
+}
+
+// Recreate a short-lived slot pointer after evaluating the payload. A
+// helper taking the owner may use other fields, but must leave the pool
+// and the selected index alone.
+fn stable_slot(tcx: TyCtxt<'_>, place: &Slot, rhs: &Expr<'_>) -> Option<()> {
+    let in_rhs = |id| id == rhs.hir_id || tcx.hir_parent_iter(id).any(|(p, _)| p == rhs.hir_id);
+    if path_uses(tcx, Res::Local(place.index))
+        .into_iter()
+        .any(in_rhs)
+    {
+        return None;
+    }
+    for id in path_uses(tcx, Res::Local(place.owner))
+        .into_iter()
+        .filter(|&id| in_rhs(id))
+    {
+        let array = place.array?;
+        let E::Call(callee, args) = rhs.kind else { return None };
+        let E::Path(QPath::Resolved(_, path)) = callee.kind else { return None };
+        let Res::Def(DefKind::Fn, def) = path.res else { return None };
+        let i = args.iter().position(|arg| arg.hir_id == id)?;
+        let param = tcx
+            .hir_maybe_body_owned_by(def.as_local()?)?
+            .params
+            .get(i)?;
+        let PatKind::Binding(_, binding, _, None) = param.pat.kind else { return None };
+        for use_id in path_uses(tcx, Res::Local(binding)) {
+            let Node::Expr(deref) = tcx.parent_hir_node(use_id) else { return None };
+            let E::Unary(UnOp::Deref, _) = deref.kind else { return None };
+            let Node::Expr(projection) = tcx.parent_hir_node(deref.hir_id) else { return None };
+            let E::Field(_, field) = projection.kind else { return None };
+            if field.name == array {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 // A whole-member store or a complete sequence of subfield stores. Evaluate
@@ -70,7 +109,17 @@ fn initialize<'tcx>(
     let mut fields = FxHashSet::default();
     let mut values = String::new();
     let mut member = None;
-    for stmt in stmts {
+    let mut alias = None;
+    let mut stores = Vec::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if i == 0
+            && let StmtKind::Let(bind) = stmt.kind
+        {
+            let PatKind::Binding(_, id, _, None) = bind.pat.kind else { return None };
+            alias = Some(id);
+            edits.add(stmt.span, RemoveStmt);
+            continue;
+        }
         let StmtKind::Semi(store) = stmt.kind else { return None };
         let E::Assign(lhs, rhs, _) = store.kind else { return None };
         let E::Field(inner, field) = lhs.kind else { return None };
@@ -81,14 +130,23 @@ fn initialize<'tcx>(
             (inner, false)
         };
         let E::Field(payload, variant) = access.kind else { return None };
-        let E::Field(obj, _) = payload.kind else { return None };
+        let E::Field(obj, payload_name) = payload.kind else { return None };
+        let (place, ptr) = slot(tcx, obj)?;
         if !matches!(types.expr_ty(payload).kind(), TyKind::Adt(adt, _) if adt.did() == union.to_def_id())
-            || slot(tcx, obj)? != *expected
+            || place != *expected
             || member
                 .replace(variant.name)
                 .is_some_and(|m| m != variant.name)
         {
             return None;
+        }
+        if let Some(id) = alias {
+            let E::Unary(UnOp::Deref, p) = obj.kind else { return None };
+            if local(p) != Some(id) || types.expr_ty(p) != types.expr_ty(ptr) {
+                return None;
+            }
+            stable_slot(tcx, expected, rhs)?;
+            stores.push(p.hir_id);
         }
         initialized.insert(access.hir_id);
         let value = text(rhs.span)?;
@@ -114,7 +172,14 @@ fn initialize<'tcx>(
             }
             format!("{} {{ {values} }}", mir_ty_to_string(ty, tcx))
         };
-        let dst = text(payload.span)?;
+        let dst = if let Some(id) = alias {
+            if path_uses(tcx, Res::Local(id)) != stores {
+                return None;
+            }
+            format!("(*{}).{payload_name}", text(ptr.span)?)
+        } else {
+            text(payload.span)?
+        };
         let name = mir_ty_to_string(types.expr_ty(payload), tcx);
         edits.add(
             store.span,
@@ -147,7 +212,7 @@ pub(super) fn plan<'tcx>(
         if lhs.hir_id != field.hir_id || path_uses(tcx, Res::Local(local(arg)?)) != [arg.hir_id] {
             return None;
         }
-        let slot = slot(tcx, base)?;
+        let (slot, _) = slot(tcx, base)?;
         let body = tcx.hir_body_owned_by(owner);
         let param = |id| body.params.iter().position(|p| p.pat.hir_id == id);
         Some((
