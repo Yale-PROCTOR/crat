@@ -1,6 +1,9 @@
-use points_to::andersen;
+use points_to::andersen::{self, Var};
+use rustc_abi::FieldIdx;
 use rustc_hash::FxHashMap;
-use rustc_hir::def_id::LocalDefId;
+use rustc_hir::{def::DefKind, def_id::LocalDefId};
+use rustc_middle::ty;
+use utils::ty_shape::{TyShape, TyShapes};
 
 use crate::{
     rewriter::{
@@ -18,6 +21,8 @@ rustc_index::newtype_index! {
 pub struct FnPtrGroups {
     /// maps each fn-ptr-participating function to its group representative
     pub fn_to_group: FxHashMap<LocalDefId, LocalDefId>,
+    /// Locations with compatible callback targets, shared with annotation rewriting.
+    pub(super) field_locations: Vec<(LocalDefId, FieldIdx, andersen::Loc)>,
     /// maps group representative to joint per-parameter input decisions
     pub group_decisions: FxHashMap<LocalDefId, Vec<Option<PtrKind>>>,
 }
@@ -28,6 +33,7 @@ impl FnPtrGroups {
         solutions: &andersen::Solutions,
         rust_program: &RustProgram<'tcx>,
         analysis: &Analysis,
+        tss: &TyShapes<'_, 'tcx>,
     ) -> Self {
         // --- Step 1: collect participants and build union-find ---
 
@@ -76,7 +82,67 @@ impl FnPtrGroups {
         // signature even if their points-to sets are disjoint.
         let tcx = rust_program.tcx;
         let signature = |did| tcx.anonymize_bound_vars(tcx.fn_sig(did).instantiate_identity());
-        let contexts = utils::ir::callbacks::input_groups(tcx);
+        let mut contexts = utils::ir::callbacks::input_groups(tcx);
+        // Field annotations can only follow a callback when a by-value
+        // struct local or static supplies targets for that field. Unions
+        // and fields reached only through pointers lack that evidence.
+        let mut untracked = FxHashMap::default();
+        for did in tcx.iter_local_def_id() {
+            if tcx.def_kind(did) == DefKind::Field {
+                let ty = tcx.type_of(did).instantiate_identity();
+                let cb = utils::ir::callbacks::option_arg(tcx, ty).unwrap_or(ty);
+                if cb.is_fn_ptr() {
+                    untracked.insert(did.to_def_id(), tcx.anonymize_bound_vars(cb.fn_sig(tcx)));
+                }
+            }
+        }
+        let mut field_locations = Vec::new();
+        if !untracked.is_empty() {
+            let mut record = |ty: ty::Ty<'tcx>, base: andersen::Loc| {
+                let ty::Adt(adt, _) = ty.kind() else { return };
+                if !adt.is_struct() {
+                    return;
+                }
+                let Some(owner) = adt.did().as_local() else { return };
+                let Some(TyShape::Struct(_, offsets, _)) = tss.tys.get(&ty) else { return };
+                for ((idx, field), &(offset, _)) in adt
+                    .non_enum_variant()
+                    .fields
+                    .iter_enumerated()
+                    .zip(offsets.iter())
+                {
+                    if let Some(&sig) = untracked.get(&field.did) {
+                        let loc = base + offset;
+                        if solutions[loc]
+                            .iter()
+                            .filter_map(|l| pre.inv_fns.get(&l))
+                            .any(|&did| signature(did) == sig)
+                        {
+                            field_locations.push((owner, idx, loc));
+                        }
+                    }
+                }
+            };
+            for &did in &rust_program.functions {
+                let body = tcx.mir_drops_elaborated_and_const_checked(did).borrow();
+                for (local, decl) in body.local_decls.iter_enumerated() {
+                    if let Some(&base) = pre.vars.get(&Var::Local(did, local)) {
+                        record(decl.ty, base);
+                    }
+                }
+            }
+            for (&did, &base) in &pre.globals {
+                if !pre.inv_fns.contains_key(&base) {
+                    record(tcx.type_of(did).skip_binder(), base);
+                }
+            }
+            for &(owner, idx, _) in &field_locations {
+                untracked.remove(&tcx.adt_def(owner).non_enum_variant().fields[idx].did);
+            }
+        }
+        for sig in untracked.into_values() {
+            contexts.insert(sig, false);
+        }
         let mut seen = FxHashMap::default();
         for &did in &participants {
             let sig = signature(did);
@@ -163,6 +229,7 @@ impl FnPtrGroups {
         fn_to_group.retain(|_, rep| group_decisions.contains_key(rep));
         FnPtrGroups {
             fn_to_group,
+            field_locations,
             group_decisions,
         }
     }
@@ -277,7 +344,7 @@ mod tests {
                 nullity_result,
                 struct_copy_result,
             };
-            let groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis);
+            let groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis, &tss);
             let named = named_fns(tcx);
             (groups, named)
         })
@@ -485,6 +552,56 @@ pub unsafe fn use_all(p: *const i32) -> i32 { call_it(f, p) }
             rewritten.contains("CB: unsafe fn(&i32)"),
             "expected static CB type annotation rewritten to unsafe fn(&i32), got:\n{rewritten}"
         );
+    }
+
+    #[test]
+    fn callback_alias_shared_with_a_union_keeps_its_signature() {
+        let holder = r#"
+type Callback = Option<unsafe extern "C" fn(*const i32) -> i32>;
+pub struct Holder { callback: Callback }
+unsafe extern "C" fn shared(p: *const i32) -> i32 { *p }
+pub fn holder() -> Holder {
+    Holder { callback: Some(shared as unsafe extern "C" fn(*const i32) -> i32) }
+}
+"#;
+        let rewritten = rewrite(holder);
+        assert!(rewritten.contains("fn shared(p: &i32)"), "{rewritten}");
+        ::utils::compilation::run_compiler_on_str(&rewritten, ::utils::type_check).unwrap();
+
+        let union = r#"
+pub union Slot { other: usize, callback: Callback }
+unsafe extern "C" fn stored(p: *const i32) -> i32 { *p }
+pub fn make() -> Slot {
+    Slot { callback: Some(stored as unsafe extern "C" fn(*const i32) -> i32) }
+}
+"#;
+        let rewritten = rewrite(&format!("{holder}\n{union}"));
+        assert!(
+            rewritten.contains("fn stored(p: *const i32)"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("fn shared(p: *const i32)"),
+            "{rewritten}"
+        );
+        ::utils::compilation::run_compiler_on_str(&rewritten, ::utils::type_check)
+            .unwrap_or_else(|_| panic!("rewritten snippet failed to compile:\n{rewritten}"));
+    }
+
+    #[test]
+    fn callback_field_stored_through_a_pointer_keeps_its_cast() {
+        let code = r#"
+type Callback = Option<unsafe fn(*const i32) -> i32>;
+pub struct Holder { callback: Callback }
+unsafe fn read(p: *const i32) -> i32 { *p }
+pub unsafe fn install(holder: *mut Holder) {
+    (*holder).callback = Some(read as unsafe fn(*const i32) -> i32) as Callback;
+}
+"#;
+        let rewritten = rewrite(code);
+        assert!(rewritten.contains("fn read(p: *const i32)"), "{rewritten}");
+        ::utils::compilation::run_compiler_on_str(&rewritten, ::utils::type_check)
+            .unwrap_or_else(|_| panic!("rewritten snippet failed to compile:\n{rewritten}"));
     }
 
     #[test]

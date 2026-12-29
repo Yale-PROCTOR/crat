@@ -3104,6 +3104,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_byte_slice_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_buffer_loans();
+        visitor.infer_string_comparisons();
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
         visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
         visitor.preserve_forwarded_pointers(rust_program, &config.c_exposed_fns);
@@ -5862,9 +5863,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
         let raw = pprust::expr_to_string(rhs);
         self.bytemuck.set(true);
-        *rhs = utils::expr!(
-            "::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({raw}).to_bytes_with_nul())"
-        );
+        let view = |ptr: &str| {
+            format!("::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({ptr}).to_bytes_with_nul())")
+        };
+        // A local producer can return null on a path that skips all reads.
+        *rhs = if hir_called_local_fn(self.tcx, hir_rhs).is_some() {
+            utils::expr!(
+                "{{ let ___text = {raw}; if ___text.is_null() {{ &[] }} else {{ {} }} }}",
+                view("___text")
+            )
+        } else {
+            utils::expr!("{}", view(&raw))
+        };
         true
     }
 
@@ -13173,9 +13183,14 @@ fn call_uses_root_only_through_disjoint_field_args(
         if !locals.contains(&root) {
             continue;
         }
-        // An integer copied before any borrow is finished before the next
-        // argument, even when a later argument borrows the same array.
-        let count = call.arg_is_integer[idx] && root_kind == PtrKind::Ref(true);
+        // A mutable receiver can supply a buffer and a separate count.
+        // Access through an option borrows the whole option, but copying
+        // a raw field leaves no loan live for the following argument.
+        // Keep shared receivers conservative for writable buffers.
+        let count = call.arg_is_integer[idx]
+            && (root_kind == PtrKind::Ref(true)
+                || (root_kind == PtrKind::OptRef(true)
+                    && !(has_mutable_borrow_like_arg || has_shared_borrow_like_arg)));
         if (!call.arg_points_to_any[idx] && !count)
             || call.arg_non_field_local_ids[idx].contains(&root)
         {

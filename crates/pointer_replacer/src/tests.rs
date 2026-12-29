@@ -14953,6 +14953,44 @@ pub unsafe fn foo() -> i32 {
 }
 
 #[test]
+fn repeated_string_tests_borrow_one_terminated_view() {
+    let code = r#"
+extern "C" {
+    fn strcmp(s: *const i8, other: *const i8) -> i32;
+    fn strncmp(s: *const i8, other: *const i8, n: usize) -> i32;
+}
+pub struct Entry { pub key: *const i8 }
+unsafe fn name(e: *const Entry) -> *const i8 { (*e).key }
+pub unsafe fn dispatch(e: *const Entry) -> bool {
+    let mut key: *const i8 = 0 as *const i8;
+    key = name(e);
+    if strcmp(key, b"left\0".as_ptr() as *const i8) == 0 { return true; }
+    strcmp(key, b"right\0".as_ptr() as *const i8) == 0
+}
+"#;
+    run_test(
+        code,
+        &["key: &[i8]", "___text.is_null()", "CStr::from_ptr(___text)"],
+        &["from_raw_parts"],
+    );
+    run_test(
+        &code
+            .replace("strcmp(key, b", "strncmp(key, b")
+            .replace("as *const i8) == 0", "as *const i8, 1) == 0"),
+        &[],
+        &["CStr::from_ptr"],
+    );
+    run_test(
+        &code.replace(
+            "key = name(e);",
+            "key = name(e); if key.is_null() { return false; }",
+        ),
+        &[],
+        &["CStr::from_ptr"],
+    );
+}
+
+#[test]
 fn test_c_string_pointer_borrows_bytes_including_terminator() {
     run_test(
         r#"
@@ -20399,6 +20437,24 @@ pub unsafe fn read(src: *const u8) -> u8 {
             "record: &'src Record<'src>",
         ],
         &["from_raw_parts", ".offset("],
+    );
+}
+
+#[test]
+fn copying_a_pointer_and_count_keeps_the_enclosing_element_borrow() {
+    run_test(
+        r#"
+pub struct Entry { bytes: *mut u8, size: usize }
+pub struct Table { entries: [Entry; 4] }
+extern "C" { fn consume(p: *mut u8, size: usize); }
+pub unsafe fn update(t: *mut Table, i: usize) {
+    let e: *mut Entry = (*t).entries.as_mut_ptr().offset(i as isize);
+    consume((*e).bytes, (*e).size.wrapping_add(1));
+    (*e).size = 0;
+}
+"#,
+        &[".first_mut()"],
+        &["e: *mut"],
     );
 }
 

@@ -1041,6 +1041,54 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some((write, Some(alias)))
     }
 
+    // A non-owning C string returned by a helper can feed many string
+    // comparisons. Borrow through the terminator once. Bounded reads alone
+    // (e.g. strncmp) do not establish the presence of a terminator.
+    pub(super) fn infer_string_comparisons(&mut self) {
+        let tcx = self.tcx;
+        for (id, uses) in utils::hir::Uses::collect(tcx).locals {
+            if uses.len() < 2
+                || !matches!(self.effective_ptr_kind(id), Some(PtrKind::Raw(_)))
+                || !matches!(tcx.typeck(id.owner).node_type(id).kind(),
+                    ty::RawPtr(byte, Mutability::Not) if *byte == tcx.types.i8)
+            {
+                continue;
+            }
+            let Some(values) = utils::hir::local_values(tcx, id, &uses) else { continue };
+            let value = match values.as_slice() {
+                [value] => value,
+                [init, value]
+                    if init.reads.is_empty() && hir_is_null_like_ptr_arg(tcx, init.source) =>
+                {
+                    value
+                }
+                _ => continue,
+            };
+            if value.reads.len() < 2
+                || !matches!(value.source.kind, hir::ExprKind::Call(..))
+                || !matches!(
+                    self.forced_local_callee_output_kind(value.source),
+                    Some(PtrKind::Raw(_))
+                )
+                || !value.reads.iter().all(|&path| {
+                    parent_expr(tcx, path)
+                        .and_then(|call| utils::hir::foreign_name(tcx, call))
+                        .is_some_and(|name| {
+                            matches!(name.as_str(), "strcmp" | "strcasecmp" | "strlen")
+                        })
+                })
+            {
+                continue;
+            }
+            self.array_views.c_strings.insert(value.source.hir_id);
+            self.set_ownership_binding(
+                id,
+                PtrKind::Slice(false),
+                DecisionReason::ArrayBorrowPromotedShared,
+            );
+        }
+    }
+
     pub(super) fn install_returned_view(&mut self, returned: &ReturnedView, kind: PtrKind) {
         self.array_views
             .returned

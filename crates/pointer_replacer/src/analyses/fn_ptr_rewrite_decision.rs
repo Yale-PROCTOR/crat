@@ -7,7 +7,6 @@ use rustc_hir::{
     def_id::LocalDefId,
 };
 use rustc_middle::ty;
-use utils::ty_shape::{TyShape, TyShapes};
 
 use crate::{
     analyses::fn_ptr_groups::FnPtrGroups,
@@ -53,7 +52,6 @@ impl FnPtrRewriteDecision {
         solutions: &andersen::Solutions,
         rust_program: &RustProgram<'tcx>,
         analysis: &Analysis,
-        tss: &TyShapes<'_, 'tcx>,
         fn_ptr_groups: &FnPtrGroups,
     ) -> Self {
         let tcx = rust_program.tcx;
@@ -172,62 +170,13 @@ impl FnPtrRewriteDecision {
         let mut field_dec_candidates: FxHashMap<(LocalDefId, FieldIdx), Vec<Vec<Option<PtrKind>>>> =
             FxHashMap::default();
 
-        let build_field_candidates =
-            |field_dec_candidates: &mut FxHashMap<
-                (LocalDefId, FieldIdx),
-                Vec<Vec<Option<PtrKind>>>,
-            >,
-             struct_did: LocalDefId,
-             base_loc: andersen::Loc,
-             ty: rustc_middle::ty::Ty<'tcx>| {
-                let ty::TyKind::Adt(adt_def, _) = ty.kind() else { return };
-                if !adt_def.is_struct() {
-                    return;
-                }
-                let Some(&ty_shape) = tss.tys.get(&ty) else { return };
-                let TyShape::Struct(_, ts, _) = ty_shape else { return };
-                for (field_idx, &(offset, _)) in ts.iter().enumerate() {
-                    let field_loc = base_loc + offset;
-                    if let Some(decs) = loc_decisions.get(&field_loc) {
-                        let fi = FieldIdx::from_usize(field_idx);
-                        field_dec_candidates
-                            .entry((struct_did, fi))
-                            .or_default()
-                            .push(decs.clone());
-                    }
-                }
-            };
-
-        for &fn_did in rust_program.functions.iter() {
-            let body = &*rust_program
-                .tcx
-                .mir_drops_elaborated_and_const_checked(fn_did)
-                .borrow();
-            for (local, local_decl) in body.local_decls.iter_enumerated() {
-                let ty = local_decl.ty;
-                let ty::TyKind::Adt(adt_def, _) = ty.kind() else { continue };
-                if !adt_def.is_struct() {
-                    continue;
-                }
-                let Some(struct_did) = adt_def.did().as_local() else { continue };
-                let Some(&base_loc) = pre.vars.get(&Var::Local(fn_did, local)) else {
-                    continue;
-                };
-                build_field_candidates(&mut field_dec_candidates, struct_did, base_loc, ty);
+        for &(owner, idx, loc) in &fn_ptr_groups.field_locations {
+            if let Some(decs) = loc_decisions.get(&loc) {
+                field_dec_candidates
+                    .entry((owner, idx))
+                    .or_default()
+                    .push(decs.clone());
             }
-        }
-
-        for (&static_did, &base_loc) in &pre.globals {
-            if pre.inv_fns.contains_key(&base_loc) {
-                continue;
-            }
-            let ty = rust_program.tcx.type_of(static_did).skip_binder();
-            let ty::TyKind::Adt(adt_def, _) = ty.kind() else { continue };
-            if !adt_def.is_struct() {
-                continue;
-            }
-            let Some(struct_did) = adt_def.did().as_local() else { continue };
-            build_field_candidates(&mut field_dec_candidates, struct_did, base_loc, ty);
         }
 
         let mut field_decisions: FxHashMap<(LocalDefId, FieldIdx), Vec<Option<PtrKind>>> =
@@ -455,15 +404,9 @@ mod tests {
                 nullity_result,
                 struct_copy_result,
             };
-            let fn_ptr_groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis);
-            let decision = FnPtrRewriteDecision::build(
-                &pre,
-                &solutions,
-                &input,
-                &analysis,
-                &tss,
-                &fn_ptr_groups,
-            );
+            let fn_ptr_groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis, &tss);
+            let decision =
+                FnPtrRewriteDecision::build(&pre, &solutions, &input, &analysis, &fn_ptr_groups);
             let named = named_fns(tcx);
             (decision, named)
         })

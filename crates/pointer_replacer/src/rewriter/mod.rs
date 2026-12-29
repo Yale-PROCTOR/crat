@@ -264,9 +264,9 @@ fn analyze<'tcx>(
     };
 
     let (fn_ptr_groups, fn_ptr_rewrite) = if let Some((tss, pre, solutions, _)) = points_to {
-        let groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis_results);
+        let groups = FnPtrGroups::build(&pre, &solutions, &input, &analysis_results, tss);
         let rewrite =
-            FnPtrRewriteDecision::build(&pre, &solutions, &input, &analysis_results, tss, &groups);
+            FnPtrRewriteDecision::build(&pre, &solutions, &input, &analysis_results, &groups);
         (groups, rewrite)
     } else {
         // An empty group table keeps address-taken signatures locked.
