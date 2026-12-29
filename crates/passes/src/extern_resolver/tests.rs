@@ -428,6 +428,45 @@ fn test_const_resolved_use() {
 }
 
 #[test]
+fn test_ignore_return_type_preserves_pointer_sized_integers() {
+    let bits = usize::BITS;
+    run_extern_test(
+        &format!(
+            r#"
+    mod a {{
+        pub type Offset = i{bits};
+        pub unsafe extern "C" fn offset() -> Offset {{ -1 }}
+        pub unsafe extern "C" fn length() -> usize {{ 1 }}
+        pub unsafe extern "C" fn smaller() -> i8 {{ 0 }}
+        pub unsafe extern "C" fn unsigned() -> usize {{ 0 }}
+    }}
+    mod b {{
+        pub type Offset = isize;
+        extern "C" {{
+            fn offset() -> Offset;
+            fn length() -> u{bits};
+            fn smaller() -> isize;
+            fn unsigned() -> isize;
+        }}
+        pub unsafe fn check() -> u{bits} {{
+            let i: Offset = offset();
+            smaller();
+            unsigned();
+            length()
+        }}
+    }}
+"#
+        ),
+        super::Config {
+            ignore_return_type: true,
+            ..Default::default()
+        },
+        &["offset() as isize", &format!("length() as u{bits}")],
+        &["extern \"C\" {", "smaller() as", "unsigned() as"],
+    );
+}
+
+#[test]
 fn test_ignore_param_type() {
     run_extern_test(
         "

@@ -72,8 +72,13 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         // Read the actual slice here so conditional selection happens only once.
         if let Some((receiver, _)) = utils::ir::array_of_as_ptr(fmt, &self.ast_to_hir, self.tcx)
             && let Some(local) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
-            && let Some(source) = self.local_format(local)
+            && let Some(id) = super::local_id(local)
         {
+            if let Some(&format) = self.forwarded_formats.get(&id) {
+                let values = self.typed_values(format, args, Some(&[]))?;
+                return Some((self.c_char_slice(fmt)?, values));
+            }
+            let source = self.local_format(local)?;
             let mut infer = |expr: &'tcx hir::Expr<'tcx>| {
                 let lit = literal_format(self.tcx, expr)?;
                 self.typed_values(&lit[..lit.iter().position(|&b| b == 0)?], args, None)
@@ -160,7 +165,14 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             }
             for width in [spec.width, spec.precision] {
                 if width == Some(Width::Asterisk) {
-                    let arg = pprust::expr_to_string(args.next()?);
+                    let arg = args.next()?;
+                    if fixed.is_some() {
+                        let e = self.ast_to_hir.get_expr(arg.id, self.tcx)?;
+                        if self.tcx.typeck(e.hir_id.owner).expr_ty(e) != self.tcx.types.i32 {
+                            return None;
+                        }
+                    }
+                    let arg = pprust::expr_to_string(arg);
                     values.push(format!("::proctor_libc::Argument::Int(({arg}) as i32)"));
                 }
             }

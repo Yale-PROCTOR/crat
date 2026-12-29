@@ -73,6 +73,49 @@ pub fn literal_format<'tcx>(
 
 // A private helper may forward a format parameter. Use one literal for
 // target inference only if all callers agree on the conversion requirements.
+pub(super) fn caller_format<'tcx, T: PartialEq>(
+    tcx: TyCtxt<'tcx>,
+    id: hir::HirId,
+    requirements: impl Fn(&[u8]) -> Option<T>,
+) -> Option<&'tcx [u8]> {
+    let owner = id.owner.def_id;
+    if tcx.def_kind(owner) != DefKind::Fn || tcx.visibility(owner).is_public() {
+        return None;
+    }
+    let params = tcx.hir_body_owned_by(owner).params;
+    let index = params.iter().position(|p| p.pat.hir_id == id)?;
+    let mut sample = None;
+    for use_id in path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id())) {
+        let call = crate::hir::parent_expr(tcx, use_id)?;
+        let hir::ExprKind::Call(callee, args) = call.kind else { return None };
+        if callee.hir_id != use_id {
+            return None;
+        }
+        // Before pointer rewriting the caller still passes a raw C string.
+        let mut arg = args.get(index)?;
+        while let hir::ExprKind::Cast(inner, _) = arg.kind {
+            if !tcx.typeck(arg.hir_id.owner).expr_ty(arg).is_raw_ptr() {
+                return None;
+            }
+            arg = inner;
+        }
+        if let hir::ExprKind::MethodCall(m, receiver, [], _) = arg.kind
+            && m.ident.name == sym::as_ptr
+        {
+            arg = receiver;
+        }
+        let bytes = literal_format(tcx, arg)?;
+        let current = requirements(bytes)?;
+        if let Some((_, previous)) = &sample
+            && previous != &current
+        {
+            return None;
+        }
+        sample = Some((bytes, current));
+    }
+    Some(c_bytes(sample?.0))
+}
+
 fn forwarded_format<'tcx>(
     tcx: TyCtxt<'tcx>,
     receiver: &hir::Expr<'_>,
@@ -80,12 +123,8 @@ fn forwarded_format<'tcx>(
     let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = receiver.kind else { return None };
     let Res::Local(id) = path.res else { return None };
     let owner = id.owner.def_id;
-    if tcx.def_kind(owner) != DefKind::Fn || tcx.visibility(owner).is_public() {
-        return None;
-    }
-    let params = tcx.hir_body_owned_by(owner).params;
-    let index = params.iter().position(|p| p.pat.hir_id == id)?;
-    let hir::PatKind::Binding(mode, _, ident, None) = params[index].pat.kind else {
+    let hir::Node::Param(param) = tcx.parent_hir_node(id) else { return None };
+    let hir::PatKind::Binding(mode, _, ident, None) = param.pat.kind else {
         return None;
     };
     // C2Rust marks even read-only parameters mut. A single use here rules
@@ -107,27 +146,17 @@ fn forwarded_format<'tcx>(
     if !signed && *elem != tcx.types.u8 {
         return None;
     }
-    let mut sample: Option<&[u8]> = None;
-    for use_id in path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id())) {
-        let hir::Node::Expr(call) = tcx.parent_hir_node(use_id) else { return None };
-        let hir::ExprKind::Call(callee, args) = call.kind else { return None };
-        if callee.hir_id != use_id {
-            return None;
-        }
-        let bytes = literal_format(tcx, args.get(index)?)?;
-        if let Some(previous) = sample
-            && !Format::requirements(previous).eq(Format::requirements(bytes))
-        {
-            return None;
-        }
-        sample = Some(bytes);
-    }
+    let sample = caller_format(tcx, id, |bytes| {
+        Format::requirements(bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+    })?;
     let code = if signed {
         format!("bytemuck::cast_slice::<i8, u8>({ident})")
     } else {
         ident.to_string()
     };
-    Some((sample?, code, signed))
+    Some((sample, code, signed))
 }
 
 impl Scan {

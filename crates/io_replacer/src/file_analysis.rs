@@ -667,6 +667,11 @@ impl<'tcx> Analyzer<'_, 'tcx> {
                         ApiKind::Open(origin) => {
                             let x = self.transfer_place(*destination, ctx);
                             self.add_origin(x, origin);
+                            // These streams share storage with C. In particular,
+                            // flushing open_memstream publishes a new pointer.
+                            if origin == Origin::Buffer {
+                                self.unsupported.add(x, UnsupportedReason::MemoryStream);
+                            }
                         }
                         ApiKind::NonPosixOpen => {
                             let x = self.transfer_place(*destination, ctx);
@@ -1063,10 +1068,11 @@ pub enum UnsupportedReason {
     NonPosix = 10,
     Extern = 11,
     AssignToStd = 12,
+    MemoryStream = 13,
 }
 
 impl UnsupportedReason {
-    pub(super) const NUM: usize = 13;
+    pub(super) const NUM: usize = 14;
 }
 
 impl Idx for UnsupportedReason {

@@ -5233,6 +5233,54 @@ unsafe fn first(p: *const Bytes) -> u8 { *tail(p) }
 "#;
 
 #[test]
+fn mutable_array_views_read_sibling_indices_before_borrowing_optional_owners() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn memset(dst: *mut c_void, value: i32, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+struct Row { data: *mut u8, first: usize }
+unsafe fn create(n: usize) -> *mut Row {
+    let mut row: *mut Row = malloc(core::mem::size_of::<Row>()) as *mut Row;
+    if row.is_null() { return 0 as *mut Row; }
+    (*row).first = 1;
+    (*row).data = calloc(n, 1) as *mut u8;
+    return row;
+}
+unsafe fn fill(row: *mut Row, skip: usize) {
+    if row.is_null() { return; }
+    memset((*row).data.offset((*row).first as isize + skip as isize) as *mut c_void, 1, 2);
+    *(*row).data.add((*row).first) = 2;
+}
+unsafe fn release(row: *mut Row) {
+    free((*row).data as *mut c_void);
+    free(row as *mut c_void);
+}
+unsafe fn example() {
+    let mut row: *mut Row = create(8);
+    if row.is_null() { return; }
+    memset((*row).data.add((*row).first) as *mut c_void, 0, 3);
+    fill(row, 1);
+    release(row);
+}
+"#,
+        &[
+            "Option<Box<crate::Row>>",
+            "Option<&mut crate::Row>",
+            "Box<[u8]>",
+            "let __index_",
+            "[__index_0..]",
+            "[__index_0]",
+        ],
+        &[".add(", ".offset(", "from_raw_parts", "Box::into_raw"],
+    );
+}
+
+#[test]
 fn direct_field_views_borrow_storage_across_conditional_string_sources() {
     let code = r#"
 #![feature(c_variadic)]
@@ -9650,10 +9698,26 @@ pub unsafe fn work() -> *mut i32 {
 }
 
 #[test]
+fn cleanup_consumes_the_owner_after_a_short_borrow_through_an_alias() {
+    let code = format!(
+        "{STRUCT_CLEANUP} pub unsafe fn other() {{ let mut y = make(); let alias = y; update(alias); cleanup(y); }}"
+    );
+    run_test(
+        &code,
+        &[
+            "alias: &mut crate::State",
+            "cleanup(mut p: Box<crate::State>)",
+            "cleanup((Some(y)).unwrap())",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
+    );
+}
+
+#[test]
 fn cleanup_requires_an_exclusive_owner_at_every_call() {
     for other in [
         "pub unsafe fn other(h: *mut State) { cleanup(h); }",
-        "pub unsafe fn other() { let mut y = make(); let alias = y; update(alias); cleanup(y); }",
+        "pub unsafe fn other() { let mut y = make(); let alias = y; update(y); update(alias); cleanup(y); }",
         "pub unsafe fn other() { let mut y = make(); if (*y).value > 0 { cleanup(y); } }",
         "pub unsafe fn other() { let mut y = make(); cleanup(y); update(y); }",
     ] {

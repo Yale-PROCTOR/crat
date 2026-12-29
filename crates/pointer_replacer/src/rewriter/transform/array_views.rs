@@ -265,23 +265,41 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         self.view_use(path, None).is_some_and(|(write, _)| !write)
     }
 
+    // An optional owner must be borrowed as a whole even to read a sibling field.
+    pub(super) fn array_index_temp(
+        &self,
+        field: &hir::Expr<'tcx>,
+        offset: &hir::Expr<'tcx>,
+    ) -> Option<Symbol> {
+        let owner = hir_projection_root_local_id(field)?;
+        let shared_call = matches!(
+            hir_unwrap_casts(offset).kind,
+            hir::ExprKind::Call(_, args) if args.iter().any(|arg| {
+                hir_unwrapped_local_id(arg) == Some(owner) && self.shared_call_arg(arg.hir_id)
+            })
+        );
+        let field_read = matches!(
+            self.effective_ptr_kind(owner),
+            Some(PtrKind::OptBox | PtrKind::OptRef(true))
+        ) && hir_field_projection_roots_in_expr(offset).contains(&owner);
+        if !shared_call && !field_read {
+            return None;
+        }
+        let mut names = [self.tcx.hir_name(owner).to_string()].into_iter().collect();
+        Some(super::super::epoch_split::fresh_name("__index", &mut names))
+    }
+
     pub(super) fn array_index_before_borrow(
         &self,
         e: &Expr,
         hir: &hir::Expr<'tcx>,
     ) -> Option<Expr> {
         let hir::ExprKind::MethodCall(seg, field, [offset], _) = hir.kind else { return None };
-        let hir::ExprKind::Call(_, args) = hir_unwrap_casts(offset).kind else { return None };
-        let owner = hir_projection_root_local_id(field)?;
-        let slot = self.promoted_field_slot_for_hir_field(field)?;
-        if !matches!(seg.ident.as_str(), "add" | "offset")
-            || !args.iter().any(|arg| {
-                hir_unwrapped_local_id(arg) == Some(owner) && self.shared_call_arg(arg.hir_id)
-            })
-            || self.tcx.hir_name(owner).as_str() == "__index"
-        {
+        if !matches!(seg.ident.as_str(), "add" | "offset") {
             return None;
         }
+        let slot = self.promoted_field_slot_for_hir_field(field)?;
+        let temp = self.array_index_temp(field, offset)?;
         let ExprKind::MethodCall(call) = &unwrap_paren(e).kind else { return None };
         let mut dst = pprust::expr_to_string(&call.receiver);
         match self.field_ptr_kind(slot)? {
@@ -291,7 +309,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let index = pprust::expr_to_string(&call.args[0]);
         Some(utils::expr!(
-            "*{{ let __index = ({index}) as usize; &mut ({dst})[__index] }}"
+            "*{{ let {temp} = ({index}) as usize; &mut ({dst})[{temp}] }}"
         ))
     }
 

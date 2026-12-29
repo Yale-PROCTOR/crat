@@ -29,6 +29,20 @@ fn operation(tcx: TyCtxt<'_>, mut id: HirId) -> Option<&hir::Expr<'_>> {
     }
 }
 
+fn pointer_source(mut e: &hir::Expr<'_>) -> HirId {
+    loop {
+        e = match e.kind {
+            E::Cast(arg, _) => arg,
+            E::MethodCall(m, arg, [], _)
+                if matches!(m.ident.as_str(), "as_ptr" | "cast_mut" | "cast") =>
+            {
+                arg
+            }
+            _ => return e.hir_id,
+        };
+    }
+}
+
 // Preserve the loop body and read a single snapshot on its first test.
 fn count_test(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
     let index = parent_expr(tcx, id)?;
@@ -191,7 +205,11 @@ impl TransformVisitor<'_> {
                 }
                 self.entry_helper(helper, args, &mut plan)?;
             }
-            self.formatted_entry(entry, args, &mut plan)?;
+            let (out, _) = spawn::null_checked_slice(tcx, entry)?;
+            self.formatted_buffer(out, entry, args, &mut plan)?;
+            let name = tcx.hir_name(out);
+            plan.edits
+                .insert(entry.hir_id, expr!("bytemuck::cast_slice(&{name})"));
         }
         Some(plan)
     }
@@ -229,48 +247,118 @@ impl TransformVisitor<'_> {
         Some(())
     }
 
+    pub(super) fn collect_formatted_buffers(&mut self, krate: &Crate, exports: &[String]) {
+        let tcx = self.tcx;
+        if !tcx
+            .hir_crate_items(())
+            .foreign_items()
+            .any(|i| tcx.item_name(i.owner_id.to_def_id()).as_str() == "asprintf")
+        {
+            return;
+        }
+        let args = variadic::call_arguments(krate, &self.ast_to_hir);
+        for f in tcx.hir_body_owners() {
+            if tcx.def_kind(f) != DefKind::Fn || crate::exposed(tcx, f, exports) {
+                continue;
+            }
+            let sig = tcx.fn_sig(f).instantiate_identity().skip_binder();
+            for (index, ty) in sig.inputs().iter().enumerate() {
+                if !matches!(ty.kind(), TyKind::RawPtr(t, _) if *t == tcx.types.i8)
+                    && !matches!(ty.peel_refs().kind(), TyKind::Slice(t) if *t == tcx.types.i8)
+                {
+                    continue;
+                }
+                let old = self.bytemuck;
+                if let Some(plan) = self.formatted_parameter(f, index, &args) {
+                    self.environment_types.extend(plan.types);
+                    self.replacements.extend(plan.edits);
+                    self.proctor_libc = true;
+                } else {
+                    self.bytemuck = old;
+                }
+            }
+        }
+    }
+
+    // A helper that only copies and releases a temporary can borrow its
+    // bytes. Keep the allocation in the caller on every return path.
+    fn formatted_parameter(
+        &mut self,
+        helper: LocalDefId,
+        index: usize,
+        args: &CallArgs<'_>,
+    ) -> Option<Plan> {
+        let tcx = self.tcx;
+        let param = tcx.hir_body_owned_by(helper).params.get(index)?.pat.hir_id;
+        let mut plan = Plan::default();
+        let mut released = false;
+        for id in self.uses.locals.get(&param)?.clone() {
+            let call = operation(tcx, id)?;
+            let E::Call(_, values) = call.kind else { return None };
+            let edit = match (foreign_name(tcx, call)?.as_str(), values) {
+                ("free", [ptr]) if pointer_source(ptr) == id => {
+                    released = true;
+                    expr!("()")
+                }
+                ("memcpy", [_, src, _])
+                    if pointer_source(src) == id
+                        && matches!(tcx.parent_hir_node(call.hir_id), hir::Node::Stmt(_)) =>
+                {
+                    let [dst, _, n] = *args.get(&call.hir_id)? else { return None };
+                    let dst = self.c_byte_slice_mut(dst)?;
+                    let n = pprust::expr_to_string(n);
+                    let name = tcx.hir_name(param);
+                    expr!(
+                        "{{
+                        let (___dst, ___n) = ({dst}, ({n}) as usize);
+                        ___dst[..___n].copy_from_slice(&{name}[..___n]);
+                    }}"
+                    )
+                }
+                _ => return None,
+            };
+            plan.edits.insert(call.hir_id, edit);
+        }
+        if !released {
+            return None;
+        }
+        plan.types.insert(param, utils::ty!("&[u8]"));
+        for site in variadic::direct_calls(tcx, helper)? {
+            let E::Call(_, values) = tcx.hir_expect_expr(site).kind else { return None };
+            let entry = values.get(index)?;
+            let out = local_id(entry).or_else(|| Some(spawn::null_checked_slice(tcx, entry)?.0))?;
+            self.formatted_buffer(out, entry, args, &mut plan)?;
+            let name = tcx.hir_name(out);
+            plan.edits.insert(entry.hir_id, expr!("&{name}"));
+        }
+        Some(plan)
+    }
+
     // The pointer pass can only give an allocated string an estimated
     // extent. Keep the real length and the trailing NUL with its owner.
-    fn formatted_entry(
+    fn formatted_buffer(
         &mut self,
+        out: HirId,
         entry: &hir::Expr<'_>,
         args: &CallArgs<'_>,
         plan: &mut Plan,
     ) -> Option<()> {
         let tcx = self.tcx;
-        let E::If(cond, _, Some(other)) = entry.kind else { return None };
-        let E::Block(block, _) = other.kind else { return None };
-        let E::Call(func, [src, _]) = block.expr?.kind else { return None };
-        let TyKind::FnDef(def, _) = tcx.typeck(func.hir_id.owner).expr_ty(func).kind() else {
-            return None;
-        };
-        if def.is_local() || tcx.item_name(*def).as_str() != "from_raw_parts" {
-            return None;
-        }
-        let E::MethodCall(m, ptr, [], _) = utils::hir::unwrap_drop_temps(cond).kind else {
-            return None;
-        };
-        let out = local_id(ptr)?;
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(out) else { return None };
-        if m.ident.as_str() != "is_null"
-            || local_id(src) != Some(out)
-            || !is_null_pointer(tcx, stmt.init?)
-        {
+        if !is_null_pointer(tcx, stmt.init?) {
             return None;
         }
         let name = tcx.hir_name(out);
         let mut formatted = false;
         for id in self.uses.locals.get(&out)?.clone() {
-            if tcx.hir_parent_iter(id).any(|(e, _)| e == entry.hir_id) {
+            if id == entry.hir_id || tcx.hir_parent_iter(id).any(|(e, _)| e == entry.hir_id) {
                 continue;
             }
             let call = operation(tcx, id)?;
             let E::Call(_, [dst, ..]) = call.kind else { return None };
-            if base(dst) != Some(out) {
-                return None;
-            }
             let rewrite = match foreign_name(tcx, call)?.as_str() {
-                "asprintf" => {
+                "asprintf" if matches!(dst.kind, E::AddrOf(_, Mutability::Mut, slot) if slot.hir_id == id) =>
+                {
                     let [_, fmt, rest @ ..] = *args.get(&call.hir_id)? else { return None };
                     let (fmt, values) = self.typed_arguments(fmt, rest, None)?;
                     formatted = true;
@@ -281,7 +369,7 @@ impl TransformVisitor<'_> {
                         ___count
                     }}")
                 }
-                "free" => expr!("drop({name})"),
+                "free" if pointer_source(dst) == id => expr!("drop({name})"),
                 _ => return None,
             };
             plan.edits.insert(call.hir_id, rewrite);
@@ -291,8 +379,6 @@ impl TransformVisitor<'_> {
         }
         plan.types.insert(out, utils::ty!("Vec<u8>"));
         plan.edits.insert(stmt.init?.hir_id, expr!("Vec::new()"));
-        plan.edits
-            .insert(entry.hir_id, expr!("bytemuck::cast_slice(&{name})"));
         Some(())
     }
 }

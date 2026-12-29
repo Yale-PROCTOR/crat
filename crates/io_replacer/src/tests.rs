@@ -515,6 +515,35 @@ unsafe fn f(mut stream: *mut FILE, fmt: *const i8) -> i32 {
 }
 
 #[test]
+fn memory_streams_keep_native_operations_and_leave_other_streams_independent() {
+    run_test(
+        r#"
+unsafe fn open_output(out: *mut *mut i8, len: *mut size_t) -> *mut FILE {
+    open_memstream(out, len)
+}
+unsafe fn collect(out: *mut *mut i8, len: *mut size_t) {
+    let stream = open_output(out, len);
+    fputc(65, stream);
+    fclose(stream);
+    putchar(66);
+}
+unsafe fn consume(data: *mut libc::c_void, len: size_t) {
+    let input = fmemopen(data, len, b"r\0".as_ptr() as *const i8);
+    fgetc(input);
+    fclose(input);
+}"#,
+        &[
+            "open_memstream(",
+            "fputc(",
+            "fclose(stream)",
+            "fmemopen(",
+            "fgetc(input)",
+        ],
+        &["putchar("],
+    );
+}
+
+#[test]
 fn test_scanf_keeps_unsupported_stdin_native() {
     run_test(
         r#"

@@ -1,6 +1,32 @@
 use super::{fatness::fatness_analysis, mutability::mutability_analysis};
 
 #[test]
+fn forwarded_format_preserves_only_string_argument_extents() {
+    let input = r#"
+extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+unsafe fn measure(mut fmt: *const i8, addr: *const i8, s: *const i8) -> i32 {
+    snprintf(std::ptr::null_mut(), 0, fmt, addr, 3i32, s)
+}
+pub unsafe fn call(addr: *const i8, text: *const i8) -> i32 {
+    measure(b"%p %.*s\0" as *const u8 as *const i8, addr, text)
+}
+"#;
+    utils::compilation::run_compiler_on_str(input, |tcx| {
+        let program = crate::rewriter::collect_input(tcx);
+        let fatness = fatness_analysis(&program);
+        for &function in &program.functions {
+            let mut facts = fatness.function_facts(function, tcx).skip(1);
+            if tcx.item_name(function.to_def_id()).as_str() == "measure" {
+                assert!(facts.next().unwrap()[0].is_arr());
+            }
+            assert!(facts.next().unwrap()[0].is_ptr());
+            assert!(facts.next().unwrap()[0].is_arr());
+        }
+    })
+    .unwrap();
+}
+
+#[test]
 fn array_cast_requires_matching_elements_and_nonempty_dimensions() {
     utils::compilation::run_compiler_on_str(
         r#"

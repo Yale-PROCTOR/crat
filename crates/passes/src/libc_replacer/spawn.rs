@@ -94,10 +94,10 @@ fn param(tcx: TyCtxt<'_>, id: HirId) -> Option<usize> {
         .position(|p| p.pat.hir_id == id)
 }
 
-// Helper calls reuse the whole argument slice. Accept the pointer pass's
-// null-checked view only when it borrows the pointer that was tested.
-fn forwarded_command(tcx: TyCtxt<'_>, argv: &hir::Expr<'_>) -> Option<HirId> {
-    let E::If(test, yes, Some(no)) = argv.kind else { return local_id(argv) };
+// Accept the pointer pass's null-checked view only when it borrows the
+// pointer that was tested and neither branch has other effects.
+pub(super) fn null_checked_slice(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(HirId, i32)> {
+    let E::If(test, yes, Some(no)) = e.kind else { return None };
     let E::MethodCall(m, ptr, [], _) = utils::hir::unwrap_drop_temps(test).kind else {
         return None;
     };
@@ -112,9 +112,8 @@ fn forwarded_command(tcx: TyCtxt<'_>, argv: &hir::Expr<'_>) -> Option<HirId> {
         && view.stmts.is_empty()
         && tcx.crate_name(def.krate).as_str() == "core"
         && tcx.item_name(*def).as_str() == "from_raw_parts"
-        && local_id(source) == Some(id)
-        && errno::eval_to_int(len, tcx) == Some(2_000_000))
-    .then_some(id)
+        && local_id(source) == Some(id))
+    .then_some((id, errno::eval_to_int(len, tcx)?))
 }
 
 pub(super) fn empty_spawn(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
@@ -314,7 +313,10 @@ impl Plan {
                 if param(tcx, owner).is_none() {
                     plan.sources.insert(argv.hir_id);
                 } else {
-                    let source = forwarded_command(tcx, argv)?;
+                    let source = local_id(argv).or_else(|| {
+                        let (id, bound) = null_checked_slice(tcx, argv)?;
+                        (bound == 2_000_000).then_some(id)
+                    })?;
                     if param(tcx, source)? != vector_parameter(tcx, owner.owner.def_id)? {
                         return None;
                     }

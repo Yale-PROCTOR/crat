@@ -104,8 +104,8 @@ pub fn resolve_extern(config: &Config, tcx: TyCtxt<'_>) -> String {
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut expanded_ast, tcx);
     let result = resolve(config.ignore_return_type, config.ignore_param_type, tcx);
     let resolve_map = make_resolve_map(&result, &priorities, config, tcx);
-    let cast_map = if config.ignore_param_type {
-        make_cast_map(&resolve_map, tcx)
+    let cast_map = if config.ignore_param_type || config.ignore_return_type {
+        make_cast_map(&resolve_map, config, tcx)
     } else {
         FxHashMap::default()
     };
@@ -197,13 +197,16 @@ fn make_resolve_map(
     resolve_map
 }
 
-/// For each extern fn in `resolve_map`, compare parameter types with the resolved fn.
-/// Returns a map from the extern fn's def_id to a vec of source and target parameter types
-/// for parameters where the types differ. `None` means no cast needed for that parameter.
+struct CallCasts<'tcx> {
+    args: Vec<Option<Cast<'tcx>>>,
+    result: Option<&'static str>,
+}
+
 fn make_cast_map<'tcx>(
     resolve_map: &FxHashMap<LocalDefId, LocalDefId>,
+    config: &Config,
     tcx: TyCtxt<'tcx>,
-) -> FxHashMap<LocalDefId, Vec<Option<Cast<'tcx>>>> {
+) -> FxHashMap<LocalDefId, CallCasts<'tcx>> {
     let mut cast_map = FxHashMap::default();
     for (&extern_id, &resolved_id) in resolve_map {
         if !tcx.def_kind(extern_id).is_fn_like() {
@@ -216,11 +219,13 @@ fn make_cast_map<'tcx>(
         if extern_inputs.len() != resolved_inputs.len() {
             continue;
         }
-        let casts: Vec<Option<Cast<'tcx>>> = extern_inputs
+        let args: Vec<_> = extern_inputs
             .iter()
             .zip(resolved_inputs)
             .map(|(extern_ty, resolved_ty)| {
-                if !tys_equal_after_resolution(*extern_ty, *resolved_ty, resolve_map) {
+                if config.ignore_param_type
+                    && !tys_equal_after_resolution(*extern_ty, *resolved_ty, resolve_map)
+                {
                     Some(Cast {
                         extern_ty: *extern_ty,
                         target_ty: *resolved_ty,
@@ -230,8 +235,20 @@ fn make_cast_map<'tcx>(
                 }
             })
             .collect();
-        if casts.iter().any(|c| c.is_some()) {
-            cast_map.insert(extern_id, casts);
+        // C2Rust can spell a typedef as a pointer-sized integer in one module
+        // and its fixed-width equivalent in another. Preserve the caller's type.
+        let width = tcx.sess.target.pointer_width;
+        let result = match (extern_sig.output().kind(), resolved_sig.output().kind()) {
+            (ty::Int(a), ty::Int(b)) if a != b && a.normalize(width) == b.normalize(width) => {
+                Some(a.name_str())
+            }
+            (ty::Uint(a), ty::Uint(b)) if a != b && a.normalize(width) == b.normalize(width) => {
+                Some(a.name_str())
+            }
+            _ => None,
+        };
+        if result.is_some() || args.iter().any(Option::is_some) {
+            cast_map.insert(extern_id, CallCasts { args, result });
         }
     }
     cast_map
@@ -992,7 +1009,7 @@ struct AstVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: AstToHir,
     resolve_map: FxHashMap<LocalDefId, LocalDefId>,
-    cast_map: FxHashMap<LocalDefId, Vec<Option<Cast<'tcx>>>>,
+    cast_map: FxHashMap<LocalDefId, CallCasts<'tcx>>,
     used_stack: Vec<FxHashSet<LocalDefId>>,
     updated: bool,
 }
@@ -1090,7 +1107,7 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             && let Some(def_id) = def_id.as_local()
             && let Some(casts) = self.cast_map.get(&def_id)
         {
-            for (arg, cast) in args.iter_mut().zip(casts) {
+            for (arg, cast) in args.iter_mut().zip(&casts.args) {
                 if let Some(cast) = cast {
                     let arg_str = pprust::expr_to_string(arg);
                     let target_ty =
@@ -1116,6 +1133,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                         *arg = P(expr!("({}) as {}", arg_str, target_ty));
                     }
                 }
+            }
+            if let Some(result) = casts.result {
+                expr.kind = ast::ExprKind::Cast(P(expr.clone()), P(utils::ty!("{result}")));
             }
         }
     }

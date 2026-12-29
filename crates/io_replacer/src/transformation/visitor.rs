@@ -1051,7 +1051,6 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             let new_expr = self.transform_popen(&args[0], &args[1]);
                             self.replace_expr(expr, new_expr);
                         }
-                        "fmemopen" | "open_memstream" => todo!(),
                         "fclose" => {
                             if let Some(loc) = self.loc_if_unsupported(&args[0]) {
                                 let reasons = self.get_unsupported_reasons(loc);

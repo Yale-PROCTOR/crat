@@ -5192,7 +5192,30 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
         let mut live = true;
         for path in path_uses(tcx, Res::Local(owner)) {
-            let Some(expr) = parent_expr(tcx, self.skip_identity_casts(path)) else { return false };
+            let source = self.skip_identity_casts(path);
+            // A temporary reference can borrow the owner until its last use.
+            if live
+                && let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(source)
+                && let hir::PatKind::Binding(_, alias, _, None) = stmt.pat.kind
+                && matches!(
+                    self.effective_ptr_kind(alias),
+                    Some(PtrKind::Ref(_) | PtrKind::OptRef(_))
+                )
+                && !byte_slice_arrays::captured(tcx, alias)
+                && let uses = path_uses(tcx, Res::Local(alias))
+                && let Some(&last) = uses.last()
+                && let Some(end) = parent_expr(tcx, self.skip_identity_casts(last))
+                && uses.iter().all(|&id| self.borrow_only_use(id))
+                && resized_arrays::uninterrupted_borrow(
+                    tcx,
+                    tcx.hir_expect_expr(source),
+                    end.span.hi(),
+                    &[],
+                )
+            {
+                continue;
+            }
+            let Some(expr) = parent_expr(tcx, source) else { return false };
             let cleanup_call = hir_called_local_fn(tcx, expr) == Some(cleanup);
             if live && !cleanup_call && self.borrow_only_use(path) {
                 continue;
@@ -8115,14 +8138,27 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         expr: &mut Expr,
     ) -> Option<(Expr, ty::Ty<'tcx>)> {
         let mut from_ty = unwrap_ptr_or_arr_from_mir_ty(pe.base_ty, self.tcx)?;
-        for proj in &pe.projs {
+        for (i, proj) in pe.projs.iter().enumerate() {
             match proj {
                 PtrExprProj::Offset(offset) => {
-                    *expr = utils::expr!(
-                        "({})[({}) as usize..]",
-                        pprust::expr_to_string(expr),
-                        pprust::expr_to_string(offset),
-                    );
+                    // Do not move an index ahead of an earlier projection.
+                    if m && i == 0
+                        && let Some(index) =
+                            self.ast_to_hir.get_expr(unwrap_paren(offset).id, self.tcx)
+                        && let Some(temp) = self.array_index_temp(pe.hir_base, index)
+                    {
+                        *expr = utils::expr!(
+                            "{{ let {temp} = ({}) as usize; &mut ({})[{temp}..] }}",
+                            pprust::expr_to_string(offset),
+                            pprust::expr_to_string(expr),
+                        );
+                    } else {
+                        *expr = utils::expr!(
+                            "({})[({}) as usize..]",
+                            pprust::expr_to_string(expr),
+                            pprust::expr_to_string(offset),
+                        );
+                    }
                 }
                 PtrExprProj::Cast(ty) if ty.is_usize() => return None,
                 PtrExprProj::Cast(ty) => {

@@ -1,3 +1,64 @@
+use rustc_hash::FxHashMap;
+use rustc_hir::{self as hir, HirId};
+use rustc_middle::ty::{TyCtxt, TyKind};
+use rustc_span::sym;
+
+use crate::hir::{Uses, parent_expr};
+
+// A private, fixed-arity helper can measure and write with the same parameter.
+// Use a caller's literal only for inference. The formatter reads the actual
+// parameter, since other callers may supply different literal text.
+pub fn forwarded_formats<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    uses: &Uses<'tcx>,
+) -> FxHashMap<HirId, &'tcx [u8]> {
+    uses.locals
+        .iter()
+        .filter_map(|(&id, reads)| {
+            let hir::Node::Param(_) = tcx.parent_hir_node(id) else { return None };
+            // Reject reassignment, borrowing the binding, and other escapes.
+            for &read in reads {
+                let mut arg = read;
+                let mut call = parent_expr(tcx, read)?;
+                if matches!(call.kind, hir::ExprKind::MethodCall(m, _, [], _) if m.ident.name == sym::as_ptr) {
+                    arg = call.hir_id;
+                    call = parent_expr(tcx, arg)?;
+                }
+                let hir::ExprKind::Call(f, args) = call.kind else { return None };
+                let index = match crate::hir::foreign_name(tcx, call)?.as_str() {
+                    "sprintf" => 1,
+                    "snprintf" => 2,
+                    _ => return None,
+                };
+                if args.get(index)?.hir_id != arg {
+                    return None;
+                }
+                let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind() else {
+                    return None;
+                };
+                let sig = tcx.fn_sig(def).instantiate_identity().skip_binder();
+                if tcx.codegen_fn_attrs(def).link_name.is_some()
+                    || !sig.c_variadic
+                    || sig.inputs().len() != index + 1
+                    || sig.output() != tcx.types.i32
+                {
+                    return None;
+                }
+            }
+            let literal = super::scan::caller_format(tcx, id, |bytes| {
+                try_parse_specs(std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())
+            })?;
+            let owner = id.owner.def_id;
+            if tcx.fn_sig(owner).skip_binder().c_variadic()
+                || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
+            {
+                return None;
+            }
+            Some((id, literal))
+        })
+        .collect()
+}
+
 pub fn parse_specs(format: &[u8]) -> Vec<ConversionSpec> {
     try_parse_specs(format).unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(format)))
 }
@@ -393,7 +454,7 @@ impl Conversion {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversionSpec {
     pub flags: Vec<FlagChar>,
     pub width: Option<Width>,

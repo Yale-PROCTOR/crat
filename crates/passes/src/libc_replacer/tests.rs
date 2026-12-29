@@ -1982,6 +1982,56 @@ unsafe fn f(out: &mut [i8], n: i32) -> i32 {
 }
 
 #[test]
+fn snprintf_uses_forwarded_bytes_for_matching_direct_callers() {
+    let code = r#"
+extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+pub(crate) unsafe fn write(out: &mut [i8], mut fmt: &[i8], n: u32, text: &[i8]) -> i32 {
+    let size = snprintf(std::ptr::null_mut(), 0, fmt.as_ptr(), n, text.as_ptr());
+    size + snprintf(out.as_mut_ptr(), out.len(), fmt.as_ptr(), n, text.as_ptr())
+}
+unsafe fn caller(out: &mut [i8], s: &[i8]) {
+    write(out, bytemuck::cast_slice(b"\xff%08X=%s\0"), 1, s);
+    write(out, bytemuck::cast_slice(b"%08X %s\0"), 2, s);
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "::std::io::sink()",
+            "Argument::ULong",
+            "Argument::String",
+            "&*(fmt)",
+            "&*(text)",
+            "copy_from_slice",
+        ],
+        &["snprintf(std", "snprintf(out"],
+    );
+    assert_eq!(result.code.matches("::proctor_libc::fprintf").count(), 2);
+    let exported = utils::compilation::run_compiler_on_str(code, |tcx| {
+        super::replace_libc_with_exports(tcx, &["write".into()])
+    })
+    .unwrap();
+    assert!(!exported.proctor_libc);
+    for input in [
+        code.replace("%08X %s", "%08lX %s"),
+        code.replace(r"%08X %s\0", "%08X %s"),
+        code.replace("pub(crate)", "pub"),
+        code.replace("let size =", "fmt = &[0]; let size ="),
+        code.replace("let size =", "let _alias = write; let size ="),
+        code.replace(r#"bytemuck::cast_slice(b"%08X %s\0")"#, "s"),
+        code.replace("n, text.as_ptr()", "n as f64, text.as_ptr()"),
+        code.replace("%08X", "%*X")
+            .replace("n, text.as_ptr()", "n as f64, n, text.as_ptr()"),
+    ] {
+        run_test(
+            &input,
+            &["snprintf(std", "snprintf(out"],
+            &["::proctor_libc::fprintf"],
+        );
+    }
+}
+
+#[test]
 fn snprintf_requires_a_known_zero_size_for_a_null_destination() {
     run_test(
         r#"
@@ -3159,6 +3209,74 @@ mod own {
 }
 
 #[test]
+fn formatted_buffers_are_borrowed_only_by_private_copy_helpers() {
+    let view = "if p.is_null() { &[] } else { std::slice::from_raw_parts(p, 2_000_000) }";
+    let code = r#"
+extern "C" {
+    fn asprintf(dst: *mut *mut i8, fmt: *const i8, ...) -> i32;
+    fn memcpy(dst: *mut i8, src: *const i8, n: usize) -> *mut i8;
+    fn free(p: *mut i8);
+}
+unsafe fn save(dst: &mut [i8], text: &[i8], count: i32) -> i32 {
+    if count < 0 { return -1; }
+    if dst.len() <= count as usize {
+        free(text.as_ptr().cast_mut());
+        return -2;
+    }
+    memcpy(dst.as_mut_ptr(), text.as_ptr(), (count as usize).wrapping_add(1));
+    free(text.as_ptr().cast_mut());
+    count
+}
+unsafe fn render(dst: &mut [i8]) -> i32 {
+    let mut p: *mut i8 = std::ptr::null_mut();
+    let count = asprintf(&raw mut p, b"%c%08X\0" as *const u8 as *const i8, 0, 35u32);
+    save(dst, VIEW, count)
+}
+"#
+    .replace("VIEW", view);
+    let raw = code
+        .replace("text: &[i8]", "text: *mut i8")
+        .replace("text.as_ptr().cast_mut()", "text")
+        .replace("text.as_ptr()", "text")
+        .replace("if count < 0 { return -1; }", "")
+        .replace(view, "p")
+        .replace(
+            "save(dst, p, count)",
+            "if count < 0 { return -1; } save(dst, p, count)",
+        );
+    for source in [&code, &raw] {
+        run_test(
+            source,
+            &[
+                "text: &[u8]",
+                "if count < 0",
+                "return -2",
+                "copy_from_slice(&text[..___n])",
+                "wrapping_add(1)",
+                "::proctor_libc::fprintf",
+                "p.push(0)",
+                "save(dst, &p, count)",
+            ],
+            &["free(text", "from_raw_parts(", "asprintf(&", "memcpy(dst."],
+        );
+    }
+    for unsupported in [
+        format!("{code} unsafe fn other(dst: &mut [i8], data: &[i8]) {{ save(dst, data, 1); }}"),
+        code.replace("unsafe fn save", "#[no_mangle] unsafe fn save"),
+        code.replace("let mut p:", "let alias = save; let mut p:"),
+        code.replace("if count < 0", "let alias = text; if count < 0"),
+        code.replace("save(dst,", "let alias = p; save(dst,"),
+        code.replace("{ &[] }", "{ return -3; }"),
+    ] {
+        run_test(
+            &unsupported,
+            &["free(text.", "asprintf(&", "from_raw_parts("],
+            &["::proctor_libc::fprintf", "p.push(0)"],
+        );
+    }
+}
+
+#[test]
 fn formatted_child_environment_keeps_the_key_and_value_as_bytes() {
     let code = r#"
 extern "C" {
@@ -3184,7 +3302,12 @@ unsafe fn run(program: &[i8], data: &[i8]) -> i32 {
     let mut n: usize = 0;
     let mut pid = 0;
     let args: [*mut i8; 1] = [std::ptr::null_mut()];
-    if asprintf(&raw mut record, b"NAME=%s\0" as *const u8 as *const i8, data.as_ptr()) < 0 {return -1;}
+    let count = if data.is_empty() {
+        asprintf(&raw mut record, b"NAME=%d\0" as *const u8 as *const i8, 0)
+    } else {
+        asprintf(&raw mut record, b"NAME=%s\0" as *const u8 as *const i8, data.as_ptr())
+    };
+    if count < 0 {return -1;}
     while !(*environ.offset(n as isize)).is_null() {n = n.wrapping_add(1);}
     env = Some(std::iter::repeat_with(std::ptr::null_mut).take(n + 2).collect::<Vec<_>>().into_boxed_slice());
     if env.is_none() {return -1;}
@@ -3203,12 +3326,19 @@ unsafe fn run(program: &[i8], data: &[i8]) -> i32 {
         &[
             "std::env::vars_os()",
             "proctor_libc::fprintf",
+            "Argument::Long",
+            "Argument::String",
             "proctor_libc::strncmp",
             "nix::spawn::posix_spawn(",
             "record.push(0)",
             ".truncate(n)",
         ],
-        &["environ.offset(", "from_raw_parts(", "free(record)"],
+        &[
+            "environ.offset(",
+            "from_raw_parts(",
+            "free(record)",
+            "asprintf(&",
+        ],
     );
     for unsupported in [
         code.replace("free(record);", "let alias = record; free(record);"),

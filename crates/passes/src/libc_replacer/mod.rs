@@ -69,10 +69,14 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         source_nums.entry(source).or_insert(num);
     }
 
+    let uses = utils::hir::Uses::collect(tcx);
+    let mut forwarded_formats = utils::file::fprintf::forwarded_formats(tcx, &uses);
+    forwarded_formats.retain(|id, _| !crate::exposed(tcx, id.owner.def_id, exports));
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
-        uses: utils::hir::Uses::collect(tcx),
+        uses,
+        forwarded_formats,
         replacements: FxHashMap::default(),
         option_views: FxHashMap::default(),
         error_names: FxHashMap::default(),
@@ -102,6 +106,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     let regex = visitor.recover_owned_strings(&mut krate, exports);
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
     visitor.recover_spawn(&mut krate, exports);
+    visitor.collect_formatted_buffers(&krate, exports);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -131,6 +136,7 @@ struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     uses: utils::hir::Uses<'tcx>,
+    forwarded_formats: FxHashMap<HirId, &'tcx [u8]>,
     replacements: FxHashMap<HirId, Expr>,
     option_views: FxHashMap<HirId, String>,
     error_names: FxHashMap<LocalDefId, String>,
@@ -229,10 +235,13 @@ impl MutVisitor for TransformVisitor<'_> {
             self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
             if !self.environment_types.is_empty()
                 && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
-                && let Some(param) = self.tcx.hir_body_owned_by(*did).params.first()
-                && let Some(ty) = self.environment_types.remove(&param.pat.hir_id)
             {
-                f.sig.decl.inputs[0].ty = P(ty);
+                let params = self.tcx.hir_body_owned_by(*did).params;
+                for (input, param) in f.sig.decl.inputs.iter_mut().zip(params) {
+                    if let Some(ty) = self.environment_types.remove(&param.pat.hir_id) {
+                        input.ty = P(ty);
+                    }
+                }
             }
             if let Some(did) = self.ast_to_hir.global_map.get(&item.id)
                 && self.forwarding.functions.contains(did)

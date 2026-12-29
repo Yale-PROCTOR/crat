@@ -96,6 +96,8 @@ fn private_spawn_path(
 pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
     let mut result = FatnessResult::new_empty(rust_program);
     let mut database = BooleanSystem::new(&result.model);
+    let tcx = rust_program.tcx;
+    let formats = utils::file::fprintf::forwarded_formats(tcx, &utils::hir::Uses::collect(tcx));
     for r#fn in &rust_program.functions {
         let body = &*rust_program
             .tcx
@@ -117,7 +119,11 @@ pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
             ctxt,
             owner: *r#fn,
             database: &mut database,
-            string_literals: FxHashMap::default(),
+            string_literals: body
+                .args_iter()
+                .zip(tcx.hir_body_owned_by(*r#fn).params)
+                .filter_map(|(local, param)| Some((local, *formats.get(&param.pat.hir_id)?)))
+                .collect(),
         };
 
         analysis.visit_body(body);

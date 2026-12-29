@@ -146,7 +146,12 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
             MirLoc::Stdin | MirLoc::Stdout | MirLoc::Stderr | MirLoc::Extern => {}
         }
     }
-    let mut unsupported_locs = FxHashSet::default();
+    // Function results have no local binding span.
+    let mut unsupported_locs: FxHashSet<_> = unsupported_returns
+        .iter()
+        .copied()
+        .map(HirLoc::Return)
+        .collect();
     for (span, loc) in &hir_ctx.binding_span_to_loc {
         let unsupported_loc = *some_or!(unsupported.get(span), continue);
         unsupported_locs.insert(*loc);
