@@ -73,10 +73,6 @@ impl ByteSliceArrays {
         first: HirId,
         read: &hir::Expr<'_>,
     ) -> Option<()> {
-        // A forwarding caller could read the argument after the delimiter store.
-        if self.parameters.len() != 1 {
-            return None;
-        }
         let tcx = visitor.tcx;
         let hir::Node::Stmt(stmt) = tcx.parent_hir_node(assign.hir_id) else { return None };
         let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
@@ -97,33 +93,7 @@ impl ByteSliceArrays {
         }
         guarded_cut(tcx, guard, second)?;
 
-        // path_uses skips nested closure bodies.
-        if tcx
-            .typeck(param.owner)
-            .closure_min_captures
-            .items()
-            .any(|(_, captures)| {
-                [param, first, second]
-                    .iter()
-                    .any(|id| captures.contains_key(id))
-            })
-        {
-            return None;
-        }
-        // Do not hide the mutation from a subsequent read through the array.
-        let index = element_index(read)?;
-        for path in path_uses(tcx, Res::Local(param)) {
-            let other = element(tcx, path)?;
-            if other.hir_id == read.hir_id {
-                continue;
-            }
-            let i = element_index(other)?;
-            if i == index
-                || i < index && matches!(parent_expr(tcx, other.hir_id)?.kind, E::AddrOf(..))
-            {
-                return None;
-            }
-        }
+        let index = self.private_argument_index(tcx, param, read, &[first, second])?;
         for binding in [first, second] {
             let hir::Node::LetStmt(local) = tcx.parent_hir_node(binding) else { return None };
             let mut parents = tcx.hir_parent_id_iter(local.hir_id);
@@ -131,7 +101,7 @@ impl ByteSliceArrays {
             if parents.next()? != block.hir_id || !hir_is_null_like_ptr_arg(tcx, local.init?) {
                 return None;
             }
-            self.split_statements.insert(declaration, None);
+            self.argument_statements.insert(declaration, None);
             let name = tcx.hir_name(binding);
             for id in path_uses(tcx, Res::Local(binding)) {
                 let span = tcx.hir_span(id);
@@ -169,11 +139,11 @@ impl ByteSliceArrays {
         let array = tcx.hir_name(param);
         let a = tcx.hir_name(first);
         let b = tcx.hir_name(second);
-        self.split_statements.insert(
+        self.argument_statements.insert(
             stmt.hir_id,
             Some(utils::stmt!("let mut {a} = {array}[{index}].to_vec();")),
         );
-        self.split_statements.insert(
+        self.argument_statements.insert(
             find.hir_id,
             Some(utils::stmt!(
                 "let ({a}, {b}) = if let Some({b}) = {a}.iter().position(|&c| c == {delim}) {{
@@ -182,7 +152,7 @@ impl ByteSliceArrays {
             }} else {{ (&{a}[..], &[][..]) }};"
             )),
         );
-        self.split_statements.insert(check.hir_id, None);
+        self.argument_statements.insert(check.hir_id, None);
         Some(())
     }
 }

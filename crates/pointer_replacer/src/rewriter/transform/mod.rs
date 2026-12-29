@@ -689,9 +689,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         {
             return smallvec![exec];
         }
-        if !self.byte_slice_arrays.split_statements.is_empty()
+        if !self.byte_slice_arrays.argument_statements.is_empty()
             && let Some(id) = self.ast_to_hir.local_map.get(&s.id)
-            && let Some(new) = self.byte_slice_arrays.split_statements.remove(id)
+            && let Some(new) = self.byte_slice_arrays.argument_statements.remove(id)
         {
             return new.into_iter().collect();
         }

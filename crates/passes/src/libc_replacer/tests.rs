@@ -2598,6 +2598,27 @@ pub unsafe fn fill(port: u16, addr: u32) -> (u16, u32) {
 }
 
 #[test]
+fn account_lookup_reads_a_nul_terminated_slice_suffix() {
+    let result = run_test(
+        r#"
+struct Entry { gr_gid: u32 }
+extern "C" { fn getgrnam(s: *const i8) -> *mut Entry; }
+unsafe fn lookup(buf: &mut [i8], start: usize) -> u32 {
+    let entry = getgrnam(buf[start..].as_ptr()).as_mut();
+    (*entry.as_deref().unwrap()).gr_gid
+}
+"#,
+        &[
+            "Group::from_name",
+            "cast_slice(&buf[start..])",
+            ".gid.as_raw()",
+        ],
+        &["getgrnam(buf", ".as_mut()"],
+    );
+    assert!(result.nix && result.bytemuck);
+}
+
+#[test]
 fn account_directory_bytes_and_password_database_cursor() {
     let code = r#"
 struct User { pw_dir: *mut i8 }

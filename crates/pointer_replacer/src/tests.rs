@@ -2323,11 +2323,90 @@ fn argument_array_supports_a_borrowed_local_and_usage_message() {
         &["words: &[&[i8]]", "input: &[i8]"],
         &[".into_raw()", "from_raw_parts"],
     );
+    let writable = code.replace("atoi(input", "*input.offset(1) = 0; atoi(input");
     run_test(
-        &code.replace("atoi(input", "*input.offset(1) = 0; atoi(input"),
+        &writable,
+        &["words: &[&[i8]]", "let input = &mut words[1].to_vec()[..]"],
+        &[".into_raw()", "from_raw_parts", "input.offset("],
+    );
+    run_test(
+        &writable.replace("atoi(input", "atoi(*words.add(1)) + atoi(input"),
         &[".into_raw()"],
         &["&[&[i8]]"],
     );
+}
+
+#[test]
+fn argument_array_can_edit_one_private_string_and_read_an_indexed_suffix() {
+    let code = argument_array_program(
+        r#"
+        extern "C" { fn strcspn(s: *const i8, reject: *const i8) -> usize; }
+        let mut text: *mut i8 = std::ptr::null_mut();
+        text = *words.add(2);
+        let n = strcspn(text, b"=\0" as *const u8 as *const i8);
+        if *text.offset(n as isize) == 61 {
+            *text.offset(n as isize) = 0;
+            printf(b"%s\0" as *const u8 as *const i8, &mut *text.add(n + 1) as *mut i8);
+            return atoi(&mut *text.add(n + 1));
+        }
+        atoi(text)
+    "#,
+    );
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "let text = &mut words[2].to_vec()[..]",
+            "strcspn((text).as_ptr()",
+        ],
+        &[".into_raw()", "from_raw_parts", "text.offset(", "text.add("],
+    );
+    for other in [
+        code.replace("atoi(text)", "atoi(*words.add(count as usize))"),
+        code.replace("atoi(text)", "let _capture = || *text; atoi(text)"),
+        code.replace("atoi(text)", "let _capture = || *words; atoi(text)"),
+        code.replace("atoi(text)", "let alias = text; atoi(alias)"),
+        code.replace("atoi(text)", "text = *words; atoi(text)"),
+        code.replace(
+            "atoi(text)",
+            "extern \"C\" { fn retain(s: *const i8); } retain(text); atoi(text)",
+        ),
+        code.replace("text = *words", "if count > 2 { text = *words")
+            .replace("atoi(text)", "} atoi(text)"),
+    ] {
+        run_test(&other, &[".into_raw()"], &["words: &[&[i8]]"]);
+    }
+}
+
+#[test]
+fn writable_argument_requires_private_storage_and_a_local_conversion_end() {
+    let code = argument_array_program(
+        r#"
+        extern "C" { fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64; }
+        let text = *words.add(1);
+        *text.add(1) = 0;
+        let mut end = std::ptr::null_mut();
+        let n = strtol(text, &mut end, 10);
+        if *end == 0 { n as i32 } else { -1 }
+    "#,
+    );
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "words[1].to_vec()",
+            "strtol((text).as_ptr()",
+        ],
+        &[".into_raw()", "from_raw_parts"],
+    );
+    for other in [
+        code.replace("if *end", "let _alias = end; if *end"),
+        code.replace("if *end", "let _read = || *end; if *end"),
+        code.replace("if *end", "let mut rest = std::ptr::null_mut(); rest = &mut *words.offset(0) as *mut *mut i8; if *end"),
+        code.replace("let text =", "for _ in 0..count { let text =").replace("if *end == 0 { n as i32 } else { -1 }", "} 0"),
+    ] {
+        run_test(&other, &[".into_raw()"], &["words: &[&[i8]]"]);
+    }
 }
 
 #[test]

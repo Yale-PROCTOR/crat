@@ -769,12 +769,18 @@ fn lookup(
             if ptr.ident.as_str() != "as_ptr" {
                 return None;
             }
-            let source = tcx.hir_name(local_id(base)?);
             let account = if name == "getpwnam" { "User" } else { "Group" };
             if matches!(ty.kind(), TyKind::Slice(t) if *t == tcx.types.i8)
                 || matches!(ty.kind(), TyKind::Adt(adt, args) if
                     tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()) && args.type_at(0) == tcx.types.i8)
             {
+                let source = match base.kind {
+                    hir::ExprKind::Index(buffer, _, _) if !base.span.from_expansion() => {
+                        local_id(buffer)?;
+                        tcx.sess.source_map().span_to_snippet(base.span).ok()?
+                    }
+                    _ => tcx.hir_name(local_id(base)?).to_string(),
+                };
                 *bytemuck = true;
                 return Some((
                     account,
@@ -789,6 +795,7 @@ fn lookup(
             if adt.did().is_local() || tcx.item_name(adt.did()).as_str() != "CString" {
                 return None;
             }
+            let source = tcx.hir_name(local_id(base)?);
             (account, format!("from_name({source}.to_str().unwrap())"))
         }
         _ => return None,

@@ -1,5 +1,5 @@
 //! Keep NUL-terminated argument buffers owned by the caller and borrow both
-//! levels of the array when every access reads an individual C string.
+//! levels of the array. An isolated writer can use its own argument copy.
 
 use super::*;
 
@@ -12,29 +12,34 @@ pub(super) struct ByteSliceArrays {
     pub(super) table_bindings: FxHashSet<HirId>,
     pub(super) storage: FxHashSet<HirId>,
     pub(super) parameters: FxHashSet<HirId>,
-    borrowed_strings: FxHashSet<HirId>,
+    string_kinds: FxHashMap<HirId, PtrKind>,
     pub(super) calls: FxHashMap<HirId, HirId>,
     pub(super) reads: FxHashSet<HirId>,
     pub(super) saved_strings: FxHashSet<LocalDefId>,
     pub(super) suffixes: FxHashSet<HirId>,
     pub(super) replacements: FxHashMap<HirId, Expr>,
     pub(super) executions: FxHashMap<HirId, Stmt>,
-    pub(super) split_statements: FxHashMap<HirId, Option<Stmt>>,
+    pub(super) argument_statements: FxHashMap<HirId, Option<Stmt>>,
 }
 
-fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
-    let mut read = parent_expr(tcx, path)?;
-    if let hir::ExprKind::MethodCall(method, base, [_], _) = read.kind
+fn indexed_pointer(tcx: TyCtxt<'_>, path: HirId) -> HirId {
+    if let Some(expr) = parent_expr(tcx, path)
+        && let hir::ExprKind::MethodCall(method, base, [_], _) = expr.kind
         && matches!(method.ident.as_str(), "offset" | "add")
         && base.hir_id == path
     {
-        read = parent_expr(tcx, read.hir_id)?;
+        return expr.hir_id;
     }
+    path
+}
+
+fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
+    let read = parent_expr(tcx, indexed_pointer(tcx, path))?;
     let hir::ExprKind::Unary(hir::UnOp::Deref, _) = read.kind else { return None };
     Some(read)
 }
 
-fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
+fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<&hir::Expr<'_>> {
     let call = parent_expr(tcx, read)?;
     let hir::ExprKind::Call(_, args) = call.kind else { return None };
     if hir_called_local_fn(tcx, call).is_some() {
@@ -46,7 +51,7 @@ fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
     let readonly =
         matches!(ty.kind(), ty::RawPtr(inner, Mutability::Not) if *inner == tcx.types.i8);
     if readonly {
-        return Some(());
+        return Some(call);
     }
     // A variadic argument has no const qualifier. Only accept literal
     // formats whose conversions all read narrow strings.
@@ -66,7 +71,7 @@ fn string_read(tcx: TyCtxt<'_>, read: HirId) -> Option<()> {
             .skip(1)
             .all(|spec| spec.starts_with(b"s"))
     {
-        return Some(());
+        return Some(call);
     }
     None
 }
@@ -100,7 +105,191 @@ fn argument_index(tcx: TyCtxt<'_>, read: &hir::Expr<'_>) -> Option<String> {
     Some(format!("{} as usize", tcx.hir_name(binding)))
 }
 
+// path_uses does not descend into closures.
+fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
+    tcx.typeck(id.owner)
+        .closure_min_captures
+        .items()
+        .any(|(_, captures)| captures.contains_key(&id))
+}
+
+// strto* may write a pointer into the private copy. Only allow a local
+// marker whose uses read its byte or overwrite it with another conversion.
+fn local_end_marker(
+    visitor: &TransformVisitor<'_, '_>,
+    end: &hir::Expr<'_>,
+    name: &str,
+) -> Option<()> {
+    use hir::ExprKind as E;
+
+    let tcx = visitor.tcx;
+    if hir_is_null_like_ptr_arg(tcx, end) {
+        return Some(());
+    }
+    let E::AddrOf(_, _, local) = end.kind else { return None };
+    let slot = hir_unwrapped_local_id(local)?;
+    if captured(tcx, slot) {
+        return None;
+    }
+    for id in path_uses(tcx, Res::Local(slot)) {
+        let usage = parent_expr(tcx, id)?;
+        match usage.kind {
+            E::Unary(hir::UnOp::Deref, _) if matches!(visitor.expr_ctx(usage), ExprCtx::Rvalue) => {
+            }
+            E::AddrOf(..) => {
+                let call = parent_expr(tcx, usage.hir_id)?;
+                let E::Call(_, [_, out, ..]) = call.kind else { return None };
+                if out.hir_id != usage.hir_id || !hir_call_matches_foreign_name(tcx, call, name) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+// Returns whether this path writes a byte. A pointer stored elsewhere or
+// returned by a search function would require a separate alias analysis.
+fn argument_write(visitor: &TransformVisitor<'_, '_>, path: HirId) -> Option<bool> {
+    use hir::ExprKind as E;
+
+    let tcx = visitor.tcx;
+    let mut ptr = indexed_pointer(tcx, path);
+    let expr = parent_expr(tcx, ptr)?;
+    if let E::Unary(hir::UnOp::Deref, _) = expr.kind {
+        match visitor.expr_ctx(expr) {
+            ExprCtx::Rvalue => return Some(false),
+            ExprCtx::Lvalue => return Some(true),
+            ExprCtx::ImmediatelyAddrTaken => ptr = parent_expr(tcx, expr.hir_id)?.hir_id,
+            ExprCtx::AddrTaken(_) => return None,
+        }
+    }
+    if let Some(cast) = parent_expr(tcx, ptr)
+        && matches!(cast.kind, E::Cast(..))
+    {
+        ptr = cast.hir_id;
+    }
+    // Only accept known consumers. Even a const parameter can escape.
+    let call = string_read(tcx, ptr)?;
+    let E::Call(callee, args) = call.kind else { return None };
+    let ty::FnDef(def, _) = tcx.typeck(path.owner).expr_ty(callee).kind() else { return None };
+    if !tcx.is_foreign_item(*def) {
+        return None;
+    }
+    match tcx.item_name(*def).as_str() {
+        "atoi" | "atol" | "atoll" | "strlen" | "strnlen" | "strcspn" | "strspn" | "strcmp"
+        | "strncmp" | "printf" | "fprintf" | "err" | "puts" | "getpwnam" | "getgrnam" => {
+            Some(false)
+        }
+        name @ ("strtol" | "strtoul" | "strtoimax" | "strtoumax" | "strtod") => {
+            local_end_marker(visitor, args.get(1)?, name)?;
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 impl ByteSliceArrays {
+    // The caller creates a distinct allocation per argument. Only copy a
+    // writable element if no other access can observe the original bytes.
+    fn private_argument_index(
+        &self,
+        tcx: TyCtxt<'_>,
+        param: HirId,
+        read: &hir::Expr<'_>,
+        bindings: &[HirId],
+    ) -> Option<u128> {
+        // A forwarding caller could read the argument after the mutation.
+        if self.parameters.len() != 1
+            || captured(tcx, param)
+            || bindings.iter().any(|id| captured(tcx, *id))
+        {
+            return None;
+        }
+        // Do not hide the mutation from a subsequent read through the array.
+        let index = element_index(read)?;
+        for path in path_uses(tcx, Res::Local(param)) {
+            let other = element(tcx, path)?;
+            if other.hir_id == read.hir_id {
+                continue;
+            }
+            let i = element_index(other)?;
+            if i == index
+                || i < index
+                    && matches!(
+                        parent_expr(tcx, other.hir_id).map(|e| e.kind),
+                        Some(hir::ExprKind::AddrOf(..))
+                    )
+            {
+                return None;
+            }
+        }
+        Some(index)
+    }
+
+    fn writable_argument(
+        &mut self,
+        visitor: &TransformVisitor<'_, '_>,
+        param: HirId,
+        read: &hir::Expr<'_>,
+        binding: HirId,
+    ) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = visitor.tcx;
+        let index = self.private_argument_index(tcx, param, read, &[binding])?;
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(binding) else { return None };
+        let hir::Node::Stmt(decl) = tcx.parent_hir_node(local.hir_id) else { return None };
+        let mut stmt = decl;
+        let mut assignment = None;
+        if local.init?.hir_id != read.hir_id {
+            let assign = parent_expr(tcx, read.hir_id)?;
+            let E::Assign(lhs, _, _) = assign.kind else { return None };
+            let hir::Node::Stmt(init) = tcx.parent_hir_node(assign.hir_id) else { return None };
+            if !hir_is_null_like_ptr_arg(tcx, local.init?)
+                || tcx.parent_hir_id(decl.hir_id) != tcx.parent_hir_id(init.hir_id)
+            {
+                return None;
+            }
+            stmt = init;
+            assignment = Some(lhs.hir_id);
+        }
+        // Recreating a copy inside a loop would discard earlier mutations.
+        if visitor.forced_raw_bindings.contains(&binding)
+            || tcx.hir_parent_iter(stmt.hir_id).any(
+                |(_, node)| matches!(node, hir::Node::Expr(e) if matches!(e.kind, E::Loop(..))),
+            )
+        {
+            return None;
+        }
+        let mut written = false;
+        for id in path_uses(tcx, Res::Local(binding)) {
+            if Some(id) == assignment {
+                continue;
+            }
+            if tcx.hir_span(id).lo() < stmt.span.hi() {
+                return None;
+            }
+            written |= argument_write(visitor, id)?;
+        }
+        if !written {
+            return None;
+        }
+        let name = tcx.hir_name(binding);
+        let array = tcx.hir_name(param);
+        if assignment.is_some() {
+            self.argument_statements.insert(decl.hir_id, None);
+        }
+        self.argument_statements.insert(
+            stmt.hir_id,
+            Some(utils::stmt!(
+                "let {name} = &mut {array}[{index}].to_vec()[..];"
+            )),
+        );
+        self.string_kinds.insert(binding, PtrKind::Slice(true));
+        Some(())
+    }
+
     // A saved string needs its own storage since it outlives the argument borrow.
     fn save_string(&mut self, tcx: TyCtxt<'_>, dst: &hir::Expr<'_>) -> Option<()> {
         let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = dst.kind else { return None };
@@ -265,13 +454,16 @@ impl ByteSliceArrays {
             && let hir::PatKind::Binding(_, id, _, _) = local.pat.kind
         {
             if visitor.effective_ptr_kind(id) != Some(PtrKind::Slice(false)) {
+                if self.writable_argument(visitor, param, read, id).is_some() {
+                    return Some(());
+                }
                 if visitor.forced_raw_bindings.contains(&id) {
                     return None;
                 }
                 for use_id in path_uses(tcx, Res::Local(id)) {
                     string_read(tcx, use_id)?;
                 }
-                self.borrowed_strings.insert(id);
+                self.string_kinds.insert(id, PtrKind::Slice(false));
             }
             self.reads.insert(read.hir_id);
             return Some(());
@@ -302,7 +494,9 @@ impl ByteSliceArrays {
             }
             if let Res::Local(id) = dest.res {
                 if visitor.effective_ptr_kind(id) != Some(PtrKind::Slice(false)) {
-                    return self.split_argument(visitor, param, parent, id, read);
+                    return self
+                        .writable_argument(visitor, param, read, id)
+                        .or_else(|| self.split_argument(visitor, param, parent, id, read));
                 }
                 utils::expr!("{name} = {array}[{index}]")
             } else {
@@ -436,9 +630,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             self.bytemuck.set(true);
         }
-        for id in pending.borrowed_strings {
-            self.ptr_kinds.insert(id, PtrKind::Slice(false));
-        }
+        self.ptr_kinds.extend(pending.string_kinds);
         let plan = &mut self.byte_slice_arrays;
         plan.storage.insert(storage);
         plan.parameters.extend(pending.parameters);
@@ -448,7 +640,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         plan.saved_strings.extend(pending.saved_strings);
         plan.replacements.extend(pending.replacements);
         plan.executions.extend(pending.executions);
-        plan.split_statements.extend(pending.split_statements);
+        plan.argument_statements.extend(pending.argument_statements);
         Some(())
     }
 }
