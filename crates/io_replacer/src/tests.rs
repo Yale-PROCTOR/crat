@@ -1771,6 +1771,24 @@ unsafe fn f(mut stream: *mut FILE) -> libc::c_int {
 }
 
 #[test]
+fn test_binary_transfers_check_the_actual_slice_length() {
+    run_test(
+        r#"
+unsafe fn transfer(buf: &mut [i8], n: usize) -> usize {
+    let got = fread(buf.as_mut_ptr() as *mut libc::c_void, 1, n as libc::c_ulong, stdin);
+    fwrite(buf.as_ptr() as *const libc::c_void, 1, got, stdout) as usize
+}"#,
+        &[
+            "saturating_mul",
+            "get_mut(..___len)",
+            "get(..___len)",
+            "ErrorKind::InvalidInput",
+        ],
+        &["from_raw_parts", "[..___len]"],
+    );
+}
+
+#[test]
 fn test_binary_element_counts_and_indicators() {
     run_test(
         r#"

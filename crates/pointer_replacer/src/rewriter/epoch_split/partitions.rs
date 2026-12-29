@@ -115,8 +115,14 @@ impl Partitions {
                 E::MethodCall(m, a, [b], _) if m.ident.as_str() == "wrapping_mul" => (a, b),
                 _ => return None,
             }
+        } else if let Some([a, b]) = foreign(tcx, bytes, "calloc") {
+            (a, b)
         } else {
-            let [a, b] = foreign(tcx, bytes, "calloc")? else { return None };
+            let E::Call(f, [a, b]) = uncast(bytes).kind else { return None };
+            let ty::FnDef(did, _) = typeck.expr_ty(f).kind() else { return None };
+            if !utils::hir::forwarding_allocator(tcx, did.as_local()?) {
+                return None;
+            }
             (a, b)
         };
         if !(literal(a, 2) && local(b) == Some(width) || literal(b, 2) && local(a) == Some(width)) {
@@ -146,7 +152,7 @@ impl Partitions {
         let n = tcx.hir_name(width);
         self.statements.insert(
             first.hir_id,
-            utils::stmt!("let mut {owner} = ::std::iter::repeat_n(0{elem}, 2 * {n}).collect::<Vec<_>>().into_boxed_slice();"),
+            utils::stmt!("let mut {owner} = ::std::iter::repeat_n(0{elem}, usize::checked_mul(2, {n}).unwrap()).collect::<Vec<_>>().into_boxed_slice();"),
         );
         self.statements.insert(
             second.hir_id,

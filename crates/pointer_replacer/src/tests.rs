@@ -8929,6 +8929,79 @@ unsafe fn reserve_many<T>(n: usize, size: usize) -> *mut T {
 "#;
 
 #[test]
+fn checked_allocations_split_a_single_byte_buffer() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+unsafe fn fill(p: *mut i8, size: usize) { *p.add(size - 1) = 1; }
+unsafe fn run(n: usize, i: usize) {
+    let mut slots = [0 as *mut i8; 2];
+    slots[0] = reserve_many::<i8>(2, n);
+    slots[1] = slots[0].offset(n as isize);
+    fill(slots[i], n);
+    free(slots[0] as *mut c_void);
+}
+"#,
+    ]
+    .concat();
+    let (split, changed) = rewrite_epoch_split_with_config(&code, &Config::default());
+    assert!(changed, "{split}");
+    run_test(
+        &split,
+        &[".split_at_mut(n)", "usize::checked_mul(2,"],
+        &["from_raw_parts", "free(slots", "reserve_many::<i8>"],
+    );
+    for rejected in [
+        code.replace("EMPTY as *mut T", "1usize as *mut T"),
+        code.replace("::<i8>(2, n)", "::<i8>(2, n + 1)"),
+        code.replace("n, size);", "n, size + 1);"),
+    ] {
+        assert!(!rewrite_epoch_split_with_config(&rejected, &Config::default()).1);
+    }
+}
+
+#[test]
+fn checked_allocations_grow_a_table_of_owned_rows() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+unsafe fn grow<T>(p: *mut T, n: usize, size: usize) -> *mut T {
+    return resize::<T>(p, n, size);
+}
+unsafe fn run(n: usize, size: usize) -> u8 {
+    let mut rows = 0 as *mut *mut u8;
+    rows = grow::<*mut u8>(rows, n + 1, core::mem::size_of::<*mut u8>());
+    *rows.add(n) = reserve::<u8>(size);
+    *(*rows.add(n)).add(size - 1) = 1;
+    let byte = *(*rows.add(n)).add(size - 1);
+    free(*rows.add(n) as *mut c_void);
+    free(rows as *mut c_void);
+    byte
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &[
+            "Box<[Box<[u8]>]>",
+            "let __crat_count = n + 1;",
+            "drop(rows)",
+        ],
+        &["grow::<*mut u8>", "reserve::<u8>", "from_raw_parts"],
+    );
+    for rejected in [
+        code.replace("::<T>(p, n, size)", "::<T>(0 as *mut T, n, size)"),
+        code.replace("::<T>(p, n, size)", "::<T>(p, size, n)"),
+        code.replace("n != 0 && size != 0", "n != 0 && size == 0"),
+        code.replace("std::process::abort();", ""),
+        code.replace("malloc(len)", "malloc(len + 1)"),
+    ] {
+        run_test(&rejected, &["grow::<*mut u8>"], &["Box<[Box<"]);
+    }
+}
+
+#[test]
 fn checked_allocations_move_from_a_temporary_into_an_owned_array_field() {
     let code = [
         CHECKED_ALLOCATION_WRAPPERS,

@@ -143,7 +143,8 @@ impl Sites<'_> {
             let mut escapes = vec![];
             let mut reads = vec![];
             let mut forwarded = vec![];
-            for id in path_uses(tcx, Res::Local(argv)) {
+            let uses = path_uses(tcx, Res::Local(argv));
+            for &id in &uses {
                 if tcx.hir_parent_iter(id).any(|(p, _)| p == call) {
                     continue;
                 }
@@ -163,6 +164,14 @@ impl Sites<'_> {
                 }
             }
             let mut project = !escapes.is_empty();
+            if let [id] = escapes.as_slice()
+                && uses.last() == Some(id)
+                && let Some(rest) = self.selected_slots(tcx, *id, exports)
+            {
+                plan.edits.extend(rest.edits);
+                plan.locals.extend(rest.locals);
+                project = false;
+            }
             if let [id] = escapes.as_slice()
                 && f != entry
                 && let Some(rest) = self.returned_slots(tcx, *id, caller, exports)
@@ -238,20 +247,29 @@ impl Sites<'_> {
                 {
                     continue;
                 }
-                if let hir::Node::LetStmt(decl) = tcx.parent_hir_node(read.hir_id) {
-                    // A legacy option parser can edit a word in place, then
-                    // replace that slot and advance past it before the scan.
-                    let E::Index(_, index, _) = read.kind else { return None };
-                    let n = errno::eval_to_int(index, tcx)?;
+                if let Some((decl, value)) = self.copied_word(tcx, read.hir_id) {
+                    // The next access must replace the edited slot. A read or
+                    // cursor move in between could observe the original bytes.
+                    let slot = |e: &hir::Expr<'_>| {
+                        let E::Index(base, i, _) = e.kind else { return None };
+                        (local_id(base) == Some(argv)).then_some(errno::eval_to_int(i, tcx)?)
+                    };
+                    let n = slot(read)?;
+                    let next = uses
+                        .iter()
+                        .copied()
+                        .filter(|&id| tcx.hir_span(id).lo() >= decl.span.hi())
+                        .min_by_key(|&id| tcx.hir_span(id).lo())?;
+                    let dst = parent_expr(tcx, next)?;
+                    let assign = parent_expr(tcx, dst.hir_id)?;
+                    let E::Assign(lhs, src, _) = assign.kind else { return None };
                     let block = tcx.parent_hir_id(tcx.parent_hir_id(decl.hir_id));
-                    if read.span.lo() >= end || !path_uses(tcx, Res::Local(argv)).iter().any(|&id| {
-                        let Some(dst) = parent_expr(tcx, id) else { return false };
-                        matches!(dst.kind, E::Index(_, i, _) if errno::eval_to_int(i, tcx) == Some(n))
-                            && dst.span.lo() >= read.span.hi() && dst.span.hi() < end
-                            && parent_expr(tcx, dst.hir_id).is_some_and(|e|
-                                matches!(e.kind, E::Assign(lhs, _, _) if lhs.hir_id == dst.hir_id)
-                                && tcx.parent_hir_id(tcx.parent_hir_id(e.hir_id)) == block)
-                    }) {
+                    if lhs.hir_id != dst.hir_id
+                        || slot(lhs)? != n
+                        || slot(src)? == n
+                        || assign.span.hi() >= tcx.hir_span(call).lo()
+                        || tcx.parent_hir_id(tcx.parent_hir_id(assign.hir_id)) != block
+                    {
                         return None;
                     }
                     let view = self.view_text(read)?;
@@ -259,14 +277,132 @@ impl Sites<'_> {
                         decl.hir_id,
                         utils::stmt!("let mut ___word = ({view}).to_vec();"),
                     );
-                    plan.edits
-                        .insert(read.hir_id, expr!("___word.as_mut_ptr()"));
+                    plan.edits.insert(decl.init?.hir_id, value);
                     continue;
                 }
                 self.read_view(tcx, plan, read.hir_id, self.view_text(read)?, false)?;
             }
         }
         scanner_args
+    }
+
+    // The pointer pass can turn a temporary for an editable argument into
+    // a mutable slice of the whole word or of a suffix of that word.
+    fn copied_word<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        id: HirId,
+    ) -> Option<(&'tcx hir::LetStmt<'tcx>, Expr)> {
+        let decl = tcx.hir_parent_iter(id).find_map(|(_, node)| {
+            if let hir::Node::LetStmt(decl) = node {
+                Some(decl)
+            } else {
+                None
+            }
+        })?;
+        let init = decl.init?;
+        if init.hir_id == id {
+            return Some((decl, expr!("___word.as_mut_ptr()")));
+        }
+        if let Some((test, source, 2_000_000, true)) = spawn::checked_view(tcx, init)
+            && source.hir_id == id
+            && self.text(test)? == self.text(source)?
+        {
+            return Some((decl, expr!("___word.as_mut_slice()")));
+        }
+        let (source, 2_000_000, true) = spawn::slice_view(tcx, init)? else { return None };
+        let E::MethodCall(step, word, [index], _) = source.kind else { return None };
+        if word.hir_id != id
+            || !matches!(step.ident.as_str(), "offset" | "add")
+            || errno::eval_to_int(index, tcx)? < 0
+        {
+            return None;
+        }
+        let start = self.text(index)?;
+        Some((decl, expr!("&mut ___word[({start}) as usize..]")))
+    }
+
+    // A local can select the unparsed suffix or a fixed list of defaults.
+    // Keep the defaults in the local's initializer so their array outlives the
+    // selection. Fall back to the pointer table if any use needs raw storage.
+    fn selected_slots(&self, tcx: TyCtxt<'_>, id: HirId, exports: &[String]) -> Option<Plan> {
+        let (dst, rhs) = tcx.hir_parent_iter(id).find_map(|(_, node)| {
+            let hir::Node::Expr(e) = node else { return None };
+            let E::Assign(dst, rhs, _) = e.kind else { return None };
+            Some((dst, rhs))
+        })?;
+        let slot = local_id(dst)?;
+        let hir::Node::LetStmt(decl) = tcx.parent_hir_node(slot) else { return None };
+        let values = utils::hir::local_values(tcx, slot, &path_uses(tcx, Res::Local(slot)))?;
+        let [init, selected] = values.as_slice() else { return None };
+        if !unix::is_null_pointer(tcx, peel(init.source)) || !init.reads.is_empty() {
+            return None;
+        }
+        let E::If(_, yes, Some(no)) = rhs.kind else { return None };
+        fn as_ptr<'a>(branch: &hir::Expr<'a>) -> Option<(HirId, &'a hir::Expr<'a>)> {
+            let E::Block(block, _) = branch.kind else { return None };
+            let ptr = block.expr?;
+            let E::MethodCall(m, recv, [], _) = peel(ptr).kind else { return None };
+            (m.ident.as_str() == "as_ptr").then_some((ptr.hir_id, recv))
+        }
+        let (suffix, cursor) = as_ptr(yes)?;
+        let (fallback, table) = as_ptr(no)?;
+        let def = spawn::table_id(table)?;
+        if argv_type(tcx, cursor.hir_id) != Some(Argv::Reader)
+            || !tcx.hir_parent_iter(id).any(|(p, _)| p == cursor.hir_id)
+            || tcx.is_foreign_item(def.to_def_id())
+            || crate::exposed(tcx, def, exports)
+            || path_uses(tcx, path(table)?).len() != 1
+        {
+            return None;
+        }
+        let E::Array([items @ .., end]) = tcx.hir_body_owned_by(def).value.kind else {
+            return None;
+        };
+        if !unix::is_null_pointer(tcx, peel(end)) {
+            return None;
+        }
+        let mut defaults = String::new();
+        for item in items {
+            let literal = string_literal(self.nodes.get(&item.hir_id)?)?;
+            defaults += &format!("::bytemuck::cast_slice({literal}),");
+        }
+        let name = tcx.hir_name(slot);
+        let mut plan = Plan::default();
+        plan.locals.insert(
+            decl.hir_id,
+            (utils::ty!("&[&[i8]]"), expr!("&[{defaults}&[]]")),
+        );
+        plan.edits.insert(fallback, expr!("{name}"));
+        plan.edits
+            .insert(suffix, expr!("({}).as_slice()", self.view_text(cursor)?));
+        let mut reads = selected.reads.iter().copied();
+        while let Some(read) = reads.next() {
+            let ptr = parent_expr(tcx, read)?;
+            let E::MethodCall(step, _, [i], _) = ptr.kind else { return None };
+            let word = parent_expr(tcx, ptr.hir_id)?;
+            if !matches!(step.ident.as_str(), "offset" | "add")
+                || !matches!(word.kind, E::Unary(hir::UnOp::Deref, _))
+                || (local_id(peel(i)).is_none() && errno::eval_to_int(i, tcx).is_none())
+            {
+                return None;
+            }
+            let view = format!("{name}[({}) as usize]", self.view_text(i)?);
+            if let Some((guard, raw)) = self.raw_view(tcx, word.hir_id) {
+                if !tcx.hir_parent_iter(reads.next()?).any(|(p, _)| p == raw) {
+                    return None;
+                }
+                plan.edits.insert(guard, expr!("{view}"));
+            } else {
+                let test = parent_expr(tcx, word.hir_id)?;
+                if !matches!(test.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+                {
+                    return None;
+                }
+                plan.edits.insert(test.hir_id, expr!("{view}.is_empty()"));
+            }
+        }
+        Some(plan)
     }
 
     // The scanner returns a suffix of its caller's slots. Keep their lifetime
@@ -538,6 +674,9 @@ impl Sites<'_> {
             }
             E::Unary(hir::UnOp::Deref, _) => (usage.hir_id, expr!("({view})[0]")),
             E::MethodCall(_, receiver, _, _) if receiver.hir_id == id => return None,
+            E::Call(..) if matches!(spawn::slice_view(tcx, usage), Some((_, _, true))) => {
+                return None;
+            }
             E::Assign(dst, _, _) if dst.hir_id == id => return None,
             _ => {
                 plan.views.insert(id, view.clone());

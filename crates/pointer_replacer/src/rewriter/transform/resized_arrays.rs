@@ -292,7 +292,9 @@ pub(super) fn reallocation(
         call
     };
     if let hir::ExprKind::Call(_, [ptr, _, size]) = call.kind
-        && hir_call_matches_foreign_name(tcx, call, "reallocarray")
+        && (hir_call_matches_foreign_name(tcx, call, "reallocarray")
+            || hir_called_local_fn(tcx, call)
+                .is_some_and(|did| utils::hir::forwarding_reallocator(tcx, did)))
         && same_place(lhs, ptr)
         && let hir::ExprKind::Call(f, []) = size.kind
     {
@@ -853,6 +855,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let mut rows = Vec::new();
         let mut allocations = Vec::new();
+        let mut forwarded = Vec::new();
         let mut calls = FxHashSet::default();
         for &path in &array.uses {
             let mut use_expr = parent_expr(tcx, path)?;
@@ -877,7 +880,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             let usage = parent_expr(tcx, row.hir_id)?;
             if let E::Assign(lhs, rhs, _) = usage.kind
                 && lhs.hir_id == row.hir_id
-                && allocation(tcx, rhs)
+                && array_allocation(tcx, rhs, &mut forwarded)
             {
                 allocations.push(usage.hir_id);
                 continue;
@@ -913,6 +916,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         );
         self.resized_arrays.tables.insert(table, self.ty_name(elem));
         self.resized_arrays.rows.extend(rows);
+        self.fresh_buffers
+            .allocations
+            .extend(forwarded.into_iter().map(|id| (id, PtrKind::BoxedSlice)));
         for id in array.resizes.iter().map(|&(id, _)| id).chain(allocations) {
             self.resized_arrays
                 .assignments
@@ -1154,7 +1160,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let mut allocation = utils::expr!("()");
         if self
-            .try_materialize_box_allocator_root(&mut allocation, rhs, None, kind, elem)
+            .try_materialize_box_allocator_root(
+                &mut allocation,
+                rhs,
+                self.ast_to_hir.get_expr(rhs.id, self.tcx),
+                kind,
+                elem,
+            )
             .is_some()
         {
             return Some(allocation);

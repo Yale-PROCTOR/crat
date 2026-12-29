@@ -252,18 +252,32 @@ pub fn returns_fresh_allocation(tcx: TyCtxt<'_>, mut did: LocalDefId) -> bool {
     false
 }
 
-// A typed wrapper can pass malloc's result through a null check, or call a
-// checked reallocarray with a null base. In either case the caller supplies
-// the exact allocation size and the success path only forwards the result.
+// Only calls that cannot reuse an existing allocation are fresh.
 pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    checked_forwarder(tcx, did, false)
+}
+
+pub fn forwarding_reallocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    checked_forwarder(tcx, did, true)
+}
+
+// A wrapper can pass malloc's result through a null check, or call a
+// checked reallocarray with a null base or the caller's original pointer.
+fn checked_forwarder(tcx: TyCtxt<'_>, did: LocalDefId, resize: bool) -> bool {
     use ExprKind as E;
     let Some(body) = tcx.hir_maybe_body_owned_by(did) else { return false };
     let Some(([], call)) = return_parts(body) else { return false };
     let E::Call(_, args) = call.kind else { return false };
     let types = tcx.typeck(did);
+    let (base_param, sizes) = match body.params {
+        [base, _, _] if resize && types.node_type(base.pat.hir_id).is_raw_ptr() => {
+            (Some(base.pat.hir_id), &body.params[1..])
+        }
+        params if !resize => (None, params),
+        _ => return false,
+    };
     if !types.expr_ty(call).is_raw_ptr()
-        || !body
-            .params
+        || !sizes
             .iter()
             .all(|p| types.node_type(p.pat.hir_id).is_usize())
     {
@@ -276,7 +290,7 @@ pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
     };
     let Some((init, ptr, mut cond, failure)) = allocation_check(check) else { return false };
     let foreign = |e| called_function(e).and_then(|f| foreign_c_symbol(tcx, f));
-    match (body.params, args, check.params, init) {
+    match (sizes, args, check.params, init) {
         ([size], [alloc], [p], []) if p.pat.hir_id == ptr => {
             let alloc = pointer_cast_source(tcx, alloc);
             let E::Call(_, [bytes]) = alloc.kind else { return false };
@@ -291,7 +305,11 @@ pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
             let Some(alloc) = local.init else { return false };
             let alloc = pointer_cast_source(tcx, alloc);
             let E::Call(_, [old, x, y]) = alloc.kind else { return false };
-            if !is_null_pointer(tcx, pointer_cast_source(tcx, base))
+            let valid_base = match base_param {
+                Some(id) => local_id(base) == Some(id),
+                None => is_null_pointer(tcx, pointer_cast_source(tcx, base)),
+            };
+            if !valid_base
                 || local_id(count) != Some(n.pat.hir_id)
                 || local_id(bytes) != Some(size.pat.hir_id)
                 || local.pat.hir_id != ptr
@@ -302,12 +320,23 @@ pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
             {
                 return false;
             }
-            // The null base short-circuits the check for zero-sized resizes.
+            // A zero-sized resize of existing storage may return null.
             if let E::Binary(op, test, gate) = cond.kind
                 && op.node == BinOpKind::And
             {
-                let E::Binary(or, empty, _) = gate.kind else { return false };
-                if or.node != BinOpKind::Or || !tests_null(empty, p.pat.hir_id) {
+                let E::Binary(or, empty, nonempty) = gate.kind else { return false };
+                let E::Binary(and, count, size) = nonempty.kind else { return false };
+                let nonzero = |e: &Expr<'_>, id| {
+                    matches!(e.kind, E::Binary(op, value, zero)
+                        if op.node == BinOpKind::Ne && local_id(value) == Some(id)
+                            && is_null_pointer(tcx, zero))
+                };
+                if or.node != BinOpKind::Or
+                    || !tests_null(empty, p.pat.hir_id)
+                    || and.node != BinOpKind::And
+                    || !nonzero(count, a.pat.hir_id)
+                    || !nonzero(size, b.pat.hir_id)
+                {
                     return false;
                 }
                 cond = test;

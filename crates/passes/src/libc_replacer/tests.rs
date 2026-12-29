@@ -3398,6 +3398,117 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
 }
 
 #[test]
+fn getopt_copies_a_discarded_word_before_mutating_it() {
+    let code = getopt_program(
+        r#"
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    if n > 2 && *v[2].offset(1) != 0 {
+        let word: &mut [i8] = VIEW;
+        word[0] = 0;
+        v[2] = v[0];
+    }
+    while getopt(n, v.as_ptr(), b"x\0" as *const u8 as *const i8) != -1 {}
+    optind
+}"#,
+    );
+    let suffix = "std::slice::from_raw_parts_mut(v[2].offset(1), 2_000_000)";
+    let checked =
+        "if v[2].is_null() { &mut [] } else { std::slice::from_raw_parts_mut(v[2], 2_000_000) }";
+    for (view, borrow) in [
+        (suffix, "&mut ___word["),
+        (checked, "___word.as_mut_slice()"),
+    ] {
+        run_test(
+            &code.replace("VIEW", view),
+            &[
+                "___options.getopt(",
+                "let mut ___word",
+                borrow,
+                "v[2] = v[0]",
+            ],
+            &["from_raw_parts_mut", "cast_mut()", ".into_raw()"],
+        );
+    }
+    for other in [
+        code.replace("VIEW", suffix).replace("v[2] =", "v[1] ="),
+        code.replace("VIEW", suffix).replace("= v[0];", "= v[2];"),
+        code.replace("VIEW", checked)
+            .replace("v[2] =", "let _ = *v[2]; v[2] ="),
+        code.replace("VIEW", suffix).replace("2_000_000", "1"),
+        code.replace("VIEW", checked)
+            .replace("v[2].is_null()", "v[1].is_null()"),
+    ] {
+        run_test(
+            &other,
+            &["getopt(n, v.as_ptr()", ".into_raw()"],
+            &["___word"],
+        );
+    }
+}
+
+#[test]
+fn getopt_selects_borrowed_operands_or_literal_defaults() {
+    let code = getopt_program(
+        r#"
+struct SliceCursor<'a, T>(&'a [T]);
+impl<'a, T> SliceCursor<'a, T> {
+    fn new(words: &'a [T]) -> Self { Self(words) }
+    fn offset_by(self, n: isize) -> Self { Self(&self.0[n as usize..]) }
+    fn as_ptr(&self) -> *const T { self.0.as_ptr() }
+    fn as_slice(&self) -> &'a [T] { self.0 }
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    static mut DEFAULTS: [*const i8; 2] = [b"alt\0" as *const u8 as *const i8, 0 as *const i8];
+    let mut words: *const *const i8 = std::ptr::null();
+    while getopt(n, v.as_ptr(), b"x\0" as *const u8 as *const i8) != -1 {}
+    words = if optind < n {
+        SliceCursor::new(v).offset_by(optind as isize).as_ptr() as *const _
+    } else { DEFAULTS.as_ptr() };
+    let mut i = 0;
+    while !(*words.offset(i)).is_null() {
+        let s = if (*words.offset(i)).is_null() { &[] } else {
+            std::slice::from_raw_parts(*words.offset(i), 2_000_000)
+        };
+        if s[0] == 0 { break; }
+        i += 1;
+    }
+    i as i32
+}"#,
+    );
+    run_test(
+        &code,
+        &[
+            "___options.getopt(",
+            "words: &[&[i8]]",
+            "cast_slice(b\"alt\\0\")",
+            ".as_slice()",
+            "words[",
+        ],
+        &[
+            "___arg_ptrs",
+            "words.offset(",
+            "from_raw_parts",
+            "DEFAULTS.as_ptr()",
+        ],
+    );
+    for other in [
+        code.replace("let mut i = 0;", "let _ = words.is_null(); let mut i = 0;"),
+        code.replace("words = if", "for _ in 0..2 { words = if")
+            .replace("let mut i = 0;", "} let mut i = 0;"),
+    ] {
+        run_test(
+            &other,
+            &[
+                "let mut ___arg_ptrs",
+                "let mut v = &mut ___arg_ptrs[..]",
+                "words.offset(",
+            ],
+            &["words: &[&[i8]]"],
+        );
+    }
+}
+
+#[test]
 fn getopt_keeps_the_argument_suffix_after_a_separator() {
     let code = getopt_program(
         r#"
