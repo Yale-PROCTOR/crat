@@ -1,0 +1,218 @@
+use super::*;
+
+impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // A cursor can lend out an element's string for the lifetime of its
+    // shared owner. Check the actual projection chain, not just its types.
+    fn cursor_source(&self, base: &'tcx hir::Expr<'tcx>) -> Option<StructFieldSlot> {
+        let owner = hir_projection_root_local_id(base)?;
+        let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(owner) else { return None };
+        let slot = hir_struct_field_slot(self.tcx, stmt.init?)?;
+        self.resized_arrays
+            .shared_owners
+            .contains(&slot)
+            .then_some(slot)
+    }
+
+    // Moving to a replacement array empties the old element. Ordinary
+    // projection-only reads borrow an element instead of cloning its owner.
+    fn element_copy(
+        &self,
+        collector: &Collector<'tcx>,
+        copy: HirId,
+    ) -> Option<(HirId, &'tcx hir::Expr<'tcx>, bool)> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let hir::Node::Expr(load) = tcx.hir_node(copy) else { return None };
+        let base = element_array(load)?;
+        let source = hir_struct_field_slot(tcx, base)?;
+        if !self.resized_arrays.fields.contains_key(&source) {
+            return None;
+        }
+        let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(copy) else { return None };
+        let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
+        let mut moved = false;
+        for path in path_uses(tcx, Res::Local(id)) {
+            if moved {
+                return None;
+            }
+            let usage = parent_expr(tcx, path)?;
+            if matches!(usage.kind, E::Field(..)) {
+                if matches!(
+                    self.expr_ctx(usage),
+                    ExprCtx::Lvalue | ExprCtx::AddrTaken(true)
+                ) {
+                    return None;
+                }
+                continue;
+            }
+            let E::Assign(dst, rhs, _) = usage.kind else { return None };
+            let target = hir_unwrapped_local_id(element_array(dst)?)?;
+            if rhs.hir_id != path
+                || self.effective_ptr_kind(target) != Some(PtrKind::BoxedSlice)
+                || !collector
+                    .arrays
+                    .get(&Place::Field(source))?
+                    .initializers
+                    .iter()
+                    .any(|init| {
+                        hir_unwrapped_local_id(init) == Some(target)
+                            && init.span.lo() > usage.span.hi()
+                    })
+            {
+                return None;
+            }
+            moved = true;
+        }
+        Some((id, base, moved))
+    }
+
+    // An allocation duplicated from a borrowed string belongs to the
+    // record once the initializing local hands it off. Check every use of
+    // both the string and the containing records before dropping Copy.
+    pub(super) fn infer_element_string(
+        &mut self,
+        collector: &Collector<'tcx>,
+        slot: StructFieldSlot,
+        array: &Array<'tcx>,
+    ) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        if self.c_exposed_abi_fields.contains(&slot)
+            || self.c_exposed_thin_abi_fields.contains(&slot)
+            || self.c_exposed_cursor_abi_fields.contains(&slot)
+            || !array.resizes.is_empty()
+        {
+            return None;
+        }
+        let [source] = array.initializers.as_slice() else { return None };
+        let owner = hir_unwrapped_local_id(source)?;
+        let local = collector.arrays.get(&Place::Local(owner))?;
+        let [call] = local.initializers.as_slice() else { return None };
+        let E::Call(_, [arg]) = call.kind else { return None };
+        let bytes = hir_unwrapped_local_id(arg)?;
+        let (&handoff, earlier) = local.uses.split_last()?;
+        let typeck = tcx.typeck(owner.owner);
+        if !hir_call_matches_foreign_name(tcx, call, "strdup")
+            || self.effective_ptr_kind(bytes) != Some(PtrKind::Slice(false))
+            || handoff != source.hir_id
+            || !earlier.iter().all(|&id| self.borrow_only_use(id))
+            || typeck.node_type(owner) != typeck.expr_ty(call)
+            || !matches!(typeck.node_type(owner).kind(),ty::RawPtr(t,Mutability::Mut) if *t==tcx.types.i8)
+        {
+            return None;
+        }
+        let mut reads = Vec::new();
+        let mut moves = Vec::new();
+        for &copy in collector.copies.get(&slot.struct_did)? {
+            let (id, base, moved) = self.element_copy(collector, copy)?;
+            if moved {
+                moves.push(copy);
+            }
+            reads.push((id, copy, base));
+        }
+        if moves.is_empty() {
+            return None;
+        }
+        let mut view = None;
+        let mut addresses = Vec::new();
+        let mut released = false;
+        for &path in &array.uses {
+            let expr = parent_expr(tcx, path)?;
+            match expr.kind {
+                E::Assign(lhs, rhs, _) if rhs.hir_id == path => {
+                    let cursor = hir_struct_field_slot(tcx, lhs)?;
+                    let entry = hir_projection_root_local_id(rhs)?;
+                    let (_, _, base) = reads
+                        .iter()
+                        .find(|&&(id, copy, _)| entry == id && !moves.contains(&copy))?;
+                    let source = self.cursor_source(base)?;
+                    if source.struct_did != cursor.struct_did
+                        || view.replace((cursor, source)).is_some()
+                    {
+                        return None;
+                    }
+                }
+                E::Ret(Some(_)) => {
+                    // An address used solely for failure checks never owns the string.
+                    for p in path_uses(tcx, Res::Def(DefKind::Fn, path.owner.def_id.to_def_id())) {
+                        let call = parent_expr(tcx, p)?;
+                        if hir_called_local_fn(tcx, call) != Some(path.owner.def_id)
+                            || !matches!(parent_expr(tcx,call.hir_id)?.kind,E::MethodCall(m,_,[],_) if m.ident.as_str()=="is_null")
+                        {
+                            return None;
+                        }
+                    }
+                    addresses.push(path);
+                }
+                E::Cast(..)
+                    if hir_call_matches_foreign_name(
+                        tcx,
+                        parent_expr(tcx, expr.hir_id)?,
+                        "free",
+                    ) =>
+                {
+                    released = true;
+                }
+                _ if self.array_use(path, Some(array)) || self.borrowed_array_use(path) => {}
+                _ => return None,
+            }
+        }
+        if !released {
+            return None;
+        }
+        if let Some((cursor, root)) = view {
+            self.resized_arrays.shared_strings.insert(cursor, root);
+        }
+        self.resized_arrays.borrowed_addresses.extend(addresses);
+        self.resized_arrays
+            .duplicates
+            .insert(owner, tcx.hir_name(bytes));
+        self.resized_arrays
+            .record_reads
+            .extend(reads.into_iter().map(|(id, copy, _)| (id, copy)));
+        self.resized_arrays.record_moves.extend(moves);
+        self.resized_arrays
+            .fields
+            .insert(slot, PtrKind::OptBoxedSlice);
+        self.raw_bridge_bindings.remove(&owner);
+        self.set_ownership_binding(
+            owner,
+            PtrKind::OptBoxedSlice,
+            DecisionReason::OwningArrayBoxedSlice,
+        );
+        Some(())
+    }
+
+    pub(in super::super) fn rewrite_record_local(&self, id: HirId, local: &mut Local) -> bool {
+        if let Some(bytes) = self.resized_arrays.duplicates.get(&id) {
+            local.ty = Some(P(utils::ty!("Option<Box<[i8]>>")));
+            local.kind = LocalKind::Init(P(utils::expr!(
+                "Some({bytes}.iter().copied().take_while(|&b| b != 0).chain([0]).collect::<Vec<_>>().into_boxed_slice())"
+            )));
+            return true;
+        }
+        if let Some(copy) = self.resized_arrays.record_reads.get(&id)
+            && let LocalKind::Init(box value) = &mut local.kind
+        {
+            let expr = pprust::expr_to_string(value);
+            *value = if self.resized_arrays.record_moves.contains(copy) {
+                let empty = self.default_value_expr(self.tcx.typeck(id.owner).node_type(id));
+                utils::expr!(
+                    "::std::mem::replace(&mut {expr}, {})",
+                    pprust::expr_to_string(&empty)
+                )
+            } else {
+                utils::expr!("&{expr}")
+            };
+            local.ty = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn element_array<'tcx>(value: &'tcx hir::Expr<'tcx>) -> Option<&'tcx hir::Expr<'tcx>> {
+    let hir::ExprKind::Unary(hir::UnOp::Deref, ptr) = value.kind else { return None };
+    let hir::ExprKind::MethodCall(method, base, [_], _) = ptr.kind else { return None };
+    matches!(method.ident.as_str(), "offset" | "add").then_some(base)
+}

@@ -1159,6 +1159,250 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn array_layout_copies_preserve_borrowed_owner() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+#[derive(Clone, Copy)]
+pub struct Buffer { len: usize, data: *mut i32 }
+unsafe fn allocate(mut layout: Buffer) -> *mut Buffer {
+    let mut b: *mut Buffer = malloc(core::mem::size_of::<Buffer>()) as *mut Buffer;
+    if b.is_null() { return 0 as *mut Buffer; }
+    layout.data = malloc(layout.len * core::mem::size_of::<i32>()) as *mut i32;
+    *b = layout;
+    if (*b).data.is_null() { destroy(b); return 0 as *mut Buffer; }
+    return b;
+}
+unsafe fn make(n: usize) -> *mut Buffer {
+    let mut b: *mut Buffer = allocate(Buffer { len: n, data: 0 as *mut i32 });
+    if b.is_null() { return 0 as *mut Buffer; }
+    *(*b).data.add(0) = 1;
+    return b;
+}
+unsafe fn duplicate(src: *const Buffer) -> *mut Buffer {
+    let mut b: *mut Buffer = allocate(*src);
+    if b.is_null() { return 0 as *mut Buffer; }
+    *(*b).data.add(0) = *(*src).data.add(0);
+    return b;
+}
+unsafe fn set(b: *const Buffer, input: *const i32) -> *const i32 {
+    *(*b).data.add(0) = *input;
+    return (*b).data.add(0);
+}
+unsafe fn destroy(mut b: *mut Buffer) {
+    if b.is_null() { return; }
+    free((*b).data as *mut c_void);
+    free(b as *mut c_void);
+}
+pub unsafe fn use_buffers(n: usize) -> i32 {
+    let mut a: *mut Buffer = make(n);
+    let mut b: *mut Buffer = duplicate(a);
+    let source = 2;
+    let value = *set(b, &source);
+    destroy(b);
+    destroy(a);
+    value
+}
+"#,
+        &[
+            "Option<Box<[i32]>>",
+            "data: Default::default()",
+            "'buffer mut crate::Buffer",
+            "Option<Box<crate::Buffer>>",
+        ],
+        &[
+            "free(b",
+            "as *mut Buffer",
+            "as *mut i32",
+            "as *const Buffer",
+            "as *const i32",
+        ],
+    );
+}
+
+#[test]
+fn array_layout_read_before_overwrite_cannot_discard_original_field() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+#[derive(Clone, Copy)]
+struct Buffer { data: *mut i32 }
+unsafe fn reset(mut layout: Buffer, n: usize) -> Buffer {
+    let value = *layout.data.add(0);
+    layout.data = malloc(n * core::mem::size_of::<i32>()) as *mut i32;
+    *layout.data.add(0) = value;
+    return layout;
+}
+unsafe fn copy(b: *const Buffer, n: usize) -> Buffer {
+    return reset(*b, n);
+}
+unsafe fn cleanup(b: *mut Buffer) {
+    free((*b).data as *mut c_void);
+}
+"#,
+        &["data: *mut i32"],
+        &["data: Default::default()"],
+    );
+}
+
+#[test]
+fn field_resize_through_temporary_checks_failure_before_handoff() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn realloc(ptr: *mut c_void, bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+#[derive(Copy, Clone)]
+union Payload { value: u32, entry: Entry }
+#[derive(Copy, Clone)]
+struct Entry { first: usize, second: usize }
+#[derive(Copy, Clone)]
+struct Slot { payload: Payload, next: usize }
+#[derive(Copy, Clone)]
+struct Table { slots: *mut Slot }
+unsafe fn allocate() -> Table {
+    Table { slots: 0 as *mut Slot }
+}
+unsafe fn grow(t: *mut Table, n: usize) -> bool {
+    let mut slots = realloc((*t).slots as *mut c_void, n * core::mem::size_of::<Slot>()) as *mut Slot;
+    if slots.is_null() { return false; }
+    (*t).slots = slots;
+    (*(*t).slots.add(n - 1)).next = 0;
+    true
+}
+unsafe fn cleanup(t: *mut Table) {
+    free((*t).slots as *mut c_void);
+}
+"#,
+        &[
+            "Option<Box<[crate::Slot]>>",
+            "try_reserve_exact",
+            ".resize_with(",
+        ],
+        &["slots: *mut Slot", "MaybeUninit", "slots.is_null()"],
+    );
+}
+
+#[test]
+fn owned_array_elements_move_to_replacement_and_lend_to_cursor() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn calloc(n: usize, bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn strdup(src: *const i8) -> *mut i8;
+}
+#[derive(Clone, Copy)]
+struct Entry { name: *mut i8 }
+#[derive(Clone, Copy)]
+struct Store { entries: *mut Entry }
+#[derive(Clone, Copy)]
+struct Cursor { parent: *mut Store, name: *const i8 }
+unsafe fn reset(t: *mut Store, n: usize) {
+    (*t).entries = calloc(n, core::mem::size_of::<Entry>()) as *mut Entry;
+}
+unsafe fn write(t: *mut Store, i: usize, src: *const i8) -> *const i8 {
+    if *src.add(0) == 0 { return 0 as *const i8; }
+    let mut entry = (*t).entries.add(i);
+    let mut text = strdup(src);
+    if text.is_null() { return 0 as *const i8; }
+    (*entry).name = text;
+    return (*entry).name;
+}
+unsafe fn grow(t: *mut Store, n: usize) {
+    let mut replacement = calloc(n*2, core::mem::size_of::<Entry>()) as *mut Entry;
+    let mut i = 0;
+    while i < n {
+        let mut entry: Entry = *(*t).entries.add(i);
+        if !entry.name.is_null() {
+            *replacement.add(i) = entry;
+        }
+        i += 1;
+    }
+    free((*t).entries as *mut c_void);
+    (*t).entries = replacement;
+}
+unsafe fn cursor(t: *mut Store) -> Cursor {
+    let mut c = Cursor { parent: 0 as *mut Store, name: 0 as *const i8 };
+    c.parent = t;
+    return c;
+}
+unsafe fn visit(c: *mut Cursor, i: usize) {
+    let mut t = (*c).parent;
+    let mut entry: Entry = *(*t).entries.add(i);
+    (*c).name = entry.name;
+}
+unsafe fn destroy(t: *mut Store, n: usize) {
+    let mut i = 0;
+    while i < n {
+        free((*(*t).entries.add(i)).name as *mut c_void);
+        i += 1;
+    }
+    free((*t).entries as *mut c_void);
+}
+"#,
+        &[
+            "entries: Box<[Entry]>",
+            "name: Option<Box<[i8]>>",
+            "mem::replace",
+            "name: &'",
+            "parent: Option<&'",
+        ],
+        &["strdup(src)", "free(("],
+    );
+}
+
+#[test]
+fn numeric_record_array_borrowed_by_qsort_stays_owned() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn qsort(ptr: *mut c_void, n: usize, size: usize,
+        cmp: unsafe extern "C" fn(*const c_void, *const c_void) -> i32);
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pair { value: u32, pos: usize }
+unsafe extern "C" fn compare(a: *const c_void, b: *const c_void) -> i32 {
+    (*(a as *const Pair)).value.cmp(&(*(b as *const Pair)).value) as i32
+}
+unsafe fn first(n: usize) -> usize {
+    let mut items = malloc(n * core::mem::size_of::<Pair>()) as *mut Pair;
+    let mut i = 0;
+    while i < n {
+        (*items.add(i)).value = (n - i) as u32;
+        (*items.add(i)).pos = i;
+        i += 1;
+    }
+    qsort(items as *mut c_void, n, core::mem::size_of::<Pair>(), compare);
+    let result = (*items.add(0)).pos;
+    free(items as *mut c_void);
+    result
+}
+"#,
+        &["Box<[crate::Pair]>", ".as_mut_ptr()"],
+        &["items.add(", "free(items"],
+    );
+}
+
+#[test]
 fn cast_const_erased_pointer_to_mutable_slice_or_cursor() {
     run_test(
         r#"
@@ -7061,6 +7305,164 @@ pub unsafe fn clear(p: *mut Storage) {
 }
 
 #[test]
+fn fresh_buffer_results_follow_nullable_callback_chains() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+    fn free(p: *mut core::ffi::c_void);
+}
+unsafe fn duplicate(s: *const i8) -> *mut i8 {
+    let mut buf = malloc(strlen(s) + 1) as *mut i8;
+    if !buf.is_null() { strcpy(buf, s); }
+    return buf;
+}
+unsafe extern "C" fn choose(s: *mut i8) -> *mut i8 {
+    let mut out = 0 as *mut i8;
+    out = if strlen(s) > 1 { duplicate(s) } else { duplicate(s) };
+    return if !out.is_null() { out } else { 0 as *mut i8 };
+}
+unsafe fn invoke(s: *const i8, f: Option<unsafe extern "C" fn(*const i8) -> *const i8>) -> usize {
+    let p = f.expect("getter")(s);
+    if p.is_null() { return 0; }
+    let n = strlen(p);
+    free(p as *mut core::ffi::c_void);
+    n
+}
+pub unsafe fn run(s: *const i8) -> usize {
+    invoke(s, core::mem::transmute::<Option<unsafe extern "C" fn(*mut i8) -> *mut i8>,
+        Option<unsafe extern "C" fn(*const i8) -> *const i8>>(
+        Some(choose as unsafe extern "C" fn(*mut i8) -> *mut i8)))
+}
+"#,
+        &[
+            "fn duplicate(s: &[i8]) -> Option<Box<[i8]>>",
+            "fn(&[i8]) -> Option<Box<[i8]>>",
+            "Some(choose)",
+            "drop((p).take())",
+        ],
+        &["transmute", "from_raw_parts", "Box::leak"],
+    );
+}
+
+#[test]
+fn fresh_buffer_record_reborrows_after_field_move() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Record { pub input: *mut i8, pub bytes: *mut i8, pub len: usize }
+unsafe extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut core::ffi::c_void;
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn free(p: *mut core::ffi::c_void);
+}
+unsafe fn allocate(s: *mut i8) -> *mut i8 {
+    let bytes = calloc(strlen(s) + 1, 1) as *mut i8;
+    if bytes.is_null() { return 0 as *mut i8; }
+    return bytes;
+}
+pub unsafe fn build(s: *mut i8) -> *mut Record {
+    let mut record = malloc(core::mem::size_of::<Record>()) as *mut Record;
+    if record.is_null() { return 0 as *mut Record; }
+    (*record).input = s;
+    let bytes = allocate(s);
+    (*record).bytes = bytes;
+    (*record).len = strlen(bytes);
+    return record;
+}
+unsafe fn present(r: *const Record) -> bool {
+    (*r).input != 0 as *mut i8 && (*r).bytes != 0 as *mut i8
+}
+unsafe fn clear(r: *mut Record) {
+    if r.is_null() { return; }
+    if !(*r).bytes.is_null() { free((*r).bytes as *mut core::ffi::c_void); }
+}
+pub unsafe fn check(s: *mut i8) -> bool {
+    let mut r = build(s);
+    let answer = !r.is_null() && present(r);
+    clear(r);
+    answer
+}
+"#,
+        &[
+            "pub bytes: Option<Box<[i8]>>",
+            "let bytes = &(*record).bytes",
+            ".is_some()",
+            ".take()",
+        ],
+        &["Box::leak", "free((*r).bytes"],
+    );
+}
+
+#[test]
+fn fresh_buffer_fallback_rejects_mixed_return_sources() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+}
+unsafe fn copy_or_borrow(s: *const i8) -> *mut i8 {
+    let p = malloc(strlen(s) + 1) as *mut i8;
+    if p.is_null() { return s as *mut i8; }
+    p
+}
+"#,
+        &["fn copy_or_borrow"],
+        &["-> Option<Box<[i8]>>"],
+    );
+}
+
+#[test]
+fn fresh_buffer_callback_rejects_an_unknown_target() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn foreign(s: *const i8) -> *const i8;
+}
+unsafe extern "C" fn allocate(s: *mut i8) -> *mut i8 {
+    let result = malloc(strlen(s) + 1) as *mut i8;
+    if result.is_null() { return 0 as *mut i8; }
+    result
+}
+unsafe fn invoke(s: *const i8, f: Option<unsafe extern "C" fn(*const i8) -> *const i8>) -> usize {
+    let out = f.unwrap()(s);
+    strlen(out)
+}
+pub unsafe fn run(s: *const i8) -> usize {
+    invoke(s, Some(foreign)) +
+    invoke(s, core::mem::transmute::<Option<unsafe extern "C" fn(*mut i8) -> *mut i8>,
+        Option<unsafe extern "C" fn(*const i8) -> *const i8>>(
+        Some(allocate as unsafe extern "C" fn(*mut i8) -> *mut i8)))
+}
+"#,
+        &["transmute", "fn(*const i8) -> *const i8"],
+        &["fn(&[i8]) -> Option<Box<[i8]>>"],
+    );
+}
+
+#[test]
+fn argument_array_borrows_a_string_and_suffix_through_shared_calls() {
+    let code = argument_array_program(
+        r#"
+        let input: *mut i8 = *words.offset(1);
+        let suffix: *mut i8 = input.offset(1);
+        read(input) + read(suffix)
+    "#,
+    ) + "unsafe fn read(s: *mut i8) -> i32 { atoi(s) }";
+    run_test(
+        &code,
+        &["words: &[&[i8]]", "input: &[i8]", "suffix: &[i8]"],
+        &[".into_raw()", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn callback_cast_uses_the_promoted_parameter_behind_a_pointer_alias() {
     run_test(
         r#"
@@ -8372,6 +8774,117 @@ pub unsafe fn use_value() {
     cleanup(p);
 }
 "#;
+
+#[test]
+fn temporary_box_escaping_through_a_raw_call_transfers_ownership() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("forward".into());
+    let code = format!(
+        r#"{STRUCT_CLEANUP}
+unsafe fn forward(p: *mut State, other: *mut State) -> *mut State {{
+    (*p).value += (*other).value;
+    p
+}}
+pub unsafe fn example() -> i32 {{
+    let p = forward(make(), make());
+    let value = (*p).value;
+    cleanup(p);
+    value
+}}
+"#
+    );
+    let (s, _) = rewrite_with_config(&code, &config);
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    let (_, example) = s.split_once("fn example()").unwrap();
+    assert!(example.contains("forward(Box::into_raw(make())"), "{s}");
+    assert_eq!(example.matches("Box::into_raw(make())").count(), 1, "{s}");
+}
+
+const OPTIONAL_STRUCT: &str = r#"
+#[repr(C)]
+pub struct Item { count: usize }
+extern "C" {
+    fn malloc(n: usize) -> *mut Item;
+    fn free(p: *mut core::ffi::c_void);
+}
+unsafe fn make() -> *mut Item {
+    let it = malloc(std::mem::size_of::<Item>());
+    if it.is_null() { return std::ptr::null_mut(); }
+    (*it).count = 0;
+    it
+}
+unsafe fn cleanup(it: *mut Item) {
+    if it.is_null() { return; }
+    free(it as *mut core::ffi::c_void);
+}
+"#;
+
+#[test]
+fn self_returning_updates_borrow_and_preserve_the_callers_box() {
+    let code = r#"
+unsafe fn append(it: *mut Item, n: usize) -> *mut Item {
+    if n == 0 { return std::ptr::null_mut(); }
+    (*it).count += n;
+    it
+}
+unsafe fn update(mut it: *mut Item, n: usize) -> *mut Item {
+    let mut status: *mut Item = 0 as *mut Item;
+    status = append(it, 1);
+    if status.is_null() { return std::ptr::null_mut(); }
+    it = append(it, n);
+    it
+}
+unsafe fn forward(it: *mut Item) -> *mut Item {
+    let result = update(it, 2);
+    result
+}
+pub unsafe fn work(n: usize) -> usize {
+    let mut item = forward(make());
+    item = update(item, n);
+    let count = if item.is_null() { 0 } else { (*item).count };
+    cleanup(item);
+    count
+}
+"#;
+    run_test(
+        &format!("{OPTIONAL_STRUCT}{code}"),
+        &[
+            "item: Option<Box<crate::Item>>",
+            "cleanup(mut it: Option<Box<crate::Item>>)",
+            "status.is_none()",
+            "it = append(it, n)",
+            "forward(__crat_owner_0.as_deref_mut())",
+            "update((item).as_deref_mut(), n)",
+        ],
+        &["Box::into_raw", "Box::from_raw", "make()).as_deref_mut()"],
+    );
+}
+
+#[test]
+fn self_returning_update_that_can_free_its_input_does_not_keep_a_box() {
+    let code = r#"
+unsafe fn update(it: *mut Item, n: usize) -> *mut Item {
+    if n == 0 {
+        free(it as *mut core::ffi::c_void);
+        return std::ptr::null_mut();
+    }
+    (*it).count += n;
+    it
+}
+pub unsafe fn work(n: usize) -> usize {
+    let mut item = make();
+    item = update(item, n);
+    let count = if item.is_null() { 0 } else { (*item).count };
+    cleanup(item);
+    count
+}
+"#;
+    run_test(
+        &format!("{OPTIONAL_STRUCT}{code}"),
+        &["item: *mut crate::Item"],
+        &["item: Option<Box<crate::Item>>"],
+    );
+}
 
 #[test]
 fn cleanup_consumes_owned_struct_after_borrowing_it() {

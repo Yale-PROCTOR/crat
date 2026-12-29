@@ -44,16 +44,19 @@ use crate::{
     utils::rustc::{RustProgram, is_c_exposed_fn},
 };
 
+mod array_owners;
 mod array_views;
 mod boxed_init;
 mod byte_buffers;
 mod byte_slice_arrays;
 mod callbacks;
 mod endpoints;
+mod fresh_buffers;
 mod nested_borrows;
 mod output_arrays;
 mod recursive_links;
 mod resized_arrays;
+mod self_returns;
 
 // Fallback for raw pointers when the allocation length is unknown.
 const ASSUMED_RAW_SLICE_LEN: &str = "2_000_000";
@@ -75,12 +78,14 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     boxed_init: FxHashMap<HirId, boxed_init::Action>,
     byte_slice_arrays: byte_slice_arrays::ByteSliceArrays,
     byte_pointers: FxHashMap<HirId, ty::Ty<'tcx>>,
+    fresh_buffers: fresh_buffers::FreshBuffers,
     endpoint_offsets: FxHashSet<HirId>,
     suffix_inputs: FxHashMap<LocalDefId, usize>,
     nested_borrows: nested_borrows::NestedBorrows,
     recursive_links: recursive_links::RecursiveLinks,
     output_arrays: output_arrays::OutputArrays,
     resized_arrays: resized_arrays::ResizedArrays,
+    self_returns: self_returns::SelfReturns,
     array_views: array_views::ArrayViews,
     alloc_wrappers: FxHashMap<LocalDefId, AllocWrapperInfo>,
     free_like_wrappers: FxHashSet<LocalDefId>,
@@ -461,6 +466,11 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                                 && let Some(decs) =
                                     self.fn_ptr_rewrite.annotation_decisions.get(&hir_id)
                             {
+                                if self.fresh_buffers.callbacks.contains(&hir_id)
+                                    && let FnRetTy::Ty(ty) = &mut bare_fn.decl.output
+                                {
+                                    **ty = self.mk_opt_boxed_slice_ty(self.tcx.types.i8);
+                                }
                                 let decs = decs.clone();
                                 if rewrite_bare_fn_inputs(self, bare_fn, &decs) {
                                     self.slice_cursor.set(true);
@@ -695,7 +705,22 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         {
             return new.into_iter().collect();
         }
+        let reborrow = self.ast_to_hir.local_map.get(&s.id).and_then(|id| {
+            self.resized_arrays
+                .reborrows
+                .get(id)
+                .map(|&name| (name, "mut "))
+                .or_else(|| self.fresh_buffers.reborrows.get(id).map(|&name| (name, "")))
+        });
         let stmts = mut_visit::walk_flat_map_stmt(self, s);
+        if let Some((name, mutability)) = reborrow
+            && let [stmt] = &stmts[..]
+            && let StmtKind::Semi(e) = &stmt.kind
+            && let ExprKind::Assign(lhs, _, _) = &e.kind
+        {
+            let borrow = utils::stmt!("let {name} = &{mutability}{};", pprust::expr_to_string(lhs));
+            return smallvec![stmts.into_iter().next().unwrap(), borrow];
+        }
         let mut new_stmts = smallvec::SmallVec::new();
         for s in stmts {
             match &s.kind {
@@ -758,6 +783,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
         {
+            if self.rewrite_record_local(id, local) {
+                return;
+            }
             if let Some(elem) = self.resized_arrays.tables.get(&id) {
                 local.ty = Some(P(utils::ty!("Box<[Box<[{elem}]>]>")));
                 local.kind = LocalKind::Init(P(utils::expr!("Box::default()")));
@@ -968,6 +996,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if !self.fresh_buffers.callback_args.is_empty()
+            && let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && self.fresh_buffers.callback_args.contains(id)
+        {
+            let ExprKind::Call(_, args) = &expr.kind else { unreachable!() };
+            let target = unwrap_paren(&args[0]);
+            let target = if let ExprKind::Call(_, inner) = &target.kind {
+                &inner[0]
+            } else {
+                target
+            };
+            *expr = utils::expr!(
+                "Some({})",
+                pprust::expr_to_string(unwrap_cast_and_paren(target))
+            );
+            return;
+        }
         if let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(new) = self.nested_borrows.projections.remove(hir_id)
         {
@@ -1175,6 +1220,14 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 } else {
                     PtrKind::Raw(m.is_mut())
                 };
+                if self.fresh_buffers.markers.contains(&hir_rhs.hir_id) {
+                    // A null C string arrives as &[], distinct from the one-byte empty string.
+                    let input = pprust::expr_to_string(unwrap_cast_and_paren(rhs));
+                    **rhs = utils::expr!(
+                        "if ({input}).is_empty() {{ std::ptr::null_mut() }} else {{ ({input}).as_ptr().cast_mut() }}"
+                    );
+                    return;
+                }
                 let original_lhs_kind = lhs_kind;
                 let mut fallback_events = Vec::new();
                 if matches!(
@@ -1315,6 +1368,28 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Binary(_, hir_l, hir_r) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                if matches!(bin_op.node, BinOpKind::Eq | BinOpKind::Ne) {
+                    let (arg, other, value) = if is_null_like_ptr_arg(l) {
+                        (hir_r, hir_l, &**r)
+                    } else {
+                        (hir_l, hir_r, &**l)
+                    };
+                    let value = unwrap_cast_and_paren(value);
+                    if typeck.expr_ty(arg).is_raw_ptr()
+                        && hir_is_null_like_ptr_arg(self.tcx, other)
+                        && let Some(pe) = self.ptr_expr(value, hir_unwrap_casts(arg))
+                        && pe.projs.is_empty()
+                        && self.ptr_source_kind(&pe) == Some(PtrKind::OptBoxedSlice)
+                    {
+                        let test = if bin_op.node == BinOpKind::Eq {
+                            "is_none"
+                        } else {
+                            "is_some"
+                        };
+                        *expr = utils::expr!("({}).{test}()", pprust::expr_to_string(value));
+                        return;
+                    }
+                }
                 // Rust references already compare their values, not their addresses.
                 if let ty::RawPtr(_, m) = typeck.expr_ty(hir_l).kind() {
                     for (arg, hir_arg) in [(l, hir_l), (r, hir_r)] {
@@ -1331,6 +1406,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Call(func, hargs) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
+                self.rewrite_layout_arguments(args, hargs);
+                if self
+                    .resized_arrays
+                    .temporary_growth
+                    .contains(&hir_expr.hir_id)
+                {
+                    // The allocation rewrite needs the old field itself.
+                    return;
+                }
                 if let Some(&write) = self.array_views.calls.get(&hir_expr.hir_id)
                     && let Some(getter) = hir_called_local_fn(self.tcx, hir_expr)
                 {
@@ -1404,6 +1488,16 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 }
 
                 for (i, (arg, harg)) in args.iter_mut().zip(hargs).enumerate() {
+                    if self.self_returns.forwarded.contains(&harg.hir_id) {
+                        continue;
+                    }
+                    if i == 0
+                        && self.self_returns.updates.contains(&hir_expr.hir_id)
+                        && hir_unwrapped_local_id(harg).is_none()
+                    {
+                        self.transform_rhs(arg, harg, PtrKind::OptBox);
+                        continue;
+                    }
                     if !self.nested_borrows.parameters.is_empty()
                         && let Some(callee) = hir_called_local_fn(self.tcx, hir_expr)
                         && self.nested_borrows.parameters.contains_key(&(callee, i))
@@ -1443,6 +1537,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         self.rewrite_native_reborrow(arg, harg, m.is_mut());
                         continue;
                     }
+                    if i > 0 && self.printed_string_field(hir_expr, harg) {
+                        self.transform_rhs(arg, harg, PtrKind::Raw(false));
+                        continue;
+                    }
                     let param_kind = sig_dec
                         .and_then(|sig| sig.input_decs.get(i).copied())
                         .flatten()
@@ -1461,6 +1559,25 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             })
                         });
                     let Some(param_kind) = param_kind else { continue };
+
+                    // A raw return can outlive a temporary argument. Use the original
+                    // lifetime flow even when the signature was demoted to raw pointers.
+                    if matches!(param_kind, PtrKind::Raw(_))
+                        && let ty::RawPtr(inner, _) = ty.kind()
+                        && self
+                            .forced_local_callee_output_kind(harg)
+                            .is_some_and(|k| k.is_owning_box_like())
+                        && matches!(
+                            self.forced_local_callee_output_kind(hir_expr),
+                            Some(PtrKind::Raw(_))
+                        )
+                        && let Some(callee) = hir_called_local_fn(self.tcx, hir_expr)
+                        && let Some(plan) = self.lifetime_plans.functions.get(&callee)
+                        && matches!(plan.input_lifetimes.get(i), Some(Some(_)))
+                    {
+                        self.transform_return_rhs(arg, harg, param_kind, *inner);
+                        continue;
+                    }
 
                     // getaddrinfo distinguishes a null name/service from an
                     // empty string (a one-byte slice containing a NUL).
@@ -1547,8 +1664,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     }
                 }
 
-                let hoist = if let Some(view) = array_views::fill_view(self.tcx, hir_expr)
-                    && self.array_views.calls.get(&view) == Some(&true)
+                let array_copy = self.copy_borrows_owner(hir_expr);
+                let hoist = if array_copy
+                    || array_views::fill_view(self.tcx, hir_expr)
+                        .is_some_and(|view| self.array_views.calls.get(&view) == Some(&true))
                 {
                     Some((2, "__crat_len", ";"))
                 } else if !typeck.expr_ty(hir_expr).is_raw_ptr()
@@ -1590,10 +1709,21 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         .map(|id| self.tcx.hir_name(id).to_string())
                         .collect();
                     let name = super::epoch_split::fresh_name(prefix, &mut names);
-                    let value = pprust::expr_to_string(&args[index]);
-                    args[index] = P(utils::expr!("{name}"));
+                    // Preserve the element-size factor for the libc pass.
+                    let value = match &mut args[index].kind {
+                        ExprKind::MethodCall(call)
+                            if array_copy
+                                && call.seg.ident.as_str() == "wrapping_mul"
+                                && call.args.len() == 1 =>
+                        {
+                            &mut call.args[0]
+                        }
+                        _ => &mut args[index],
+                    };
+                    let original = pprust::expr_to_string(value);
+                    **value = utils::expr!("{name}");
                     *expr = utils::expr!(
-                        "{{ let {name} = {value}; {}{suffix} }}",
+                        "{{ let {name} = {original}; {}{suffix} }}",
                         pprust::expr_to_string(expr)
                     );
                     return;
@@ -2851,12 +2981,14 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             boxed_init: FxHashMap::default(),
             byte_slice_arrays: byte_slice_arrays::ByteSliceArrays::default(),
             byte_pointers: FxHashMap::default(),
+            fresh_buffers: fresh_buffers::FreshBuffers::default(),
             endpoint_offsets: FxHashSet::default(),
             suffix_inputs,
             nested_borrows: nested_borrows::NestedBorrows::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
             output_arrays: output_arrays::OutputArrays::default(),
             resized_arrays: resized_arrays::ResizedArrays::default(),
+            self_returns: self_returns::SelfReturns::default(),
             array_views: array_views::ArrayViews::default(),
             alloc_wrappers,
             free_like_wrappers,
@@ -2876,19 +3008,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_callback_contexts(rust_program, &config.c_exposed_fns);
-        visitor.infer_resized_arrays();
+        visitor.infer_resized_arrays(&config.c_exposed_fns);
         visitor.infer_output_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_recursive_links(rust_program);
         for &did in &rust_program.functions {
             if !is_c_exposed_fn(visitor.tcx, did, &config.c_exposed_fns) {
                 visitor.infer_shared_receivers(did);
+                visitor.infer_array_receivers(did);
                 visitor.infer_field_return(did);
             }
         }
         for &did in &rust_program.functions {
             visitor.try_boxed_init(did, &config.c_exposed_fns);
+            visitor.try_array_owner_cleanup(did, &config.c_exposed_fns);
             visitor.try_consuming_cleanup(did, &config.c_exposed_fns);
+            visitor.try_self_return_cleanup(did, &config.c_exposed_fns);
         }
+        visitor.infer_fresh_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_slice_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
@@ -2932,7 +3068,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn field_ptr_kind(&self, field: StructFieldSlot) -> Option<PtrKind> {
-        let kind = if let Some(&kind) = self.resized_arrays.fields.get(&field) {
+        let kind = if self.fresh_buffers.fields.contains(&field) {
+            Some(PtrKind::OptBoxedSlice)
+        } else if self.resized_arrays.shared_strings.contains_key(&field) {
+            Some(PtrKind::Slice(false))
+        } else if self.resized_arrays.shared_owners.contains(&field) {
+            Some(PtrKind::OptRef(false))
+        } else if let Some(&kind) = self.resized_arrays.fields.get(&field) {
             Some(kind)
         } else if self.recursive_links.fields.contains(&field) {
             Some(PtrKind::OptBox)
@@ -3335,6 +3477,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn field_lifetime(&self, field: StructFieldSlot) -> Option<Symbol> {
+        let field = self
+            .resized_arrays
+            .shared_strings
+            .get(&field)
+            .copied()
+            .unwrap_or(field);
         self.lifetime_plans
             .structs
             .get(&field.struct_did)
@@ -3407,18 +3555,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         field_lifetimes
             .into_iter()
             .filter(|(field_index, _)| {
-                matches!(
-                    self.field_ptr_kind(StructFieldSlot {
-                        struct_did,
-                        field_index: **field_index,
-                    }),
-                    Some(
-                        PtrKind::Ref(_)
-                            | PtrKind::OptRef(_)
-                            | PtrKind::Slice(_)
-                            | PtrKind::SliceCursor(_)
+                let slot = StructFieldSlot {
+                    struct_did,
+                    field_index: **field_index,
+                };
+                !self.resized_arrays.shared_strings.contains_key(&slot)
+                    && matches!(
+                        self.field_ptr_kind(slot),
+                        Some(
+                            PtrKind::Ref(_)
+                                | PtrKind::OptRef(_)
+                                | PtrKind::Slice(_)
+                                | PtrKind::SliceCursor(_)
+                        )
                     )
-                )
             })
             .map(|(_, lifetime)| *lifetime)
             .collect()
@@ -4189,6 +4339,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             return;
         };
+        if self
+            .resized_arrays
+            .borrowed_addresses
+            .contains(&hir_rhs.hir_id)
+            && let Some(value) = self.array_address(rhs, hir_rhs, m)
+        {
+            *rhs = value;
+            return;
+        }
         let Some((rhs_inner_ty, _)) = unwrap_ptr_from_mir_ty(
             self.tcx
                 .typeck(hir_rhs.hir_id.owner)
@@ -4380,7 +4539,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 let original = hir_field_access_expr_string(self.tcx, hir_field)?;
                 Some(utils::expr!("drop(({original}).take())"))
             }
-            PtrKind::OptBoxedSlice => Some(utils::expr!("drop(({field_expr}).take())")),
+            PtrKind::OptBoxedSlice => {
+                if let hir::ExprKind::Field(base, name) = hir_field.kind
+                    && let Some(receiver) = hir_direct_raw_deref_local_id(base)
+                    && self.effective_ptr_kind(receiver) == Some(PtrKind::OptRef(true))
+                {
+                    let id = self.tcx.hir_name(receiver);
+                    return Some(utils::expr!(
+                        "drop({id}.as_deref_mut().unwrap().{name}.take())"
+                    ));
+                }
+                Some(utils::expr!("drop(({field_expr}).take())"))
+            }
             PtrKind::BoxedSlice => Some(utils::expr!("drop(::std::mem::take(&mut {field_expr}))")),
             _ => None,
         }
@@ -4571,6 +4741,14 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let tcx = self.tcx;
         let sig = self.sig_decs.data.get(&did)?;
         let result = sole_return_value(tcx, did)?;
+        if let Some(field) = self.returned_array_field(result)
+            && let Some(slot) = hir_struct_field_slot(tcx, field)
+            && self.resized_arrays.fields.contains_key(&slot)
+        {
+            let receiver = hir_projection_root_local_id(field)?;
+            let (_, index) = param_index_for_binding(tcx, receiver)?;
+            return matches!(sig.input_decs[index], Some(PtrKind::Ref(_))).then_some(index);
+        }
         let hir::ExprKind::MethodCall(method, slice, [], _) = result.kind else { return None };
         let hir::ExprKind::Index(base, _, _) = slice.kind else { return None };
         let typeck = tcx.typeck(did);
@@ -4710,39 +4888,21 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         exposed: &FxHashSet<String>,
     ) -> Option<()> {
         let tcx = self.tcx;
+        let (param, pending) = self.cleanup_owners(did, exposed)?;
         let sig = self.sig_decs.data.get(&did)?;
-        if sig.signature_locked || is_c_exposed_fn(tcx, did, exposed) {
-            return None;
-        }
         let param_kind = match &sig.input_decs[..] {
             [Some(PtrKind::Raw(true))] if self.frees_resized_field(did) => PtrKind::Box,
             [Some(PtrKind::Ref(true))] => PtrKind::Box,
             [Some(PtrKind::OptRef(true))] => PtrKind::OptBox,
             _ => return None,
         };
-        let param = callee_input_param_binding(tcx, did, 0)?;
         let ty = tcx.typeck(did).node_type(param);
-        if !ty.is_raw_ptr() || !raw_pointer_pointee_is_local_struct(tcx, ty) {
-            return None;
-        }
-        let free = last_fn_expr(tcx, did)?;
-        let hir::ExprKind::Call(_, [arg]) = free.kind else { return None };
-        if !hir_call_matches_foreign_name(tcx, free, "free")
-            || hir_unwrapped_local_id(arg) != Some(param)
-            || !self.only_borrows_before_handoff(param, hir_unwrap_casts(arg).hir_id)
-        {
-            return None;
-        }
-
         let mut sources = FxHashMap::default();
         let mut forwarded = FxHashSet::default();
-        for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
-            let call = parent_expr(tcx, path)?;
-            let hir::ExprKind::Call(func, [arg]) = call.kind else { return None };
-            let owner = hir_unwrapped_local_id(arg)?;
+        for owner in pending {
             let hir::Node::LetStmt(binding) = tcx.parent_hir_node(owner) else { return None };
             let init = binding.init?;
-            if func.hir_id != path || tcx.typeck(owner.owner).expr_ty(init) != ty {
+            if tcx.typeck(owner.owner).expr_ty(init) != ty {
                 return None;
             }
             sources.insert(owner, init);
@@ -5032,11 +5192,30 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         target_kind: PtrKind,
         lhs_inner_ty: ty::Ty<'tcx>,
     ) -> bool {
+        if target_kind == PtrKind::OptBoxedSlice {
+            if self
+                .resized_arrays
+                .temporary_growth
+                .contains(&hir_unwrap_casts(hir_expr).hir_id)
+            {
+                return true;
+            }
+            if self.fresh_buffers.callback_calls.contains(&hir_expr.hir_id) {
+                return true;
+            }
+            if let Some((a, b)) = fresh_buffers::alternatives(hir_expr) {
+                return [a, b]
+                    .into_iter()
+                    .all(|e| self.rhs_supports_box_target(e, target_kind, lhs_inner_ty));
+            }
+        }
         let hir_uncast = hir_unwrap_casts(hir_expr);
         if hir_is_null_like_ptr_arg(self.tcx, hir_uncast) {
             return true;
         }
-        if target_kind == PtrKind::OptBox && self.recursive_links.moves.contains(&hir_uncast.hir_id)
+        if target_kind == PtrKind::OptBox
+            && (self.recursive_links.moves.contains(&hir_uncast.hir_id)
+                || self.self_returns.updates.contains(&hir_uncast.hir_id))
         {
             return true;
         }
@@ -5146,6 +5325,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         hir_rhs: &hir::Expr<'tcx>,
         lhs_kind: PtrKind,
     ) -> PtrKind {
+        if lhs_kind == PtrKind::OptBoxedSlice
+            && let Some(value) = self.grow_temporary(rhs, hir_rhs)
+        {
+            *rhs = value;
+            return lhs_kind;
+        }
+        if lhs_kind == PtrKind::OptBox && self.self_returns.updates.contains(&hir_rhs.hir_id) {
+            self_returns::rewrite_update(self.tcx, rhs, hir_rhs);
+            return lhs_kind;
+        }
         self.transform_ptr(rhs, hir_rhs, PtrCtx::Rhs(lhs_kind))
     }
 
@@ -6972,6 +7161,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         if self.resized_arrays.rows.contains(&pe.hir_base.hir_id) {
             return Some(PtrKind::BoxedSlice);
         }
+        if self
+            .fresh_buffers
+            .callback_calls
+            .contains(&pe.hir_base.hir_id)
+        {
+            return Some(PtrKind::OptBoxedSlice);
+        }
         if let Some(kind) = self.output_arrays.deref(pe.hir_base) {
             return Some(kind);
         }
@@ -7023,6 +7219,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn default_value_expr(&self, ty: ty::Ty<'tcx>) -> Expr {
+        self.storage_value_expr(ty, false)
+    }
+
+    fn storage_value_expr(&self, ty: ty::Ty<'tcx>, growing: bool) -> Expr {
         match ty.kind() {
             ty::TyKind::RawPtr(pointee, mutability) => utils::expr!(
                 "std::ptr::null{}::<{}>()",
@@ -7070,7 +7270,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                                     utils::expr!("crate::slice_cursor::SliceCursor::empty()")
                                 }
                             }
-                            _ => self.default_value_expr(field.ty(self.tcx, args)),
+                            _ => self.storage_value_expr(field.ty(self.tcx, args), growing),
                         };
                         format!("{field_name}: {}", pprust::expr_to_string(&field_expr))
                     })
@@ -7083,8 +7283,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 let variant_name = fieldless_enum_zero_variant(self.tcx, *adt_def).unwrap();
                 utils::expr!("{}::{}", ty_name, variant_name)
             }
-            ty::TyKind::Adt(adt_def, _) if adt_def.did().is_local() && adt_def.is_union() => {
+            ty::TyKind::Adt(adt_def, args) if adt_def.did().is_local() && adt_def.is_union() => {
                 let ty_name = self.anonymous_ty_name(ty);
+                // A newly added record has no initialized payload to preserve.
+                // Selecting one scalar member gives its union valid storage.
+                if growing
+                    && let Some(field) = adt_def
+                        .all_fields()
+                        .find(|f| f.ty(self.tcx, args).is_numeric())
+                {
+                    return utils::expr!("{ty_name} {{ {}: Default::default() }}", field.name);
+                }
                 utils::expr!("std::mem::MaybeUninit::<{ty_name}>::zeroed().assume_init()")
             }
             _ => {
@@ -9351,6 +9560,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn expr_ctx(&self, expr: &hir::Expr<'tcx>) -> ExprCtx {
+        if self.resized_arrays.record_moves.contains(&expr.hir_id) {
+            return ExprCtx::Lvalue;
+        }
         let mut init_id = expr.hir_id;
         let mut curr_id = expr.hir_id;
         for (parent_id, parent_node) in self.tcx.hir_parent_iter(expr.hir_id) {
@@ -12255,13 +12467,16 @@ fn call_uses_root_only_through_disjoint_field_args(
         if !locals.contains(&root) {
             continue;
         }
-        // An integer count copied from a separate field through &mut
-        // does not borrow the receiver for the duration of the call.
+        // An integer copied before any borrow is finished before the next
+        // argument, even when a later argument borrows the same array.
         let count = call.arg_is_integer[idx] && root_kind == PtrKind::Ref(true);
         if (!call.arg_points_to_any[idx] && !count)
             || call.arg_non_field_local_ids[idx].contains(&root)
         {
             return false;
+        }
+        if count && !found {
+            continue;
         }
 
         let mut arg_has_field = false;
@@ -13714,7 +13929,7 @@ fn hir_is_borrow_only_foreign_buffer_arg(
     match name.as_str() {
         "memcpy" | "memmove" => arg_index < 2,
         "memchr" | "memrchr" | "rawmemchr" => arg_index == 0,
-        "memset" => arg_index == 0,
+        "memset" | "qsort" => arg_index == 0,
         "strncpy" | "fopen" => arg_index < 2,
         "getgrouplist" => arg_index == 2,
         "read" | "write" | "recv" | "send" => arg_index == 1,
@@ -15951,6 +16166,13 @@ fn hir_rhs_supports_box_target<'tcx>(
     target_kind: PtrKind,
     lhs_inner_ty: ty::Ty<'tcx>,
 ) -> bool {
+    if target_kind == PtrKind::OptBoxedSlice
+        && let Some((a, b)) = fresh_buffers::alternatives(hir_expr)
+    {
+        return [a, b].into_iter().all(|e| {
+            hir_rhs_supports_box_target(tcx, sig_decs, ptr_kinds, e, target_kind, lhs_inner_ty)
+        });
+    }
     let hir_uncast = hir_unwrap_casts(hir_expr);
     if hir_is_null_like_ptr_arg(tcx, hir_uncast) {
         return true;

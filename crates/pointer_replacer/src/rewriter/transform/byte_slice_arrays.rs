@@ -106,7 +106,7 @@ fn argument_index(tcx: TyCtxt<'_>, read: &hir::Expr<'_>) -> Option<String> {
 }
 
 // path_uses does not descend into closures.
-fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
+pub(super) fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
     tcx.typeck(id.owner)
         .closure_min_captures
         .items()
@@ -461,7 +461,23 @@ impl ByteSliceArrays {
                     return None;
                 }
                 for use_id in path_uses(tcx, Res::Local(id)) {
-                    string_read(tcx, use_id)?;
+                    let ptr = indexed_pointer(tcx, use_id);
+                    if let hir::Node::LetStmt(alias) = tcx.parent_hir_node(ptr)
+                        && visitor.effective_ptr_kind(alias.pat.hir_id)
+                            == Some(PtrKind::Slice(false))
+                    {
+                        continue;
+                    }
+                    if let Some(call) = parent_expr(tcx, ptr)
+                        && let Some(callee) = hir_called_local_fn(tcx, call)
+                        && let hir::ExprKind::Call(_, args) = call.kind
+                        && let Some(index) = args.iter().position(|a| a.hir_id == ptr)
+                        && visitor.sig_decs.data.get(&callee)?.input_decs.get(index)
+                            == Some(&Some(PtrKind::Slice(false)))
+                    {
+                        continue;
+                    }
+                    string_read(tcx, ptr)?;
                 }
                 self.string_kinds.insert(id, PtrKind::Slice(false));
             }
