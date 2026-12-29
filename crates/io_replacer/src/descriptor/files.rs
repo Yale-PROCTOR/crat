@@ -1,0 +1,581 @@
+//! Recover descriptor owners and follow borrows across direct calls. A
+//! parameter must change at every call site, including callers reached only
+//! through another helper. Commit a connected set of edits together.
+
+use rustc_hir::ExprKind as E;
+
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Handle {
+    File,
+    // The owner can be a named file or a standard stream. The outer option
+    // distinguishes a failed open from a successful choice of either one.
+    Mixed(&'static str),
+    Pair,
+    Borrow,
+}
+
+impl Handle {
+    fn ty(self) -> Ty {
+        match self {
+            Self::File => utils::ty!("Option<::std::fs::File>"),
+            Self::Mixed(standard) => {
+                utils::ty!("Option<Result<::std::fs::File, ::std::io::{standard}>>")
+            }
+            Self::Pair => utils::ty!("[Option<::std::os::fd::OwnedFd>;2]"),
+            Self::Borrow => utils::ty!("::std::os::fd::BorrowedFd<'_>"),
+        }
+    }
+
+    fn borrow(self, name: &str) -> String {
+        match self {
+            Self::File | Self::Pair => {
+                format!("::std::os::fd::AsFd::as_fd({name}.as_ref().unwrap())")
+            }
+            Self::Mixed(_) => format!(
+                "match {name}.as_ref().unwrap() {{
+                    Ok(f) => ::std::os::fd::AsFd::as_fd(f),
+                    Err(s) => ::std::os::fd::AsFd::as_fd(s)
+                }}"
+            ),
+            Self::Borrow => name.to_owned(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    handles: FxHashMap<HirId, Handle>,
+    pending: Vec<HirId>,
+    borrows: Vec<(HirId, HirId, String)>,
+    edits: FxHashMap<HirId, Expr>,
+    transfers: FxHashMap<HirId, Expr>,
+    anchored: bool,
+}
+
+fn standard(n: i32) -> Option<&'static str> {
+    Some(match n {
+        0 => "Stdin",
+        1 => "Stdout",
+        2 => "Stderr",
+        _ => return None,
+    })
+}
+
+fn peel<'a>(tcx: TyCtxt<'_>, mut e: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
+    while let E::Cast(inner, _) = e.kind
+        && tcx.typeck(e.hir_id.owner).expr_ty(e) == tcx.types.i32
+    {
+        e = inner;
+    }
+    e
+}
+
+fn pipe_call(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
+    let parent = parent_expr(tcx, id)?;
+    let E::MethodCall(method, _, [], _) = parent.kind else { return None };
+    if method.ident.as_str() != "as_mut_ptr" {
+        return None;
+    }
+    let call = parent_expr(tcx, parent.hir_id)?;
+    (foreign_name(tcx, call)?.as_str() == "pipe").then_some(call.hir_id)
+}
+
+fn pipe_index(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<i32> {
+    let E::Index(_, idx, _) = e.kind else { return None };
+    let index = utils::hir::eval_to_int(idx, tcx)?;
+    matches!(index, 0 | 1).then_some(index)
+}
+
+impl TransformVisitor<'_> {
+    pub(super) fn collect_files(&mut self, calls: &Calls<'_>) {
+        let tcx = self.tcx;
+        let mut roots = FxHashSet::default();
+        for &id in calls.args.keys() {
+            let hir::Node::Expr(call) = tcx.hir_node(id) else { continue };
+            let Some(name) = foreign_name(tcx, call) else { continue };
+            let E::Call(_, [first, ..]) = call.kind else { continue };
+            let binding = match name.as_str() {
+                "open" => {
+                    let source = parent_expr(tcx, id)
+                        .filter(|e| matches!(e.kind, E::Cast(..)))
+                        .unwrap_or(call);
+                    match tcx.parent_hir_node(source.hir_id) {
+                        hir::Node::LetStmt(stmt) => Some(stmt.pat.hir_id),
+                        hir::Node::Expr(hir::Expr {
+                            kind: E::Assign(lhs, _, _),
+                            ..
+                        }) => fields::binding(tcx, lhs),
+                        _ => None,
+                    }
+                }
+                "pipe" => {
+                    let E::MethodCall(_, base, [], _) = first.kind else { continue };
+                    local_id(base)
+                }
+                "read" | "write" | "isatty" | "fstat" | "fstatfs" | "ioctl" | "lseek"
+                | "fchdir" | "ftruncate" | "fcntl" | "posix_fadvise" | "copy_file_range"
+                | "dup2" => local_id(peel(tcx, first)),
+                _ => None,
+            };
+            if let Some(binding) = binding {
+                roots.insert(binding);
+            }
+        }
+        for root in roots {
+            if self.file_types.contains_key(&root) {
+                continue;
+            }
+            let mut plan = Plan::default();
+            plan.pending.push(root);
+            let saved = (
+                self.nix,
+                self.nix_fs,
+                self.bytemuck,
+                self.rustix_features.clone(),
+            );
+            if self.file_plan(calls, &mut plan).is_none() {
+                (self.nix, self.nix_fs, self.bytemuck, self.rustix_features) = saved;
+                continue;
+            }
+            self.file_records
+                .extend(plan.handles.keys().filter_map(|&id| {
+                    matches!(tcx.hir_node(id), hir::Node::Field(_)).then_some(id.owner.def_id)
+                }));
+            self.file_types
+                .extend(plan.handles.into_iter().map(|(id, kind)| (id, kind.ty())));
+            self.replacements.extend(plan.edits);
+            self.transfers.extend(plan.transfers);
+        }
+    }
+
+    fn file_plan(&mut self, calls: &Calls<'_>, plan: &mut Plan) -> Option<()> {
+        let tcx = self.tcx;
+        while let Some(binding) = plan.pending.pop() {
+            if plan.handles.contains_key(&binding) {
+                continue;
+            }
+            if let hir::Node::Field(field) = tcx.hir_node(binding) {
+                let (init, uses) = fields::record(tcx, field)?;
+                let kind = self.owner(Some(init), &uses, calls, plan)?;
+                plan.handles.insert(binding, kind);
+                for id in uses {
+                    self.file_use(kind, true, id, true, calls, plan)?;
+                }
+                continue;
+            }
+            let uses = self.uses.locals.get(&binding)?.clone();
+            let (kind, mutable) = match tcx.parent_hir_node(binding) {
+                hir::Node::Param(_) => {
+                    let did = binding.owner.def_id;
+                    if tcx.typeck(did).node_type(binding) != tcx.types.i32
+                        || tcx.def_kind(did) != DefKind::Fn
+                    {
+                        return None;
+                    }
+                    let index = tcx
+                        .hir_body_owned_by(did)
+                        .params
+                        .iter()
+                        .position(|p| p.pat.hir_id == binding)?;
+                    for id in direct_calls(tcx, did, None)? {
+                        let E::Call(_, args) = tcx.hir_expect_expr(id).kind else { return None };
+                        let arg = args.get(index)?;
+                        let ast = calls.args.get(&id)?.get(index)?;
+                        if let Some(view) = self.descriptor(ast) {
+                            plan.edits
+                                .insert(arg.hir_id, expr!("::std::os::fd::AsFd::as_fd({view})"));
+                            plan.anchored = true;
+                        } else {
+                            self.file_alias(arg, calls, plan)?;
+                        }
+                    }
+                    (Handle::Borrow, false)
+                }
+                hir::Node::LetStmt(stmt) => {
+                    let hir::PatKind::Binding(mode, _, _, None) = stmt.pat.kind else {
+                        return None;
+                    };
+                    (self.file_local(stmt, &uses, calls, plan)?, mode.1.is_mut())
+                }
+                _ => return None,
+            };
+            plan.handles.insert(binding, kind);
+            for &id in &uses {
+                self.file_use(kind, mutable, id, Some(&id) == uses.last(), calls, plan)?;
+            }
+        }
+        for (id, base, name) in &plan.borrows {
+            plan.edits
+                .insert(*id, expr!("{}", plan.handles.get(base)?.borrow(name)));
+        }
+        plan.anchored.then_some(())
+    }
+
+    fn file_alias(&self, arg: &hir::Expr<'_>, calls: &Calls<'_>, plan: &mut Plan) -> Option<()> {
+        let tcx = self.tcx;
+        let e = peel(tcx, arg);
+        let (base, suffix) = if let E::Index(base, ..) = e.kind {
+            (base, format!("[{}]", pipe_index(tcx, e)?))
+        } else {
+            (e, String::new())
+        };
+        let binding = fields::binding(tcx, base)?;
+        plan.pending.push(binding);
+        plan.borrows.push((
+            arg.hir_id,
+            binding,
+            format!("{}{suffix}", fields::place(tcx, base, calls)?),
+        ));
+        Some(())
+    }
+
+    fn file_local(
+        &mut self,
+        stmt: &hir::LetStmt<'_>,
+        uses: &[HirId],
+        calls: &Calls<'_>,
+        plan: &mut Plan,
+    ) -> Option<Handle> {
+        let tcx = self.tcx;
+        let binding = stmt.pat.hir_id;
+        let ty = tcx.typeck(binding.owner).node_type(binding);
+        if let TyKind::Array(elem, len) = ty.kind()
+            && *elem == tcx.types.i32
+            && len.try_to_target_usize(tcx) == Some(2)
+            && let Some(id) = uses.iter().find_map(|&id| pipe_call(tcx, id))
+        {
+            let name = tcx.hir_name(binding);
+            calls.args.get(&id)?;
+            if let Some(init) = stmt.init {
+                if !matches!(init.kind, E::Repeat(..) | E::Array(_)) {
+                    return None;
+                }
+                plan.edits.insert(init.hir_id, expr!("[None, None]"));
+            }
+            plan.edits.insert(
+                id,
+                expr!(
+                    "match ::nix::unistd::pipe() {{
+                Ok((r,w)) => {{ {name}=[Some(r),Some(w)]; 0i32 }},
+                Err(_) => -1i32
+            }}"
+                ),
+            );
+            plan.anchored = true;
+            self.nix = true;
+            return Some(Handle::Pair);
+        }
+        if ty != tcx.types.i32 && ty != tcx.types.i64 {
+            return None;
+        }
+        if let Some(init) = stmt.init
+            && let Some(view) = calls.views.get(&init.hir_id)
+        {
+            let E::Call(_, [stream]) = init.kind else { return None };
+            self.check_alias(stream, uses)?;
+            let stream = self.descriptor(view)?;
+            plan.edits
+                .insert(init.hir_id, expr!("::std::os::fd::AsFd::as_fd({stream})"));
+            plan.anchored = true;
+            return Some(Handle::Borrow);
+        }
+        self.owner(stmt.init, uses, calls, plan)
+    }
+
+    // Don't hold a local borrow across another use of the source, especially
+    // a close, reassignment, or a buffered operation on the original stream.
+    fn check_alias(&self, source: &hir::Expr<'_>, uses: &[HirId]) -> Option<()> {
+        let tcx = self.tcx;
+        let binding = local_id(source)?;
+        let end = uses.iter().map(|&id| tcx.hir_span(id).hi()).max()?;
+        if self.uses.locals.get(&binding)?.iter().any(|&id| {
+            let pos = tcx.hir_span(id).lo();
+            source.span.hi() <= pos && pos < end
+        }) {
+            return None;
+        }
+        Some(())
+    }
+
+    fn owner(
+        &mut self,
+        init: Option<&hir::Expr<'_>>,
+        uses: &[HirId],
+        calls: &Calls<'_>,
+        plan: &mut Plan,
+    ) -> Option<Handle> {
+        let tcx = self.tcx;
+        let mut sources = Vec::new();
+        for &id in uses {
+            if let Some(e) = parent_expr(tcx, id)
+                && let E::Assign(lhs, rhs, _) = e.kind
+                && lhs.hir_id == id
+            {
+                sources.push(rhs);
+            }
+        }
+        if let Some(init) = init {
+            if sources.is_empty() && !matches!(init.kind, E::Call(..) | E::Cast(..)) {
+                self.check_alias(init, uses)?;
+                self.file_alias(init, calls, plan)?;
+                return Some(Handle::Borrow);
+            }
+            // A zero initializer can itself denote stdin when the open
+            // occurs only in one arm of a conditional.
+            let block = |id| {
+                tcx.hir_parent_iter(id)
+                    .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))
+            };
+            let placeholder = matches!(init.kind,E::Lit(_) if utils::hir::eval_to_int(init,tcx)==Some(0))
+                && (matches!(tcx.parent_hir_node(init.hir_id), hir::Node::ExprField(_))
+                    || sources
+                        .first()
+                        .is_some_and(|src| block(init.hir_id) == block(src.hir_id)));
+            if !sources.is_empty() && (negative_one(init) || placeholder) {
+                plan.edits.insert(init.hir_id, expr!("None"));
+            } else {
+                sources.push(init);
+            }
+        }
+        let mut kind = Handle::File;
+        let mut opens = Vec::new();
+        for e in sources {
+            let value = if let E::Cast(value, _) = e.kind {
+                value
+            } else {
+                e
+            };
+            if foreign_name(tcx, value).is_some_and(|n| n.as_str() == "open") {
+                opens.push((e.hir_id, *calls.args.get(&value.hir_id)?));
+            } else if let Some(standard) = utils::hir::eval_to_int(e, tcx).and_then(standard) {
+                if matches!(kind,Handle::Mixed(other) if other!=standard) {
+                    return None;
+                }
+                kind = Handle::Mixed(standard);
+                let function = standard.to_lowercase();
+                plan.edits
+                    .insert(e.hir_id, expr!("Some(Err(::std::io::{function}()))"));
+            } else if negative_one(e) {
+                plan.edits.insert(e.hir_id, expr!("None"));
+            } else {
+                return None;
+            }
+        }
+        if opens.is_empty() {
+            return None;
+        }
+        for (id, args) in opens {
+            let [path, flags, rest @ ..] = args else { return None };
+            let bytes = self.c_byte_slice(path)?;
+            let mode = match rest {
+                // A two-argument call cannot supply the mode required for creation.
+                [] if self
+                    .ast_to_hir
+                    .constant_int(flags, tcx)
+                    .is_none_or(|n| n & (0o100 | 0o20000000) == 0) =>
+                {
+                    "::nix::sys::stat::Mode::empty()".to_string()
+                }
+                [mode] => format!(
+                    "::nix::sys::stat::Mode::from_bits_truncate(({}) as _)",
+                    pprust::expr_to_string(mode)
+                ),
+                _ => return None,
+            };
+            let flags = pprust::expr_to_string(flags);
+            let mixed = if matches!(kind, Handle::Mixed(_)) {
+                ".map(Ok)"
+            } else {
+                ""
+            };
+            plan.edits.insert(
+                id,
+                expr!(
+                    "::nix::fcntl::open(
+                ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap(),
+                ::nix::fcntl::OFlag::from_bits_retain({flags}), {mode}
+            ).ok().map(::std::fs::File::from){mixed}"
+                ),
+            );
+        }
+        plan.anchored = true;
+        self.nix_fs = true;
+        Some(kind)
+    }
+
+    fn file_use(
+        &mut self,
+        kind: Handle,
+        mutable: bool,
+        id: HirId,
+        last: bool,
+        calls: &Calls<'_>,
+        plan: &mut Plan,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let mut name = fields::place(tcx, tcx.hir_expect_expr(id), calls)?;
+        let mut value = id;
+        if matches!(kind, Handle::Pair) {
+            if let Some(call) = pipe_call(tcx, id) {
+                return plan.edits.contains_key(&call).then_some(());
+            }
+            let index = parent_expr(tcx, id)?;
+            name.push_str(&format!("[{}]", pipe_index(tcx, index)?));
+            value = index.hir_id;
+        }
+        if let Some(cast) = parent_expr(tcx, value)
+            && matches!(cast.kind, E::Cast(..))
+            && tcx.typeck(id.owner).expr_ty(cast) == tcx.types.i32
+        {
+            value = cast.hir_id;
+        }
+        if let hir::Node::LetStmt(alias) = tcx.parent_hir_node(value) {
+            plan.pending.push(alias.pat.hir_id);
+            return Some(());
+        }
+        let parent = parent_expr(tcx, value)?;
+        if matches!(parent.kind,E::Assign(dst,_,_) if dst.hir_id==value)
+            && matches!(kind, Handle::File | Handle::Mixed(_))
+        {
+            return Some(());
+        }
+        if let Some(test) = error_test(parent, value)
+            && !matches!(kind, Handle::Borrow)
+        {
+            let method = if test { "is_none" } else { "is_some" };
+            plan.edits.insert(parent.hir_id, expr!("{name}.{method}()"));
+            return Some(());
+        }
+        let E::Call(f, args) = parent.kind else { return None };
+        let index = args.iter().position(|arg| arg.hir_id == value)?;
+        let call_id = parent.hir_id;
+        let Some(op) = foreign_name(tcx, parent) else {
+            let E::Path(hir::QPath::Resolved(_, path)) = f.kind else { return None };
+            let Res::Def(DefKind::Fn, did) = path.res else { return None };
+            if tcx.is_foreign_item(did) {
+                return None;
+            }
+            let param = tcx.hir_body_owned_by(did.as_local()?).params.get(index)?;
+            plan.pending.push(param.pat.hir_id);
+            return Some(());
+        };
+        if index != 0 {
+            return None;
+        }
+        let take = if mutable {
+            format!("{name}.take()")
+        } else {
+            name.clone()
+        };
+        let replacement = match op.as_str() {
+            // These operations borrow the descriptor while reading or
+            // writing an ABI-specific termios record.
+            "tcgetattr" | "tcsetattr" => {
+                let view = kind.borrow(&name);
+                plan.edits
+                    .insert(value, expr!("::std::os::fd::AsRawFd::as_raw_fd(&({view}))"));
+                return Some(());
+            }
+            "fdopen"
+                if matches!(kind, Handle::File) && last && calls.transfers.contains(&call_id) =>
+            {
+                plan.transfers.insert(call_id, expr!("{take}"));
+                return Some(());
+            }
+            "close"
+                if !matches!(kind, Handle::Borrow) && (last || matches!(kind, Handle::Pair)) =>
+            {
+                if !matches!(kind, Handle::Mixed(_))
+                    && matches!(tcx.parent_hir_node(call_id),hir::Node::Stmt(stmt) if matches!(stmt.kind,hir::StmtKind::Semi(_)))
+                {
+                    expr!("drop({take})")
+                } else {
+                    self.nix = true;
+                    let close = if matches!(kind, Handle::Mixed(_)) {
+                        "match file {
+                            Ok(file)=>::nix::unistd::close(file),
+                            Err(stream)=>::nix::unistd::close(::std::os::fd::AsRawFd::as_raw_fd(&stream)),
+                        }"
+                    } else {
+                        "::nix::unistd::close(file)"
+                    };
+                    expr!(
+                        "{take}.map_or_else(|| {{ ::nix::errno::Errno::EBADF.set(); -1i32 }},
+                        |file| {close}.map_or(-1, |_| 0))"
+                    )
+                }
+            }
+            name_op => {
+                let [_, rest @ ..] = *calls.args.get(&call_id)? else { return None };
+                let ty = tcx.typeck(id.owner).expr_ty(parent);
+                let file = kind.borrow(&name);
+                let operation = if name_op == "isatty" && rest.is_empty() {
+                    self.nix_fs = true;
+                    expr!("::nix::unistd::isatty({file}).unwrap_or(false) as i32")
+                } else {
+                    self.descriptor_operation(&file, name_op, rest, ty, false)?
+                };
+                if matches!(kind, Handle::File | Handle::Mixed(_))
+                    && !calls.fields.contains_key(&id)
+                {
+                    self.nix = true;
+                    let invalid = match name_op {
+                        "isatty" => "0",
+                        "posix_fadvise" => "::nix::errno::Errno::EBADF as i32",
+                        _ => "-1",
+                    };
+                    expr!(
+                        "if {name}.is_none() {{
+                        ::nix::errno::Errno::EBADF.set();
+                        {invalid}
+                    }} else {{ {} }}",
+                        pprust::expr_to_string(&operation)
+                    )
+                } else {
+                    operation
+                }
+            }
+        };
+        plan.edits.insert(call_id, replacement);
+        Some(())
+    }
+}
+
+// A converted fdopen may already sit inside a buffer constructor. Replace
+// only the generated raw conversion when its original descriptor is owned.
+fn is_transfer(expr: &Expr) -> bool {
+    matches!(&expr.kind,ExprKind::Call(f,args) if pprust::expr_to_string(f)=="Some"
+         && matches!(args.as_slice(),[arg] if matches!(&arg.kind,ExprKind::Call(callee,_) if pprust::expr_to_string(callee)=="std::os::fd::FromRawFd::from_raw_fd")))
+}
+
+pub(super) fn has_transfer(expr: &Expr) -> bool {
+    struct Find(bool);
+    impl<'ast> Visitor<'ast> for Find {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            if is_transfer(e) {
+                self.0 = true;
+            } else {
+                visit::walk_expr(self, e)
+            }
+        }
+    }
+    let mut find = Find(false);
+    find.visit_expr(expr);
+    find.0
+}
+
+pub(super) fn replace_transfer(expr: &mut Expr, replacement: &Expr) {
+    struct Replace<'a>(&'a Expr);
+    impl MutVisitor for Replace<'_> {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if is_transfer(e) {
+                *e = self.0.clone()
+            } else {
+                mut_visit::walk_expr(self, e)
+            }
+        }
+    }
+    Replace(replacement).visit_expr(expr);
+}

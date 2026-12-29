@@ -21,6 +21,8 @@ use utils::{
 
 use crate::transformation::transform::Dependencies;
 
+mod fields;
+mod files;
 mod resolver;
 mod socket;
 #[cfg(test)]
@@ -42,8 +44,9 @@ pub(crate) fn rewrite(
         address_lists: FxHashSet::default(),
         address_cursors: FxHashSet::default(),
         socket_addresses: FxHashMap::default(),
-        files: FxHashSet::default(),
-        file_params: FxHashSet::default(),
+        file_types: FxHashMap::default(),
+        file_records: FxHashSet::default(),
+        transfers: FxHashMap::default(),
         socket_returns: FxHashSet::default(),
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
@@ -56,7 +59,16 @@ pub(crate) fn rewrite(
         bytemuck_derives: BytemuckDerivePlan::default(),
         bytemuck_classifier: BytemuckTypeClassifier::new(tcx),
     };
-    visitor.collect_descriptors(krate);
+    let mut calls = CallVisitor {
+        map: &visitor.ast_to_hir,
+        calls: Calls::default(),
+        tcx,
+    };
+    calls.visit_crate(krate);
+    let calls = calls.calls;
+    visitor.collect_sockets(&calls.args);
+    visitor.collect_files(&calls);
+
     visitor.visit_crate(krate);
     if !visitor.bytemuck_derives.is_empty() {
         dependencies.bytemuck_derive = true;
@@ -71,7 +83,7 @@ pub(crate) fn rewrite(
         dependencies.dns_lookup.set(true);
     }
     dependencies.socket2 = !visitor.sockets.is_empty() || !visitor.socket_addresses.is_empty();
-    dependencies.nix = visitor.nix;
+    dependencies.nix |= visitor.nix;
     dependencies.nix_fs = visitor.nix_fs;
     dependencies.rustix_features = visitor.rustix_features.into_iter().collect();
 }
@@ -85,8 +97,9 @@ struct TransformVisitor<'tcx> {
     address_lists: FxHashSet<HirId>,
     address_cursors: FxHashSet<HirId>,
     socket_addresses: FxHashMap<HirId, String>,
-    files: FxHashSet<HirId>,
-    file_params: FxHashSet<LocalDefId>,
+    file_types: FxHashMap<HirId, Ty>,
+    file_records: FxHashSet<LocalDefId>,
+    transfers: FxHashMap<HirId, Expr>,
     socket_returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
@@ -101,6 +114,25 @@ struct TransformVisitor<'tcx> {
 }
 
 impl MutVisitor for TransformVisitor<'_> {
+    fn flat_map_item(&mut self, item: P<Item>) -> smallvec::SmallVec<[P<Item>; 1]> {
+        if let Some(id) =
+            crate::transformation::derived_copy_or_clone(&item, &self.ast_to_hir, self.tcx)
+            && self.file_records.contains(&id)
+        {
+            return smallvec::smallvec![];
+        }
+        mut_visit::walk_flat_map_item(self, item)
+    }
+
+    fn visit_field_def(&mut self, field: &mut FieldDef) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&field.id)
+            && let Some(ty) = self.file_types.remove(id)
+        {
+            field.ty = P(ty);
+        }
+        mut_visit::walk_field_def(self, field);
+    }
+
     fn visit_local(&mut self, local: &mut Local) {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
@@ -113,8 +145,8 @@ impl MutVisitor for TransformVisitor<'_> {
                 )));
             } else if self.address_cursors.contains(&binding) {
                 local.ty = Some(P(utils::ty!("Option<::dns_lookup::AddrInfo>")));
-            } else if self.files.contains(&binding) {
-                local.ty = Some(P(utils::ty!("Option<::std::fs::File>")));
+            } else if let Some(ty) = self.file_types.remove(&binding) {
+                local.ty = Some(P(ty));
             }
         }
         mut_visit::walk_local(self, local);
@@ -141,25 +173,42 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         if let ItemKind::Fn(f) = &mut item.kind
+            && f.body.is_some()
             && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
         {
             if self.socket_returns.contains(did) {
                 f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
             }
-            if self.file_params.contains(did) {
-                f.sig.decl.inputs[0].ty = P(utils::ty!("&::std::fs::File"));
-            } else if let Some(&owned) = self.stream_params.get(did) {
+            if let Some(&owned) = self.stream_params.get(did) {
                 f.sig.decl.inputs[0].ty = P(if owned {
                     utils::ty!("::std::net::TcpStream")
                 } else {
                     utils::ty!("&::std::net::TcpStream")
                 });
             }
+            for (arg, formal) in f
+                .sig
+                .decl
+                .inputs
+                .iter_mut()
+                .zip(self.tcx.hir_body_owned_by(*did).params)
+            {
+                if let Some(ty) = self.file_types.remove(&formal.pat.hir_id) {
+                    arg.ty = P(ty);
+                }
+            }
         }
         mut_visit::walk_item(self, item);
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(transfer) = self.transfers.remove(id)
+        {
+            files::replace_transfer(expr, &transfer);
+            return;
+        }
+
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(replacement) = self.replacements.remove(id)
         {
@@ -200,9 +249,17 @@ impl<'tcx> TransformVisitor<'tcx> {
     ) -> Option<Expr> {
         match name {
             "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fstatfs"
-            | "fcntl" | "posix_fadvise" | "copy_file_range" => {
+            | "fcntl" | "posix_fadvise" | "copy_file_range" | "dup2" | "fchdir" => {
                 let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
                 self.descriptor_call(name, args, ty)
+            }
+            // C can explicitly close a standard descriptor without first
+            // owning a file. Keep the checked close at the same point.
+            "close" => {
+                let [fd] = args else { return None };
+                let n @ 0..=2 = self.ast_to_hir.constant_int(fd, self.tcx)? else { return None };
+                self.nix = true;
+                Some(expr!("::nix::unistd::close({n}i32).map_or(-1, |_| 0)"))
             }
             "send" | "recv" => {
                 let stream = self.descriptor_borrow(args.first()?, "std::net::TcpStream")?;
@@ -243,4 +300,139 @@ impl<'tcx> TransformVisitor<'tcx> {
             uses: &self.uses,
         }
     }
+}
+
+#[derive(Default)]
+struct Calls<'ast> {
+    args: FxHashMap<HirId, &'ast [P<Expr>]>,
+    transfers: FxHashSet<HirId>,
+    fields: FxHashMap<HirId, &'ast Expr>,
+    views: FxHashMap<HirId, &'ast Expr>,
+}
+
+struct CallVisitor<'a, 'ast, 'tcx> {
+    map: &'a utils::ir::AstToHir,
+    tcx: TyCtxt<'tcx>,
+    calls: Calls<'ast>,
+}
+
+impl<'ast> Visitor<'ast> for CallVisitor<'_, 'ast, '_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if matches!(expr.kind, ExprKind::Field(..))
+            && let Some(&id) = self.map.local_map.get(&expr.id)
+        {
+            self.calls.fields.insert(id, expr);
+        }
+        if let ExprKind::Call(_, args) = &expr.kind
+            && let Some(&id) = self.map.local_map.get(&expr.id)
+        {
+            self.calls.args.insert(id, args);
+        }
+        if let Some(e) = self.map.get_expr(expr.id, self.tcx)
+            && let Some(name) = foreign_name(self.tcx, e)
+        {
+            match name.as_str() {
+                "fdopen" if files::has_transfer(expr) => {
+                    self.calls.transfers.insert(e.hir_id);
+                }
+                "fileno" => {
+                    self.calls.views.insert(e.hir_id, expr);
+                }
+                _ => {}
+            }
+        }
+        visit::walk_expr(self, expr);
+    }
+}
+
+fn negative_one(e: &hir::Expr<'_>) -> bool {
+    matches!(e.kind, hir::ExprKind::Unary(hir::UnOp::Neg, operand)
+        if matches!(operand.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 1)))
+}
+
+fn error_test_zero(e: &hir::Expr<'_>, value: HirId) -> bool {
+    matches!(e.kind, hir::ExprKind::Binary(op, lhs, rhs)
+        if lhs.hir_id == value && matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne)
+        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)))
+}
+
+fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
+    let hir::ExprKind::Binary(op, lhs, rhs) = e.kind else { return None };
+    if rhs.hir_id == value
+        && matches!(op.node, hir::BinOpKind::Le)
+        && matches!(lhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
+    {
+        return Some(false);
+    }
+    if lhs.hir_id != value {
+        return None;
+    }
+    if matches!(op.node, hir::BinOpKind::Lt)
+        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
+    {
+        return Some(true);
+    }
+    if !negative_one(rhs) {
+        return None;
+    }
+    match op.node {
+        hir::BinOpKind::Eq => Some(true),
+        hir::BinOpKind::Ne => Some(false),
+        _ => None,
+    }
+}
+
+// Follow a changed signature only across direct calls. A second return
+// path or a function-pointer use must keep the descriptor ABI intact.
+fn direct_calls(tcx: TyCtxt<'_>, did: LocalDefId, ret: Option<HirId>) -> Option<Vec<HirId>> {
+    if let Some(ret) = ret
+        && let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(did).value.kind
+        && let Some(tail) = block.expr
+        && tail.hir_id != ret
+    {
+        return None;
+    }
+    struct Find {
+        did: LocalDefId,
+        ret: Option<HirId>,
+        paths: Vec<HirId>,
+        other_return: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Find {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
+                && path.res == Res::Def(DefKind::Fn, self.did.to_def_id())
+            {
+                self.paths.push(expr.hir_id);
+            }
+            if self.ret.is_some()
+                && self.did == expr.hir_id.owner.def_id
+                && Some(expr.hir_id) != self.ret
+                && matches!(expr.kind, hir::ExprKind::Ret(_))
+            {
+                self.other_return = true;
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut find = Find {
+        did,
+        ret,
+        paths: vec![],
+        other_return: false,
+    };
+    for owner in tcx.hir_body_owners() {
+        hir::intravisit::Visitor::visit_body(&mut find, tcx.hir_body_owned_by(owner));
+    }
+    if find.other_return || find.paths.is_empty() {
+        return None;
+    }
+    find.paths
+        .into_iter()
+        .map(|id| {
+            let call = parent_expr(tcx, id)?;
+            let hir::ExprKind::Call(func, _) = call.kind else { return None };
+            (func.hir_id == id).then_some(call.hir_id)
+        })
+        .collect()
 }

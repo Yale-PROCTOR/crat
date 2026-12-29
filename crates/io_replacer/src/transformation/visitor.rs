@@ -301,8 +301,7 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
             let name = api_list::normalize_api_name(name.as_str());
             let rhs_str = pprust::expr_to_string(rhs);
             let rhs_ty = match name {
-                "fopen" | "tmpfile" => StreamType::Option(&FILE_TY),
-                "fdopen" => FILE_TY,
+                "fopen" | "fdopen" | "tmpfile" => StreamType::Option(&FILE_TY),
                 "popen" => StreamType::Option(&CHILD_TY),
                 _ => *self.return_pot(*def_id).unwrap().ty,
             };
@@ -600,6 +599,14 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
 
     fn byte_slice_from_as_ptr(&self, e: &Expr) -> Option<(String, ty::Ty<'tcx>)> {
         if let Some((array, elem_ty)) = self.array_of_as_ptr(e) {
+            // A byte literal already borrows an array. A second borrow
+            // would prevent the array-to-slice coercion.
+            if let Some(e) = self.ast_to_hir.get_expr(array.id, self.tcx)
+                && let ty::Ref(_, inner, _) = self.tcx.typeck(e.hir_id.owner).expr_ty(e).kind()
+                && matches!(inner.kind(), ty::Array(..))
+            {
+                return Some((pprust::expr_to_string(array), elem_ty));
+            }
             return Some((format!("&({})", pprust::expr_to_string(array)), elem_ty));
         }
 
@@ -669,18 +676,31 @@ fn is_offset_by_call(e: &Expr) -> bool {
     )
 }
 
+pub(crate) fn derived_copy_or_clone(
+    item: &Item,
+    map: &utils::ir::AstToHir,
+    tcx: TyCtxt<'_>,
+) -> Option<LocalDefId> {
+    if let Some(hir_item) = map.get_item(item.id, tcx)
+        && let hir::ItemKind::Impl(imp) = hir_item.kind
+        && utils::ast::is_automatically_derived(&item.attrs)
+        && let hir::TyKind::Path(hir::QPath::Resolved(_, self_ty)) = imp.self_ty.kind
+        && let Res::Def(_, def_id) = self_ty.res
+        && let Some(def_id) = def_id.as_local()
+        && let Some(of_trait) = imp.of_trait
+        && let of_trait = of_trait.path.segments.last().unwrap().ident.name
+        && (of_trait == sym::Copy || of_trait == sym::Clone)
+    {
+        Some(def_id)
+    } else {
+        None
+    }
+}
+
 impl MutVisitor for TransformVisitor<'_, '_, '_> {
     fn flat_map_item(&mut self, item: P<Item>) -> smallvec::SmallVec<[P<Item>; 1]> {
-        if let Some(hir_item) = self.ast_to_hir.get_item(item.id, self.tcx)
-            && let hir::ItemKind::Impl(imp) = hir_item.kind
-            && utils::ast::is_automatically_derived(&item.attrs)
-            && let hir::TyKind::Path(hir::QPath::Resolved(_, self_ty)) = imp.self_ty.kind
-            && let Res::Def(_, def_id) = self_ty.res
-            && let Some(def_id) = def_id.as_local()
+        if let Some(def_id) = derived_copy_or_clone(&item, &self.ast_to_hir, self.tcx)
             && self.uncopiable.contains_key(&def_id)
-            && let Some(of_trait) = imp.of_trait
-            && let of_trait = of_trait.path.segments.last().unwrap().ident.name
-            && (of_trait == sym::Copy || of_trait == sym::Clone)
         {
             return smallvec![];
         }
@@ -1041,7 +1061,11 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             upgrade_deref_mut(&mut args[0]);
                             let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
                             let is_non_local = self.is_non_local(args[0].span);
-                            let new_expr = self.transform_fclose(&args[0], *ty, is_non_local);
+                            let checked=self.ast_to_hir.local_map.get(&expr.id).is_some_and(|&id| {
+                                !matches!(self.tcx.parent_hir_node(id),hir::Node::Stmt(stmt) if matches!(stmt.kind,hir::StmtKind::Semi(_)))
+                            });
+                            let new_expr =
+                                self.transform_fclose(&args[0], *ty, is_non_local, checked);
                             self.replace_expr(expr, new_expr);
                         }
                         "pclose" => {

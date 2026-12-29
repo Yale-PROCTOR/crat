@@ -3,9 +3,7 @@ use utils::ast::unwrap_cast_and_paren;
 use super::*;
 
 #[derive(Default)]
-struct DescriptorEdits {
-    file: bool,
-    nix_fs: bool,
+struct SocketEdits {
     bindings: Vec<HirId>,
     returns: FxHashSet<LocalDefId>,
     stream_params: FxHashMap<LocalDefId, bool>,
@@ -14,35 +12,12 @@ struct DescriptorEdits {
     replacements: Vec<(HirId, Expr)>,
 }
 
-struct Calls<'a, 'ast> {
-    map: &'a utils::ir::AstToHir,
-    args: FxHashMap<HirId, &'ast [P<Expr>]>,
-}
-
-impl<'ast> Visitor<'ast> for Calls<'_, 'ast> {
-    fn visit_expr(&mut self, expr: &'ast Expr) {
-        if let ExprKind::Call(_, args) = &expr.kind
-            && let Some(&id) = self.map.local_map.get(&expr.id)
-        {
-            self.args.insert(id, args);
-        }
-        visit::walk_expr(self, expr);
-    }
-}
-
 impl<'tcx> TransformVisitor<'tcx> {
     // A listener and the clients accepted from it must change together.
-    // Keep file descriptors if any alias, operation or output escapes.
-    pub(super) fn collect_descriptors(&mut self, krate: &Crate) {
-        let mut calls = Calls {
-            map: &self.ast_to_hir,
-            args: FxHashMap::default(),
-        };
-        calls.visit_crate(krate);
-        let calls = calls.args;
+    pub(super) fn collect_sockets(&mut self, calls: &FxHashMap<HirId, &[P<Expr>]>) {
         // The address representation has to be known before deciding
         // whether all operations on a socket can be translated together.
-        for (&id, &args) in &calls {
+        for (&id, &args) in calls {
             let hir::Node::Expr(call) = self.tcx.hir_node(id) else { continue };
             if foreign_name(self.tcx, call).is_some_and(|s| s.as_str() == "getaddrinfo") {
                 let bytemuck = self.bytemuck;
@@ -51,54 +26,16 @@ impl<'tcx> TransformVisitor<'tcx> {
                 }
             }
         }
-        for (&id, &args) in &calls {
+        for (&id, args) in calls {
             let hir::Node::Expr(call) = self.tcx.hir_node(id) else { continue };
-            let Some(name) = foreign_name(self.tcx, call) else { continue };
-            let bytemuck = self.bytemuck;
-            let mut edits = DescriptorEdits {
-                file: name.as_str() == "open",
-                ..Default::default()
-            };
-            let open = match (name.as_str(), args) {
-                ("socket", [_, _, _]) => None,
-                ("open", [path, flags]) => {
-                    let Some(flags) = self.ast_to_hir.get_expr(unwrap_paren(flags).id, self.tcx)
-                    else {
-                        continue;
-                    };
-                    if utils::hir::eval_to_int(flags, self.tcx) != Some(0) {
-                        continue;
-                    }
-                    let Some(bytes) = self.c_byte_slice(path) else { continue };
-                    Some(expr!(
-                        "::std::fs::File::open(<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
-                            ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap().to_bytes())).ok()"
-                    ))
-                }
-                ("open", [path, flags, mode]) => {
-                    let Some(bytes) = self.c_byte_slice(path) else { continue };
-                    let flags = pprust::expr_to_string(flags);
-                    let mode = pprust::expr_to_string(mode);
-                    edits.nix_fs = true;
-                    Some(expr!(
-                        "::nix::fcntl::open(
-                            ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap(),
-                            ::nix::fcntl::OFlag::from_bits_retain({flags}),
-                            ::nix::sys::stat::Mode::from_bits_truncate(({mode}) as _)
-                        ).ok().map(::std::fs::File::from)"
-                    ))
-                }
-                _ => continue,
-            };
-            let call = if edits.file
-                && let Some(cast) = parent_expr(self.tcx, id)
-                && matches!(cast.kind, hir::ExprKind::Cast(..))
+            if args.len() != 3
+                || foreign_name(self.tcx, call).is_none_or(|name| name.as_str() != "socket")
             {
-                cast
-            } else {
-                call
-            };
-            if self.descriptor_uses(call, &calls, &mut edits).is_none()
+                continue;
+            }
+            let bytemuck = self.bytemuck;
+            let mut edits = SocketEdits::default();
+            if self.socket_uses(call, calls, &mut edits).is_none()
                 || !edits.stream_params.keys().all(|&did| {
                     direct_calls(self.tcx, did, None).is_some_and(|sites| {
                         sites.iter().all(|site| edits.stream_calls.contains(site))
@@ -108,22 +45,12 @@ impl<'tcx> TransformVisitor<'tcx> {
                 self.bytemuck = bytemuck;
                 continue;
             }
-            if edits.file {
-                self.files.extend(edits.bindings);
-                self.file_params.extend(edits.stream_params.into_keys());
-                self.nix_fs |= edits.nix_fs;
-            } else {
-                self.sockets.extend(edits.bindings);
-                self.stream_params.extend(edits.stream_params);
-            }
+            self.sockets.extend(edits.bindings);
+            self.stream_params.extend(edits.stream_params);
             self.socket_returns.extend(edits.returns);
             self.unused_socket_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
-            if let Some(open) = open {
-                self.replacements.insert(call.hir_id, open);
-            } else {
-                self.socket_constructors.insert(call.hir_id);
-            }
+            self.socket_constructors.insert(call.hir_id);
         }
     }
 
@@ -154,14 +81,13 @@ impl<'tcx> TransformVisitor<'tcx> {
         true
     }
 
-    fn descriptor_uses(
+    fn socket_uses(
         &mut self,
         source: &hir::Expr<'_>,
         calls: &FxHashMap<HirId, &[P<Expr>]>,
-        edits: &mut DescriptorEdits,
+        edits: &mut SocketEdits,
     ) -> Option<()> {
         let tcx = self.tcx;
-        let file = edits.file;
         let (binding, assigned) = match tcx.parent_hir_node(source.hir_id) {
             hir::Node::LetStmt(stmt) => (stmt.pat.hir_id, None),
             hir::Node::Expr(expr) => {
@@ -171,9 +97,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             _ => return None,
         };
         let ty = tcx.typeck(binding.owner).node_type(binding);
-        if edits.bindings.contains(&binding)
-            || (ty != tcx.types.i32 && !(file && ty == tcx.types.i64))
-        {
+        if edits.bindings.contains(&binding) || ty != tcx.types.i32 {
             return None;
         }
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(binding) else { return None };
@@ -194,17 +118,8 @@ impl<'tcx> TransformVisitor<'tcx> {
             if Some(id) == assigned {
                 continue;
             }
-            let mut parent = parent_expr(tcx, id)?;
-            let mut id = id;
-            if file
-                && matches!(parent.kind, hir::ExprKind::Cast(..))
-                && tcx.typeck(id.owner).expr_ty(parent) == tcx.types.i32
-            {
-                id = parent.hir_id;
-                parent = parent_expr(tcx, id)?;
-            }
-            if !file
-                && let hir::ExprKind::Ret(Some(value)) = parent.kind
+            let parent = parent_expr(tcx, id)?;
+            if let hir::ExprKind::Ret(Some(value)) = parent.kind
                 && value.hir_id == id
             {
                 let did = id.owner.def_id;
@@ -212,7 +127,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     return None;
                 }
                 for call in direct_calls(tcx, did, Some(parent.hir_id))? {
-                    self.descriptor_uses(tcx.hir_expect_expr(call), calls, edits)?;
+                    self.socket_uses(tcx.hir_expect_expr(call), calls, edits)?;
                 }
                 continue;
             }
@@ -246,31 +161,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             }
             let [_, args @ ..] = *calls.get(&call_id)? else { return None };
             let socket = format!("{name}.as_ref().unwrap()");
-            if file && foreign_name(tcx, parent).is_none() {
-                self.stream_call(parent, false, calls, edits)?;
-                edits.replacements.push((id, expr!("{socket}")));
-                continue;
-            }
             let operation = match (foreign_name(tcx, parent)?.as_str(), args) {
-                ("close", [])
-                    if file
-                        && parent_expr(tcx, call_id)
-                            .is_some_and(|expr| error_test_zero(expr, call_id)) =>
-                {
-                    if Some(&id) != uses.last() {
-                        return None;
-                    }
-                    edits.nix_fs = true;
-                    let file = if mode.1 == Mutability::Mut {
-                        format!("{name}.take()")
-                    } else {
-                        name.to_string()
-                    };
-                    edits.replacements.push((call_id, expr!(
-                        "{file}.map_or(-1, |___file| ::nix::unistd::close(___file).map_or(-1, |_| 0))"
-                    )));
-                    continue;
-                }
                 ("close", []) => {
                     let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call_id) else { return None };
                     if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
@@ -284,32 +175,10 @@ impl<'tcx> TransformVisitor<'tcx> {
                     edits.replacements.push((call_id, close));
                     continue;
                 }
-                ("read", [buf, len]) if file => {
-                    let buf = self.c_byte_slice_mut(buf)?;
-                    let len = pprust::expr_to_string(len);
-                    let ty = tcx.typeck(call_id.owner).expr_ty(parent);
-                    edits.replacements.push((
-                        call_id,
-                        expr!(
-                            "{name}.as_ref().map_or(-1, |mut ___file| {{
-                            let ___len = ({len}) as usize;
-                            ::std::io::Read::read(&mut ___file, &mut ({buf})[..___len])
-                                .map_or(-1, |n| n as {ty})
-                        }})"
-                        ),
-                    ));
-                    continue;
-                }
-                (op, args) if file => {
-                    let replacement = self.file_operation(&socket, op, args)?;
-                    edits.nix_fs = true;
-                    edits.replacements.push((call_id, replacement));
-                    continue;
-                }
                 ("accept", [addr, len]) => {
                     self.discard_output(addr, edits)?;
                     self.discard_output(len, edits)?;
-                    self.descriptor_uses(parent, calls, edits)?;
+                    self.socket_uses(parent, calls, edits)?;
                     edits.replacements.push((
                         call_id,
                         expr!("{socket}.accept_raw().ok().map(|(stream, _)| stream)"),
@@ -387,69 +256,13 @@ impl<'tcx> TransformVisitor<'tcx> {
         Some(())
     }
 
-    pub(super) fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
-        match (op, args) {
-            ("fstat", [dst]) => self
-                .metadata()
-                .output(dst, &format!("{file}.metadata()"), |_| true),
-            ("ftruncate", [len]) => {
-                let len = pprust::expr_to_string(len);
-                Some(expr!(
-                    "::nix::unistd::ftruncate({file}, {len}).map_or(-1, |_| 0)"
-                ))
-            }
-            ("lseek", [offset, whence]) => {
-                let mode = self
-                    .ast_to_hir
-                    .get_expr(unwrap_paren(whence).id, self.tcx)?;
-                let offset = pprust::expr_to_string(offset);
-                let whence = match utils::hir::eval_to_int(mode, self.tcx) {
-                    Some(0) => "SeekSet",
-                    Some(1) => "SeekCur",
-                    Some(2) => "SeekEnd",
-                    Some(3) => "SeekData",
-                    Some(4) => "SeekHole",
-                    _ => {
-                        let mode = pprust::expr_to_string(whence);
-                        return Some(expr!(
-                            "{{
-                                use ::nix::unistd::Whence;
-                                let ___file = {file};
-                                let ___offset = {offset};
-                                let ___whence = match {mode} {{
-                                    0 => Some(Whence::SeekSet),
-                                    1 => Some(Whence::SeekCur),
-                                    2 => Some(Whence::SeekEnd),
-                                    3 => Some(Whence::SeekData),
-                                    4 => Some(Whence::SeekHole),
-                                    _ => None,
-                                }};
-                                if let Some(w) = ___whence {{
-                                    ::nix::unistd::lseek(___file, ___offset, w).unwrap_or(-1)
-                                }} else {{
-                                    ::nix::errno::Errno::EINVAL.set();
-                                    -1i64
-                                }}
-                            }}"
-                        ));
-                    }
-                };
-                Some(expr!(
-                    "::nix::unistd::lseek({file}, {offset}, ::nix::unistd::Whence::{whence}).unwrap_or(-1)"
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    // A worker can own an accepted stream. Other helpers borrow a file
-    // or stream through their first argument. Check every call site.
+    // A worker can own an accepted stream. Helpers borrow the stream.
     fn stream_call(
         &mut self,
         call: &hir::Expr<'_>,
         owned: bool,
         calls: &FxHashMap<HirId, &[P<Expr>]>,
-        edits: &mut DescriptorEdits,
+        edits: &mut SocketEdits,
     ) -> Option<()> {
         let tcx = self.tcx;
         let hir::ExprKind::Call(func, _) = call.kind else { return None };
@@ -484,11 +297,6 @@ impl<'tcx> TransformVisitor<'tcx> {
                 continue;
             };
             let replacement = match operation.as_str() {
-                op if edits.file => {
-                    let [_, args @ ..] = *calls.get(&parent.hir_id)? else { return None };
-                    edits.nix_fs = true;
-                    self.file_operation(&name.to_string(), op, args)?
-                }
                 "close" if owned && Some(&id) == uses.last() => {
                     let hir::Node::Stmt(stmt) = tcx.parent_hir_node(parent.hir_id) else {
                         return None;
@@ -626,7 +434,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         ))
     }
 
-    fn discard_output(&self, arg: &Expr, edits: &mut DescriptorEdits) -> Option<()> {
+    fn discard_output(&self, arg: &Expr, edits: &mut SocketEdits) -> Option<()> {
         let tcx = self.tcx;
         let expr = self
             .ast_to_hir
@@ -747,96 +555,4 @@ impl<'tcx> TransformVisitor<'tcx> {
             _ => return None,
         })
     }
-}
-
-fn negative_one(e: &hir::Expr<'_>) -> bool {
-    matches!(e.kind, hir::ExprKind::Unary(hir::UnOp::Neg, operand)
-        if matches!(operand.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 1)))
-}
-
-fn error_test_zero(e: &hir::Expr<'_>, value: HirId) -> bool {
-    matches!(e.kind, hir::ExprKind::Binary(op, lhs, rhs)
-        if lhs.hir_id == value && matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne)
-        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)))
-}
-
-fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
-    let hir::ExprKind::Binary(op, lhs, rhs) = e.kind else { return None };
-    if rhs.hir_id == value
-        && matches!(op.node, hir::BinOpKind::Le)
-        && matches!(lhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
-    {
-        return Some(false);
-    }
-    if lhs.hir_id != value {
-        return None;
-    }
-    if matches!(op.node, hir::BinOpKind::Lt)
-        && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
-    {
-        return Some(true);
-    }
-    if !negative_one(rhs) {
-        return None;
-    }
-    match op.node {
-        hir::BinOpKind::Eq => Some(true),
-        hir::BinOpKind::Ne => Some(false),
-        _ => None,
-    }
-}
-
-// Follow a changed signature only across direct calls. A second return
-// path or a function-pointer use must keep the descriptor ABI intact.
-fn direct_calls(tcx: TyCtxt<'_>, did: LocalDefId, ret: Option<HirId>) -> Option<Vec<HirId>> {
-    if let Some(ret) = ret
-        && let hir::ExprKind::Block(block, _) = tcx.hir_body_owned_by(did).value.kind
-        && let Some(tail) = block.expr
-        && tail.hir_id != ret
-    {
-        return None;
-    }
-    struct Find {
-        did: LocalDefId,
-        ret: Option<HirId>,
-        paths: Vec<HirId>,
-        other_return: bool,
-    }
-    impl<'tcx> hir::intravisit::Visitor<'tcx> for Find {
-        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
-                && path.res == Res::Def(DefKind::Fn, self.did.to_def_id())
-            {
-                self.paths.push(expr.hir_id);
-            }
-            if self.ret.is_some()
-                && self.did == expr.hir_id.owner.def_id
-                && Some(expr.hir_id) != self.ret
-                && matches!(expr.kind, hir::ExprKind::Ret(_))
-            {
-                self.other_return = true;
-            }
-            hir::intravisit::walk_expr(self, expr);
-        }
-    }
-    let mut find = Find {
-        did,
-        ret,
-        paths: vec![],
-        other_return: false,
-    };
-    for owner in tcx.hir_body_owners() {
-        hir::intravisit::Visitor::visit_body(&mut find, tcx.hir_body_owned_by(owner));
-    }
-    if find.other_return || find.paths.is_empty() {
-        return None;
-    }
-    find.paths
-        .into_iter()
-        .map(|id| {
-            let call = parent_expr(tcx, id)?;
-            let hir::ExprKind::Call(func, _) = call.kind else { return None };
-            (func.hir_id == id).then_some(call.hir_id)
-        })
-        .collect()
 }

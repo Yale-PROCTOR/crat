@@ -112,7 +112,7 @@ unsafe fn run(path: &[i8], flags: i32) -> bool {
         code,
         &[
             "Option<::std::fs::File>",
-            "&::std::fs::File",
+            "::std::os::fd::BorrowedFd",
             "::nix::fcntl::open(",
             "OFlag::from_bits_retain(flags)",
             "Mode::from_bits_truncate",
@@ -120,7 +120,7 @@ unsafe fn run(path: &[i8], flags: i32) -> bool {
             "info.st_size =",
             "info.st_mode =",
             "info.st_blksize =",
-            "Errno::set_raw(",
+            "::nix::sys::stat::fstat(",
             "Whence::SeekEnd",
             "::nix::unistd::ftruncate",
             "::nix::unistd::close(",
@@ -129,7 +129,7 @@ unsafe fn run(path: &[i8], flags: i32) -> bool {
     );
     assert!(result.dependencies.nix_fs);
     for extra in [
-        "unsafe fn other() -> i32 { adjust(2, 1) }",
+        "unsafe fn other() -> i32 { adjust(42, 1) }",
         "fn alias() { let _ptr = adjust; }",
     ] {
         let skipped = run_test(
@@ -159,7 +159,12 @@ unsafe fn length(path: &[i8]) -> i64 {
     }
     -1
 }"#,
-        &["File::open", "fd.is_some()", "Whence::SeekEnd", "drop(fd)"],
+        &[
+            "::nix::fcntl::open",
+            "fd.is_some()",
+            "Whence::SeekEnd",
+            "drop(fd)",
+        ],
         &["close(fd)"],
     );
 }
@@ -185,9 +190,9 @@ unsafe fn load(path: &[i8], buf: &mut [i8], count: usize) -> i64 {
         code,
         &[
             "Option<::std::fs::File>",
-            "File::open",
+            "::nix::fcntl::open",
             "fd.is_none()",
-            "Read::read",
+            "::nix::unistd::read",
             "fd.take()",
         ],
         &["open(path.as_ptr()", "close(fd as", "read(fd as"],
@@ -201,17 +206,21 @@ unsafe fn load(path: &[i8], buf: &mut [i8], count: usize) -> i64 {
         )
         .replace("fd as i32", "fd")
         .replace("as *mut _, count", "as *mut _, buf.len()");
-    run_test(&direct, &["Read::read", "drop(fd)"], &["fd.take()"]);
+    run_test(
+        &direct,
+        &["::nix::unistd::read", "drop(fd)"],
+        &["fd.take()"],
+    );
     for skip in [
-        code.replace("path.as_ptr(), 0", "path.as_ptr(), 1"),
+        code.replace("path.as_ptr(), 0", "path.as_ptr(), 64"),
         code.replace("let n = read", "let alias = fd; let n = read"),
         code.replace("fd < 0", "(fd as i8) < 0"),
-        code.replace("close(fd as", "let status = close(fd as"),
+        code.replace("close(fd as", "close(fd as i32); close(fd as"),
     ] {
         let result = run_test(
             &skip,
             &["open(path.as_ptr()", "read(fd as", "close(fd as"],
-            &["File::open"],
+            &["::nix::fcntl::open"],
         );
         assert!(!result.dependencies.bytemuck.get() && !result.dependencies.socket2);
     }
@@ -852,4 +861,201 @@ pub unsafe fn run(addr: socket2::SockAddr, data: &[i8], count: usize) {
         );
         assert!(!fallback.dependencies.socket2 && !fallback.dependencies.bytemuck.get());
     }
+}
+
+#[test]
+fn files_and_standard_input_flow_through_aliases_and_nonleading_parameters() {
+    let code = r#"
+extern "C" {
+    fn open(path:*const i8,flags:i32,...) -> i32;
+    fn read(fd:i32,buf:*mut u8,len:usize) -> isize;
+    fn close(fd:i32) -> i32;
+}
+unsafe fn raw(bytes:&mut [u8], fd:i32) -> isize {
+    read(fd,bytes.as_mut_ptr(),bytes.len())
+}
+unsafe fn next(fd:i32, bytes:&mut [u8]) -> isize {
+    let alias=fd;
+    raw(bytes,alias)
+}
+unsafe fn get(path:&[i8], standard:bool, buf:&mut [u8]) -> isize {
+    let mut fd= -1;
+    if standard {fd=0;} else {
+        fd=open(path.as_ptr(),0o4000);
+        if fd<0 {return -1;}
+    }
+    let size=next(fd,buf);
+    if !standard && close(fd)!=0 {return -1;}
+    size
+}
+"#;
+    let res = run_test(
+        code,
+        &[
+            "::std::io::Stdin",
+            "Some(Err(::std::io::stdin()))",
+            "::std::os::fd::BorrowedFd",
+            "::nix::unistd::read",
+            "::nix::unistd::close",
+            "OFlag::from_bits_retain",
+        ],
+        &["from_raw_fd", "read(fd, bytes.as_mut_ptr()", "close(fd)"],
+    );
+    assert!(res.dependencies.nix_fs);
+    // Unknown callers leave the whole connected set of bindings unchanged.
+    run_test(
+        &format!("{code}\nunsafe fn other(n:i32){{ next(n,&mut []); }}"),
+        &["read(fd,", "close(fd)"],
+        &["BorrowedFd", "::nix::"],
+    );
+}
+
+#[test]
+fn pipe_ends_are_owned_and_redirected_independently() {
+    let code = r#"
+extern "C" {
+    fn pipe(fds:*mut i32)->i32;
+    fn dup2(fd:i32,to:i32)->i32;
+    fn read(fd:i32,p:*mut u8,n:usize)->isize;
+    fn close(fd:i32)->i32;
+}
+unsafe fn launch(child:bool, data:&mut [u8])->i32 {
+    let mut ends=[0i32;2];
+    if pipe(ends.as_mut_ptr())<0 { return -1; }
+    if child {
+        if dup2(ends[1],1)<0 { return -1; }
+        close(ends[0])
+    } else {
+        close(ends[1]);
+        if read(ends[0],data.as_mut_ptr(),data.len())<0 {return -1;}
+        close(ends[0])
+    }
+}
+"#;
+    let res = run_test(
+        code,
+        &[
+            "::std::os::fd::OwnedFd",
+            "::nix::unistd::pipe()",
+            "::nix::unistd::dup2_stdout",
+            "::nix::unistd::read",
+            "::nix::unistd::close",
+        ],
+        &["from_raw_fd", "dup2(ends", "close(ends"],
+    );
+    assert!(res.dependencies.nix_fs);
+    for bad in [
+        code.replace("ends[1],1", "ends[1],9"),
+        code.replace("close(ends[0])", "ends[0]"),
+    ] {
+        run_test(
+            &bad,
+            &["pipe(ends.as_mut_ptr())", "dup2(ends"],
+            &["::nix::"],
+        );
+    }
+}
+
+#[test]
+fn only_non_escaping_records_can_own_descriptor_fields() {
+    let code = r#"
+#[repr(C)]
+#[derive(Copy,Clone)]
+struct State { fd:i32, n:usize }
+extern "C" {
+    fn open(path:*const i8,flags:i32,...)->i32;
+    fn close(fd:i32)->i32;
+    fn write(fd:i32,buf:*const u8,len:usize)->isize;
+}
+unsafe fn send(bytes:&[u8],fd:i32)->isize {
+    write(fd,bytes.as_ptr(),bytes.len())
+}
+unsafe fn run(path:&[i8],bytes:&[u8])->i32 {
+    let mut state=State{fd:-1,n:0};
+    state.fd=open(path.as_ptr(),1);
+    if state.fd<0{return -1;}
+    state.n=send(bytes,state.fd) as usize;
+    close(state.fd)
+}
+"#;
+    run_test(
+        code,
+        &[
+            "fd: Option<::std::fs::File>",
+            "state.fd.take()",
+            "::nix::unistd::write",
+            "::nix::unistd::close",
+        ],
+        &["Copy for State", "Clone for State", "from_raw_fd"],
+    );
+    run_test(
+        &code.replace("state.n=send", "let _copy=state; state.n=send"),
+        &["Copy for State", "close(state.fd)"],
+        &["BorrowedFd", "::nix::"],
+    );
+}
+
+#[test]
+fn explicit_close_of_standard_descriptors_preserves_the_status() {
+    run_test(
+        r#"
+extern "C" {fn close(fd:i32)->i32;}
+unsafe fn end(fd:i32)->i32 {close(0)+close(fd)}
+"#,
+        &["::nix::unistd::close(0i32)", "close(fd)"],
+        &["from_raw_fd"],
+    );
+}
+
+#[test]
+fn aliased_descriptors_do_not_borrow_across_close() {
+    let code = r#"
+extern "C" {
+    fn open(path:*const i8,flags:i32,...) -> i32;
+    fn close(fd:i32) -> i32;
+    fn isatty(fd:i32) -> i32;
+}
+unsafe fn probe(path:&[i8])->i32 {
+    let fd=open(path.as_ptr(),0);
+    let alias=fd;
+    let value=isatty(alias);
+    close(fd);
+    value
+}
+"#;
+    run_test(
+        code,
+        &["BorrowedFd", "::nix::unistd::isatty"],
+        &["close(fd)"],
+    );
+    run_test(
+        &code.replace(
+            "let value=isatty(alias);\n    close(fd);",
+            "close(fd); let value=isatty(alias);",
+        ),
+        &["close(fd)", "isatty(alias)"],
+        &["BorrowedFd", "::nix::"],
+    );
+}
+
+#[test]
+fn direct_writes_keep_the_checked_close_status_and_invalid_descriptor_result() {
+    let result = run_test(
+        r#"
+extern "C" {fn open(p:*const i8,flags:i32,...)->i32;fn close(fd:i32)->i32;fn write(fd:i32,data:*const u8,n:usize)->isize;}
+unsafe fn send(path:&[i8],data:&[u8])->isize{
+    let fd=open(path.as_ptr(),1);
+    let n=write(fd,data.as_ptr(),data.len());
+    let status=close(fd);
+    if status!=0 {-1} else {n}
+}
+"#,
+        &[
+            "::nix::unistd::write",
+            "Errno::EBADF",
+            "::nix::unistd::close",
+        ],
+        &["write_all", "close(fd)"],
+    );
+    assert!(result.dependencies.nix_fs);
 }

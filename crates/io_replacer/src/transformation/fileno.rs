@@ -6,9 +6,19 @@ use super::{stream_ty::*, transform::LibItem, visitor::TransformVisitor};
 impl TransformVisitor<'_, '_, '_> {
     #[inline]
     pub(super) fn transform_fileno<S: StreamExpr>(&self, stream: &S) -> Expr {
-        let stream = stream.borrow_for(StreamTrait::AsRawFd);
-        self.lib_items.borrow_mut().insert(LibItem::AsRawFd);
-        expr!("crate::c_lib::AsRawFd::as_raw_fd({})", stream)
+        let view = stream.borrow_for(StreamTrait::AsRawFd);
+        match stream.ty().unwrapped() {
+            StreamType::File | StreamType::Stdin | StreamType::Stdout | StreamType::Stderr => {
+                expr!("::std::os::fd::AsRawFd::as_raw_fd({view})")
+            }
+            StreamType::BufReader(StreamType::File) | StreamType::BufWriter(StreamType::File) => {
+                expr!("::std::os::fd::AsRawFd::as_raw_fd(({view}).get_ref())")
+            }
+            _ => {
+                self.lib_items.borrow_mut().insert(LibItem::AsRawFd);
+                expr!("crate::c_lib::AsRawFd::as_raw_fd({view})")
+            }
+        }
     }
 }
 

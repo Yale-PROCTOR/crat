@@ -35,7 +35,7 @@ impl TransformVisitor<'_, '_, '_> {
     #[inline]
     pub(super) fn transform_fdopen(&self, fd: &Expr) -> Expr {
         let fd = pprust::expr_to_string(fd);
-        expr!("std::os::fd::FromRawFd::from_raw_fd({})", fd)
+        expr!("Some(std::os::fd::FromRawFd::from_raw_fd({}))", fd)
     }
 
     #[inline]

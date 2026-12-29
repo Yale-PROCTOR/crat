@@ -18,3 +18,5 @@ mod popen;
 mod stream_ty;
 pub mod transform;
 mod visitor;
+
+pub(crate) use visitor::derived_copy_or_clone;

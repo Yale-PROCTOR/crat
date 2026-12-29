@@ -19,7 +19,17 @@ impl TransformVisitor<'_> {
         Some(format!("&({receiver}) as &::{expected}"))
     }
 
-    fn descriptor(&self, fd: &Expr) -> Option<String> {
+    pub(super) fn descriptor(&self, fd: &Expr) -> Option<String> {
+        // A concrete fileno already has a borrowed stream. Use that borrow
+        // directly instead of reconstructing an owner from the descriptor.
+        if let ExprKind::Call(f, args) = &unwrap_paren(fd).kind
+            && let [stream] = args.as_slice()
+            && let Some(call) = self.ast_to_hir.get_expr(unwrap_paren(fd).id, self.tcx)
+            && foreign_name(self.tcx, call).is_some_and(|n| n.as_str() == "fileno")
+            && pprust::expr_to_string(f) == "::std::os::fd::AsRawFd::as_raw_fd"
+        {
+            return Some(pprust::expr_to_string(stream));
+        }
         match self.ast_to_hir.constant_int(fd, self.tcx) {
             Some(0) => Some("&::std::io::stdin()".to_owned()),
             Some(1) => Some("&::std::io::stdout()".to_owned()),
@@ -73,6 +83,18 @@ impl TransformVisitor<'_> {
     ) -> Option<Expr> {
         let [fd, rest @ ..] = args else { return None };
         let file = self.descriptor(fd)?;
+        let file_ref = self.descriptor_borrow(fd, "std::fs::File").is_some();
+        self.descriptor_operation(&file, name, rest, ty, file_ref)
+    }
+
+    pub(super) fn descriptor_operation(
+        &mut self,
+        file: &str,
+        name: &str,
+        rest: &[P<Expr>],
+        ty: rustc_middle::ty::Ty<'_>,
+        file_ref: bool,
+    ) -> Option<Expr> {
         if matches!(name, "read" | "write" | "copy_file_range") && !ty.is_signed() {
             return None;
         }
@@ -80,7 +102,7 @@ impl TransformVisitor<'_> {
             return Some(expr!("(::std::io::IsTerminal::is_terminal({file}) as i32)"));
         }
         if !matches!(name, "read" | "write") {
-            return self.descriptor_control(&file, name, rest, ty);
+            return self.descriptor_control(file, name, rest, ty);
         }
         let [buf, count] = rest else { return None };
         let len = pprust::expr_to_string(count);
@@ -95,7 +117,7 @@ impl TransformVisitor<'_> {
             ),
             _ => return None,
         };
-        if self.descriptor_borrow(fd, "std::fs::File").is_none() {
+        if !file_ref {
             // Borrowed descriptors need unbuffered I/O even for stdin and stdout.
             self.nix = true;
             return Some(expr!(
@@ -163,6 +185,17 @@ impl TransformVisitor<'_> {
                         .map_or_else(|e| {{ ::nix::errno::Errno::set_raw(e.raw_os_error()); -1 }},
                                      |n| n as {ty})"
                 ));
+            }
+            ("fchdir", []) => expr!("::nix::unistd::fchdir({file}).map_or(-1, |_| 0)"),
+            ("dup2", [target]) => {
+                let target = self.ast_to_hir.constant_int(target, self.tcx)?;
+                let name = match target {
+                    0 => "stdin",
+                    1 => "stdout",
+                    2 => "stderr",
+                    _ => return None,
+                };
+                expr!("::nix::unistd::dup2_{name}({file}).map_or(-1, |_| {target})")
             }
             ("lseek" | "ftruncate", _) => self.file_operation(file, op, args)?,
             ("fstat", [dst]) => {
@@ -243,6 +276,58 @@ impl TransformVisitor<'_> {
         };
         self.nix_fs = true;
         Some(result)
+    }
+
+    pub(super) fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
+        match (op, args) {
+            ("ftruncate", [len]) => {
+                let len = pprust::expr_to_string(len);
+                Some(expr!(
+                    "::nix::unistd::ftruncate({file}, {len}).map_or(-1, |_| 0)"
+                ))
+            }
+            ("lseek", [offset, whence]) => {
+                let mode = self
+                    .ast_to_hir
+                    .get_expr(unwrap_paren(whence).id, self.tcx)?;
+                let offset = pprust::expr_to_string(offset);
+                let whence = match utils::hir::eval_to_int(mode, self.tcx) {
+                    Some(0) => "SeekSet",
+                    Some(1) => "SeekCur",
+                    Some(2) => "SeekEnd",
+                    Some(3) => "SeekData",
+                    Some(4) => "SeekHole",
+                    _ => {
+                        let mode = pprust::expr_to_string(whence);
+                        return Some(expr!(
+                            "{{
+                                use ::nix::unistd::Whence;
+                                let ___file = {file};
+                                let ___offset = {offset};
+                                let ___whence = match {mode} {{
+                                    0 => Some(Whence::SeekSet),
+                                    1 => Some(Whence::SeekCur),
+                                    2 => Some(Whence::SeekEnd),
+                                    3 => Some(Whence::SeekData),
+                                    4 => Some(Whence::SeekHole),
+                                    _ => None,
+                                }};
+                                if let Some(w) = ___whence {{
+                                    ::nix::unistd::lseek(___file, ___offset, w).unwrap_or(-1)
+                                }} else {{
+                                    ::nix::errno::Errno::EINVAL.set();
+                                    -1i64
+                                }}
+                            }}"
+                        ));
+                    }
+                };
+                Some(expr!(
+                    "::nix::unistd::lseek({file}, {offset}, ::nix::unistd::Whence::{whence}).unwrap_or(-1)"
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn window_size(&mut self, file: &str, request: &Expr, dst: &Expr) -> Option<Expr> {

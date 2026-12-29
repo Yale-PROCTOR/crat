@@ -145,6 +145,7 @@ fn metadata_field(e: &hir::Expr<'_>) -> Option<(&'static str, &'static str)> {
         "st_ino" => Some(("st_ino", "ino")),
         "st_mode" => Some(("st_mode", "mode")),
         "st_mtim" => Some(("st_mtim", "mtime")),
+        "st_nlink" => Some(("st_nlink", "nlink")),
         "st_size" => Some(("st_size", "size")),
         "st_blksize" => Some(("st_blksize", "blksize")),
         _ => None,

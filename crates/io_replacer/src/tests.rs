@@ -2790,8 +2790,13 @@ unsafe fn f() {
     fgetc(stream);
     fclose(stream);
 }"#,
-        &["::proctor_libc::fgetc", "drop"],
-        &["FILE", "fdopen", "fclose"],
+        &[
+            "::proctor_libc::fgetc",
+            "drop",
+            "::nix::fcntl::open",
+            "fd.take()",
+        ],
+        &["FILE", "fdopen", "fclose", "from_raw_fd"],
     );
 }
 
@@ -4311,4 +4316,57 @@ lazy_static! {
             rustc_ast_pretty::pprust::crate_to_string_for_macros(&krate)
         })
         .unwrap();
+}
+
+#[test]
+fn fdopen_consumes_a_file_and_fileno_borrows_its_stream() {
+    run_test(
+        r#"
+extern "C" { fn lseek(fd:i32,offset:i64,whence:i32)->i64; }
+unsafe fn consume(path:&[i8])->i32 {
+    let mut fd=open(path.as_ptr(),1);
+    if fd<0 { return -1; }
+    let mut fp: *mut FILE=fdopen(fd,b"w\0".as_ptr() as *const i8);
+    if fp.is_null() { return -1; }
+    fputc(65,fp);
+    let _=lseek(fileno(fp),0,1);
+    fclose(fp)
+}
+"#,
+        &[
+            "fd.take()",
+            "::nix::unistd::lseek",
+            ".get_ref()",
+            "Write::flush",
+            "::nix::unistd::close",
+        ],
+        &["from_raw_fd", "fdopen(", "fileno(", "fclose("],
+    );
+}
+
+#[test]
+fn local_fileno_view_must_end_before_mutating_the_stream() {
+    let code = r#"
+extern "C" { fn lseek(fd:i32,offset:i64,whence:i32)->i64; }
+unsafe fn inspect()->i32 {
+    let mut fp: *mut FILE=fopen(b"file\0".as_ptr() as *const _,b"r\0".as_ptr() as *const _);
+    let fd=fileno(fp);
+    let _=lseek(fd,0,1);
+    fclose(fp)
+}
+"#;
+    run_test(
+        code,
+        &[
+            "::std::os::fd::BorrowedFd",
+            "::nix::unistd::lseek",
+            "::nix::unistd::close",
+        ],
+        &["from_raw_fd", "let _ = lseek(fd,"],
+    );
+    run_test(
+        &code.replace("let _=lseek", "fgetc(fp); let _=lseek"),
+        &["lseek(fd,"],
+        &["BorrowedFd"],
+    );
 }

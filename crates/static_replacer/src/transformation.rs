@@ -540,7 +540,12 @@ fn ty_contains_ref_or_raw_ptr(ty: Ty<'_>) -> bool {
         ty::Ref(..) | ty::RawPtr(..) => true,
         ty::Array(ty, _) | ty::Slice(ty) => ty_contains_ref_or_raw_ptr(*ty),
         ty::Tuple(tys) => tys.iter().any(ty_contains_ref_or_raw_ptr),
-        ty::Adt(_, args) => args.types().any(ty_contains_ref_or_raw_ptr),
+        // A borrowed handle such as BorrowedFd<'_> can carry its borrow
+        // in a lifetime parameter without any reference type argument.
+        ty::Adt(_, args) => {
+            args.iter().any(|arg| arg.as_region().is_some())
+                || args.types().any(ty_contains_ref_or_raw_ptr)
+        }
         _ => false,
     }
 }
@@ -877,6 +882,23 @@ unsafe fn f(pos: usize) {
             code,
             &["static mut BUF:", "POS.get()"],
             &["static mut POS:", "from_raw_parts"],
+        );
+    }
+
+    #[test]
+    fn borrowed_file_descriptor_stays_inside_the_static_borrow() {
+        run_test(
+            r#"
+use std::os::fd::{AsFd,BorrowedFd,AsRawFd};
+static mut HANDLE: Option<std::fs::File> = None;
+fn inspect(fd:BorrowedFd<'_>)->i32 {fd.as_raw_fd()}
+unsafe fn call(file:std::fs::File)->i32 {
+    HANDLE=Some(file);
+    inspect(AsFd::as_fd(HANDLE.as_ref().unwrap()))
+}
+"#,
+            &["HANDLE.with_borrow(", "inspect(AsFd::as_fd("],
+            &["static mut HANDLE", "inspect(HANDLE.with_borrow("],
         );
     }
 
