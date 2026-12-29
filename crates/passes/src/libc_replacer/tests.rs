@@ -3072,6 +3072,62 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
 }
 
 #[test]
+fn getopt_retains_paths_for_metadata_and_c_string_reads() {
+    let code = getopt_program(
+        r#"
+#[derive(Default)]
+struct Info { st_size: i64 }
+extern "C" {
+    fn stat(path: *const i8, out: *mut Info) -> i32;
+    fn lstat(path: *const i8, out: *mut Info) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+static mut PATH: *const i8 = std::ptr::null();
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    while getopt(n, args.as_ptr(), b"p:\0" as *const u8 as *const i8) != -1 {
+        PATH = optarg;
+    }
+    if PATH.is_null() { return 0; }
+    let mut file = Info::default();
+    let mut link = Info::default();
+    if stat(PATH, &raw mut file) != 0 || lstat(PATH as _, &mut link) != 0 {
+        return *__errno_location();
+    }
+    let bytes = if PATH.is_null() { &[] } else { std::slice::from_raw_parts(PATH, 2_000_000) };
+    let name = std::ffi::CStr::from_ptr(PATH as _);
+    (file.st_size == link.st_size && bytes.len() == name.to_bytes_with_nul().len()) as i32
+}
+"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "static mut PATH: &'static [i8]",
+            "PATH.is_empty()",
+            "::std::fs::metadata(",
+            "::std::fs::symlink_metadata(",
+            "file.st_size =",
+            "link.st_size =",
+            "Errno::set_raw(code)",
+            "Errno::last_raw()",
+            "let bytes = PATH",
+        ],
+        &["stat(PATH", "from_raw_parts", "CStr::from_ptr"],
+    );
+    assert!(result.nix);
+    run_test(
+        &code.replace("st_size", "unknown"),
+        &["stat(PATH.as_ptr()", "lstat(PATH.as_ptr()"],
+        &["::std::fs::metadata(", "::std::fs::symlink_metadata("],
+    );
+    run_test(
+        &code.replace("&mut link", "PATH as *mut Info"),
+        &["static mut PATH: *const i8", "stat(PATH", "from_raw_parts"],
+        &["::std::fs::metadata("],
+    );
+}
+
+#[test]
 fn getopt_follows_invocation_name_suffixes_and_diagnostic_prefixes() {
     let code = getopt_program(
         r#"

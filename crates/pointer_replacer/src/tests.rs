@@ -3116,6 +3116,40 @@ unsafe fn run(text: *const i8, path: *const i8) -> i32 {
 }
 
 #[test]
+fn foreign_results_forwarded_directly_do_not_borrow_one_element() {
+    let input = r#"
+unsafe extern "C" {
+    fn gettext(msg: *const i8) -> *mut i8;
+    fn error(status: i32, errnum: i32, fmt: *const i8, ...);
+}
+unsafe fn report(message: *const i8) {
+    error(0, 0, message, 7);
+}
+pub unsafe fn invoke() {
+    report(gettext(b"%d\0" as *const u8 as *const i8));
+}
+"#;
+    run_test(
+        input,
+        &["message: *const i8", "error(0, 0, message, 7)"],
+        &[".as_ref()"],
+    );
+    run_test(
+        &input.replace(
+            "error(0, 0, message, 7);",
+            "std::hint::black_box(*message);",
+        ),
+        &["message: &i8"],
+        &[],
+    );
+    run_test(
+        &format!("{input}\npub unsafe fn other(b: *const i8) {{ report(b); }}"),
+        &["message: Option<&i8>"],
+        &[],
+    );
+}
+
+#[test]
 fn nullable_foreign_buffer_forwarded_to_a_raw_result_keeps_null() {
     let code = r#"
 unsafe extern "C" {
@@ -8123,6 +8157,47 @@ pub unsafe fn make(mut x: i32) -> Holder {
         ],
         &["Holder<'_", "-> &'a mut i32", "Option<&'a mut i32>"],
     );
+}
+
+#[test]
+fn local_call_reborrows_end_at_foreign_pointer_arguments() {
+    let input = r#"
+extern "C" { fn log_addresses(count: i32, ...); }
+struct Buffer { data: [i8; 4] }
+unsafe fn view(p: *mut Buffer, _: bool) -> *mut i8 {
+    (*p).data.as_mut_ptr()
+}
+unsafe fn clear(p: *mut Buffer) -> bool {
+    if !p.is_null() { (*p).data[0] = 0; }
+    !p.is_null()
+}
+unsafe fn caller() {
+    let mut buffer = Buffer { data: [0; 4] };
+    let cursor: *mut Buffer = &mut buffer;
+    log_addresses(2, view(cursor, true), view(cursor, false));
+    clear(cursor);
+}
+"#;
+    run_test(
+        input,
+        &[
+            "cursor: &mut crate::Buffer",
+            "view(cursor, true)",
+            "clear(Some(",
+        ],
+        &["(cursor).as_mut()"],
+    );
+    for overlap in [
+        "let saved = view(cursor, true); clear(cursor); *saved = 1;",
+        "log_addresses(1, view(cursor, clear(cursor)));",
+        "buffer.data[0] = 1; clear(cursor);",
+    ] {
+        run_test(
+            &input.replace("clear(cursor);", overlap),
+            &["cursor: *mut crate::Buffer"],
+            &["cursor: &mut crate::Buffer"],
+        );
+    }
 }
 
 #[test]

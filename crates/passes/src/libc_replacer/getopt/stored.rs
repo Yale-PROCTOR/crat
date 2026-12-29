@@ -134,9 +134,13 @@ impl Sites<'_> {
                         expr!("(match {name} {{ [] => ::std::ptr::null(), s => s.as_ptr() }})"),
                     );
                 }
-                E::Call(..)
+                E::Call(_, args)
                     if is_cstr_from_ptr(tcx, usage)
-                        || foreign_name(tcx, usage).is_some_and(|s| s.as_str() == "error") =>
+                        || foreign_name(tcx, usage).is_some_and(|s| match (s.as_str(), args) {
+                            ("error", _) => true,
+                            ("stat" | "lstat", [path, _]) => peel(path).hir_id == id,
+                            _ => false,
+                        }) =>
                 {
                     plan.views.insert(id, name.clone());
                     plan.edits.insert(id, expr!("{name}.as_ptr()"));
