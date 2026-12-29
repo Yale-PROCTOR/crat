@@ -3,6 +3,51 @@
 use super::*;
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // A cleanup on a fatal error path does not consume the owner on
+    // the succeeding path. C wrappers often discard the never type.
+    pub(super) fn cleanup_terminates(&mut self, owner: HirId, call: &hir::Expr<'_>) -> Option<()> {
+        let tcx = self.tcx;
+        let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call.hir_id) else { return None };
+        let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
+        let hir::StmtKind::Semi(exit) = block.stmts.last()?.kind else { return None };
+        if !matches!(exit.kind, hir::ExprKind::Call(..))
+            || path_uses(tcx, Res::Local(owner)).into_iter().any(|id| {
+                let span = tcx.hir_span(id);
+                block.span.contains(span) && span.lo() > call.span.hi()
+            })
+        {
+            return None;
+        }
+        if tcx.typeck(owner.owner).expr_ty(exit).is_never() {
+            return Some(());
+        }
+        let did = hir_called_local_fn(tcx, exit)?;
+        if self.sig_decs.data.get(&did)?.signature_locked
+            || !tcx.typeck(owner.owner).expr_ty(exit).is_unit()
+            || !tcx.typeck(did).expr_ty(last_fn_expr(tcx, did)?).is_never()
+            || tcx
+                .mir_drops_elaborated_and_const_checked(did)
+                .borrow()
+                .basic_blocks
+                .iter()
+                .any(|bb| {
+                    matches!(
+                        bb.terminator().kind,
+                        rustc_middle::mir::TerminatorKind::Return
+                    )
+                })
+            || !path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()))
+                .into_iter()
+                .all(|path| {
+                    parent_expr(tcx, path).is_some_and(|e| hir_called_local_fn(tcx, e) == Some(did))
+                })
+        {
+            return None;
+        }
+        self.resized_arrays.diverging.insert(did);
+        Some(())
+    }
+
     pub(super) fn points_to_array_owner(&self, param: HirId) -> bool {
         let ty::RawPtr(record, _) = *self.tcx.typeck(param.owner).node_type(param).kind() else {
             return false;
@@ -53,15 +98,21 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     let hir::ExprKind::Call(f, args) = call.kind else { return false };
                     let Some(arg) = args.get(idx) else { return false };
                     let Some(local) = hir_unwrapped_local_id(arg) else { return false };
-                    let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(local) else { return false };
                     f.hir_id == p
                         && self.skip_identity_casts(hir_unwrap_casts(arg).hir_id) == arg.hir_id
-                        && stmt.init.is_some_and(|init| {
-                            matches!(
-                                self.forced_local_callee_output_kind(init),
-                                Some(PtrKind::Box | PtrKind::OptBox)
-                            )
-                        })
+                        && match tcx.parent_hir_node(local) {
+                            hir::Node::LetStmt(stmt) => stmt.init.is_some_and(|init| {
+                                matches!(
+                                    self.forced_local_callee_output_kind(init),
+                                    Some(PtrKind::Box | PtrKind::OptBox)
+                                )
+                            }),
+                            hir::Node::Param(_) => matches!(
+                                self.effective_ptr_kind(local),
+                                Some(PtrKind::Ref(true) | PtrKind::OptRef(true))
+                            ),
+                            _ => false,
+                        }
                         && args.iter().all(|e| {
                             e.hir_id == arg.hir_id || !hir_local_ids_in_expr(e).contains(&local)
                         })

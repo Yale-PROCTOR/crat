@@ -66,6 +66,63 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some((id, base, moved))
     }
 
+    // The same move can go through two saved pointers: one element of the
+    // old array and one returned by an indexed lookup in its replacement.
+    fn moved_element_pointer(&self, collector: &Collector<'tcx>, copy: HirId) -> Option<HirId> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let E::Assign(dst, rhs, _) = parent_expr(tcx, copy)?.kind else { return None };
+        let src = hir_direct_raw_deref_local_id(rhs)?;
+        let dest = hir_direct_raw_deref_local_id(dst)?;
+        let hir::Node::LetStmt(src_stmt) = tcx.parent_hir_node(src) else { return None };
+        let hir::Node::LetStmt(dst_stmt) = tcx.parent_hir_node(dest) else { return None };
+        let E::AddrOf(_, Mutability::Mut, load) = hir_unwrap_casts(src_stmt.init?).kind else {
+            return None;
+        };
+        let base = element_array(load)?;
+        let field = hir_struct_field_slot(tcx, base)?;
+        let lookup = dst_stmt.init?;
+        let E::Call(_, args) = lookup.kind else { return None };
+        let sig = self.sig_decs.data.get(&hir_called_local_fn(tcx, lookup)?)?;
+        let lifetime = sig.output_lifetime?;
+        let index = sig
+            .input_lifetimes
+            .iter()
+            .position(|&l| l == Some(lifetime))?;
+        let target = hir_unwrapped_local_id(args.get(index)?)?;
+        if self.resized_arrays.fields.get(&field) != Some(&PtrKind::BoxedSlice)
+            || self.effective_ptr_kind(target) != Some(PtrKind::BoxedSlice)
+            || sig.output_dec != Some(PtrKind::Ref(true))
+            || self.effective_ptr_kind(dest) != Some(PtrKind::Ref(true))
+            || !uninterrupted_borrow(tcx, base, rhs.span.hi(), &[])
+            || !collector
+                .arrays
+                .get(&Place::Field(field))?
+                .initializers
+                .iter()
+                .any(|e| hir_unwrapped_local_id(e) == Some(target) && e.span.lo() > rhs.span.hi()
+                    && matches!(parent_expr(tcx,e.hir_id).map(|x| x.kind), Some(E::Assign(lhs,_,_)) if same_place(lhs,base)))
+        {
+            return None;
+        }
+        let paths = path_uses(tcx, Res::Local(src));
+        let (&last, earlier) = paths.split_last()?;
+        if parent_expr(tcx, last)?.hir_id != copy {
+            return None;
+        }
+        for &path in earlier {
+            let deref = parent_expr(tcx, path)?;
+            let field = parent_expr(tcx, deref.hir_id)?;
+            if !matches!(deref.kind, E::Unary(UnOp::Deref, _))
+                || !matches!(field.kind, E::Field(..))
+                || !matches!(self.expr_ctx(field), ExprCtx::Rvalue)
+            {
+                return None;
+            }
+        }
+        Some(src)
+    }
+
     // An allocation duplicated from a borrowed string belongs to the
     // record once the initializing local hands it off. Check every use of
     // both the string and the containing records before dropping Copy.
@@ -103,7 +160,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let mut reads = Vec::new();
         let mut moves = Vec::new();
+        let mut borrowed_moves = Vec::new();
         for &copy in collector.copies.get(&slot.struct_did)? {
+            if let Some(src) = self.moved_element_pointer(collector, copy) {
+                borrowed_moves.push(src);
+                moves.push(copy);
+                continue;
+            }
             let (id, base, moved) = self.element_copy(collector, copy)?;
             if moved {
                 moves.push(copy);
@@ -171,6 +234,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             .record_reads
             .extend(reads.into_iter().map(|(id, copy, _)| (id, copy)));
         self.resized_arrays.record_moves.extend(moves);
+        for src in borrowed_moves {
+            self.set_ownership_binding(src, PtrKind::Ref(true), DecisionReason::BorrowPromotedMut);
+        }
         self.resized_arrays
             .fields
             .insert(slot, PtrKind::OptBoxedSlice);

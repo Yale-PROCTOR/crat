@@ -43,6 +43,32 @@ fn same_place(lhs: &hir::Expr<'_>, rhs: &hir::Expr<'_>) -> bool {
     }
 }
 
+// While a saved borrow is live, uses of sibling fields are disjoint.
+// A use of the array or of the entire owner needs a separate proof.
+pub(super) fn uninterrupted_borrow(
+    tcx: TyCtxt<'_>,
+    array: &hir::Expr<'_>,
+    end: rustc_span::BytePos,
+    origins: &[HirId],
+) -> bool {
+    let Some(owner) = hir_projection_root_local_id(array) else { return false };
+    let field = hir_top_level_field_projection_use(array);
+    !byte_slice_arrays::captured(tcx, owner)
+        && path_uses(tcx, Res::Local(owner)).into_iter().all(|id| {
+            if !(array.span.hi()..end).contains(&tcx.hir_span(id).lo()) {
+                return true;
+            }
+            let Some((_, name)) = field else { return false };
+            let Some(mut access) = parent_expr(tcx, id) else { return false };
+            if let hir::ExprKind::Unary(UnOp::Deref, _) = access.kind {
+                let Some(next) = parent_expr(tcx, access.hir_id) else { return false };
+                access = next;
+            }
+            origins.contains(&access.hir_id)
+                || matches!(access.kind, hir::ExprKind::Field(_, ident) if name != ident.name)
+        })
+}
+
 #[derive(Default)]
 struct Array<'tcx> {
     initializers: Vec<&'tcx hir::Expr<'tcx>>,
@@ -209,6 +235,7 @@ pub(super) struct ResizedArrays {
     pub(super) duplicates: FxHashMap<HirId, Symbol>,
     pub(super) record_reads: FxHashMap<HirId, HirId>,
     pub(super) record_moves: FxHashSet<HirId>,
+    pub(super) diverging: FxHashSet<LocalDefId>,
     pub(super) shared_owners: FxHashSet<StructFieldSlot>,
     pub(super) tables: FxHashMap<HirId, String>,
     pub(super) rows: FxHashSet<HirId>,
@@ -266,7 +293,11 @@ pub(super) fn reallocation(
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
-    pub(super) fn infer_resized_arrays(&mut self, exposed: &FxHashSet<String>) {
+    pub(super) fn infer_resized_arrays(
+        &mut self,
+        program: &RustProgram<'tcx>,
+        exposed: &FxHashSet<String>,
+    ) {
         let tcx = self.tcx;
         let mut collector = Collector {
             tcx,
@@ -409,6 +440,10 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     continue;
                 }
                 let Place::Field(slot) = owner else { continue 'owner };
+                if let Some(cursor) = self.shared_array_walk(id) {
+                    suffixes.push((cursor, PtrKind::Slice(false)));
+                    continue;
+                }
                 if let Some((binding, kind)) = self.array_suffix(id, &array.uses) {
                     suffixes.push((binding, kind));
                     continue;
@@ -421,10 +456,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     returns.push(receiver);
                     continue;
                 }
-                let Some(view) = self
-                    .array_view(slot, id)
-                    .filter(|_| kind == PtrKind::BoxedSlice)
-                else {
+                let Some(view) = self.array_view(slot, id, kind) else {
                     continue 'owner;
                 };
                 views.push(view);
@@ -477,11 +509,61 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
 
+        for &did in &program.functions {
+            if !is_c_exposed_fn(tcx, did, exposed) {
+                self.infer_indexed_borrow(did);
+            }
+        }
         for (&place, array) in &collector.arrays {
             if let Place::Field(slot) = place {
                 self.infer_element_string(&collector, slot, array);
             }
         }
+    }
+
+    // A read cursor can advance from an owned field and later measure its
+    // progress against that same field. Keep both views of the allocation.
+    fn shared_array_walk(&self, field: HirId) -> Option<HirId> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(field) else { return None };
+        let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
+        let base = stmt.init?;
+        let typeck = tcx.typeck(id.owner);
+        let ty::RawPtr(elem, Mutability::Not) = *typeck.node_type(id).kind() else { return None };
+        if !elem.is_numeric()
+            || !matches!(typeck.expr_ty(base).kind(), ty::RawPtr(t, _) if *t == elem)
+        {
+            return None;
+        }
+        let mut origins = Vec::new();
+        let mut end = base.span.hi();
+        for path in path_uses(tcx, Res::Local(id)) {
+            let e = parent_expr(tcx, path)?;
+            match e.kind {
+                E::Unary(hir::UnOp::Deref, _) if matches!(self.expr_ctx(e), ExprCtx::Rvalue) => {}
+                E::Assign(lhs, rhs, _)
+                    if lhs.hir_id == path
+                        && matches!(rhs.kind, E::MethodCall(_, p, [_], _) if hir_unwrapped_local_id(p) == Some(id)) =>
+                    {}
+                E::MethodCall(m, p, [arg], _) if p.hir_id == path => match m.ident.as_str() {
+                    "offset_from" if same_place(base, arg) => {
+                        origins.push(hir_unwrap_casts(arg).hir_id);
+                    }
+                    "add" | "offset"
+                        if hir_is_literal_one(tcx, arg)
+                            && matches!(parent_expr(tcx, e.hir_id)?.kind, E::Assign(lhs, _, _) if hir_unwrapped_local_id(lhs)==Some(id)) =>
+                        {}
+                    _ => return None,
+                },
+                _ => return None,
+            }
+            end = end.max(e.span.hi());
+        }
+        (!origins.is_empty()
+            && !byte_slice_arrays::captured(tcx, id)
+            && uninterrupted_borrow(tcx, base, end, &origins))
+        .then_some(id)
     }
 
     // A cursor returned by value may store the sole argument of its

@@ -277,6 +277,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let sig_dec = self.sig_decs.data.get(&def_id).unwrap();
 
                 if !sig_dec.signature_locked {
+                    if self.resized_arrays.diverging.contains(&def_id) {
+                        fn_item.sig.decl.output = FnRetTy::Ty(P(utils::ty!("!")));
+                    }
                     if fn_item.sig.decl.inputs.iter().zip(&sig_dec.input_decs).any(
                         |(param, kind)| {
                             matches!(param.ty.kind, TyKind::Ptr(_))
@@ -1186,6 +1189,23 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     // Destructuring assignments lower to a block with no single target.
                     return;
                 };
+                if self.array_views.c_strings.contains(&hir_rhs.hir_id) {
+                    let raw = pprust::expr_to_string(rhs);
+                    self.bytemuck.set(true);
+                    **rhs = utils::expr!(
+                        "::bytemuck::cast_slice(::std::ffi::CStr::from_ptr({raw}).to_bytes_with_nul())"
+                    );
+                    return;
+                }
+                if self.resized_arrays.record_moves.contains(&hir_rhs.hir_id) {
+                    let empty = self.default_value_expr(typeck.expr_ty(hir_rhs));
+                    **rhs = utils::expr!(
+                        "::std::mem::replace(&mut {}, {})",
+                        pprust::expr_to_string(rhs),
+                        pprust::expr_to_string(&empty)
+                    );
+                    return;
+                }
                 if let Some(&kind) = self.nested_borrows.stores.get(&hir_lhs.hir_id) {
                     if let ExprKind::AddrOf(_, _, field) = &unwrap_cast_and_paren(rhs).kind
                         && matches!(field.kind, ExprKind::Field(..))
@@ -2042,6 +2062,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     ExprCtx::Lvalue => Some(true),
                 };
                 if let Some(m) = m {
+                    if m && let Some(indexed) = self.array_index_before_borrow(e, hir_e) {
+                        *expr = indexed;
+                        return;
+                    }
                     if let Some(field) = self.promoted_field_slot_for_hir_field(hir_e)
                         && let Some(kind) = self.field_ptr_kind(field)
                     {
@@ -3020,7 +3044,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_callback_contexts(rust_program, &config.c_exposed_fns);
-        visitor.infer_resized_arrays(&config.c_exposed_fns);
+        visitor.infer_resized_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_output_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_recursive_links(rust_program);
         for &did in &rust_program.functions {
@@ -4665,11 +4689,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let uses = path_uses(tcx, Res::Local(id));
             let mut shared_field = false;
             let mut copied_field = false;
+            let mut shared_view = false;
+            let mut shared_call = false;
             if uses.is_empty()
                 || !uses.iter().all(|&path| {
                     let Some(deref) = parent_expr(tcx, path) else { return false };
                     if matches!(deref.kind, hir::ExprKind::Call(..)) {
-                        return self.array_views.calls.get(&deref.hir_id) == Some(&false);
+                        if let Some(&write) = self.array_views.calls.get(&deref.hir_id) {
+                            shared_view = true;
+                            return !write;
+                        }
+                        shared_call = true;
+                        return self.shared_call_arg(path);
                     }
                     if !matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _)) {
                         return false;
@@ -4704,6 +4735,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     }
                 })
                 || (copied_field && !shared_field)
+                || (shared_call && !shared_view)
             {
                 continue;
             }
@@ -5087,6 +5119,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let path = self.skip_identity_casts(path);
         let Some(expr) = parent_expr(self.tcx, path) else { return false };
         if matches!(expr.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
+            || self.array_views.calls.contains_key(&expr.hir_id)
             || matches!(expr.kind, hir::ExprKind::MethodCall(method, _, [], _) if method.ident.as_str() == "is_null")
         {
             return true;
@@ -5102,7 +5135,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     // A cleanup ends the current allocation's lifetime, even when other
     // objects are cleaned up later or this binding is initialized again.
     fn owned_until_cleanup(
-        &self,
+        &mut self,
         owner: HirId,
         cleanup: LocalDefId,
         kind: PtrKind,
@@ -5116,6 +5149,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             let Some(expr) = parent_expr(tcx, self.skip_identity_casts(path)) else { return false };
             let cleanup_call = hir_called_local_fn(tcx, expr) == Some(cleanup);
             if live && !cleanup_call && self.borrow_only_use(path) {
+                continue;
+            }
+            if live && cleanup_call && self.cleanup_terminates(owner, expr).is_some() {
                 continue;
             }
             if live && forwards {
@@ -5818,6 +5854,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
         if let PtrCtx::Rhs(kind @ (PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice)) = ctx {
             debug_assert!(!kind.is_optional());
+            // Option<&T> is Copy. Borrowing the option here would limit
+            // a returned view to the lifetime of the local holding it.
+            if kind == PtrKind::Ref(false)
+                && matches!(hir_ptr.kind, hir::ExprKind::Path(_))
+                && let Some(local) = hir_unwrapped_local_id(hir_ptr)
+                && self.effective_ptr_kind(local) == Some(PtrKind::OptRef(false))
+            {
+                *ptr = utils::expr!("({}).unwrap()", pprust::expr_to_string(ptr));
+                return kind;
+            }
             self.transform_ptr(ptr, hir_ptr, PtrCtx::Rhs(kind.optional_variant()));
             *ptr = match kind {
                 PtrKind::Ref(m) if opt_ref_receiver_should_borrow(ptr) => {
@@ -9380,7 +9426,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     _ => false,
                 },
                 hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
+                    // An enclosing borrow conversion strips &mut *p before
+                    // applying the projections. Keep p.add(i) intact for it.
                     !matches!(self.expr_ctx(parent), ExprCtx::ImmediatelyAddrTaken)
+                        || parent_expr(self.tcx, parent.hir_id)
+                            .is_some_and(|address| self.parent_rewrites_pointer(address))
                 }
                 hir::ExprKind::Call(..)
                 | hir::ExprKind::Tup(..)

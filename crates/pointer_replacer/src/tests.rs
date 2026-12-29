@@ -1405,6 +1405,39 @@ unsafe fn visit(t: *mut Table, i: usize) {{
 }
 
 #[test]
+fn advancing_read_cursor_can_measure_distance_to_owned_array_field() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+struct Samples { values: *mut f64 }
+unsafe fn setup(p: *mut Samples, n: usize) {
+    (*p).values = malloc(n * core::mem::size_of::<f64>()) as *mut f64;
+    *(*p).values.add(0) = 0.0;
+}
+unsafe fn sum(p: *const Samples, n: usize) -> f64 {
+    let mut cursor: *const f64 = (*p).values;
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < n {
+        total += *cursor;
+        cursor = cursor.offset(1);
+        i += 1;
+    }
+    if cursor.offset_from((*p).values) != n as isize { return -1.0; }
+    total
+}
+unsafe fn destroy(p: *mut Samples) { free((*p).values as *mut c_void); }
+"#,
+        &["values: Box<[f64]>", "cursor: &[f64]", "wrapping_sub("],
+        &[".offset_from(", "from_raw_parts", ".offset(1)"],
+    );
+}
+
+#[test]
 fn owned_array_elements_move_to_replacement_and_lend_to_cursor() {
     run_test(
         r#"
@@ -1471,6 +1504,94 @@ unsafe fn destroy(t: *mut Store, n: usize) {
             "parent: Option<&'",
         ],
         &["strdup(src)", "free(("],
+    );
+}
+
+#[test]
+fn borrowed_lookup_moves_a_key_between_owned_arrays() {
+    let code = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, bytes: usize) -> *mut c_void;
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn strdup(src: *const i8) -> *mut i8;
+    fn exit(status: i32) -> !;
+}
+#[derive(Clone, Copy)]
+struct Cell { key: *mut i8 }
+struct Store { cells: *mut Cell }
+unsafe fn create() -> *mut Store {
+    let mut t = malloc(core::mem::size_of::<Store>()) as *mut Store;
+    if t.is_null() { return 0 as *mut Store; }
+    (*t).cells = calloc(1, core::mem::size_of::<Cell>()) as *mut Cell;
+    if (*t).cells.is_null() { free(t as *mut c_void); return 0 as *mut Store; }
+    return t;
+}
+unsafe fn lookup(cells: *mut Cell, i: usize) -> *mut Cell {
+    return &mut *cells.offset(i as isize) as *mut Cell;
+}
+unsafe fn grow(t: *mut Store) {
+    let mut next = calloc(2, core::mem::size_of::<Cell>()) as *mut Cell;
+    let mut old: *const Cell = &mut *(*t).cells.add(0) as *mut Cell;
+    if !(*old).key.is_null() {
+        let mut new = lookup(next, 0);
+        *new = *old;
+    }
+    free((*t).cells as *mut c_void);
+    (*t).cells = next;
+}
+unsafe fn insert(t: *mut Store, text: *const i8) -> *const i8 {
+    if *text.add(0) == 0 { return 0 as *const i8; }
+    let mut row = lookup((*t).cells, 0);
+    let mut owned = strdup(text);
+    if owned.is_null() { return 0 as *const i8; }
+    (*row).key = owned;
+    return (*row).key;
+}
+unsafe fn destroy(t: *mut Store) {
+    free((*(*t).cells.add(0)).key as *mut c_void);
+    free((*t).cells as *mut c_void);
+    free(t as *mut c_void);
+}
+unsafe fn stop() { exit(1); }
+unsafe fn run() {
+    let mut t = create();
+    if t.is_null() { stop(); }
+    if insert(t, b"abc\0".as_ptr() as *const i8).is_null() {
+        destroy(t);
+        stop();
+    }
+    grow(t);
+    destroy(t);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "cells: Box<[Cell]>",
+            "key: Option<Box<[i8]>>",
+            "mem::replace",
+            "lookup<'",
+            "stop() -> !",
+        ],
+        &["strdup(text)", "from_raw", "let mut new: *mut Cell"],
+    );
+    // The source is still needed after a copy, so it must not be emptied.
+    run_test(
+        &code.replace("*new = *old;", "*new = *old; let _key = (*old).key;"),
+        &["key: *mut i8"],
+        &["mem::replace", "key: Option<Box<[i8]>>"],
+    );
+    // A wrapper with a real return path cannot acquire the never type.
+    run_test(
+        &code.replace(
+            "exit(1);",
+            "if core::hint::black_box(false) { return; } exit(1);",
+        ),
+        &["fn stop() {"],
+        &["fn stop() -> !"],
     );
 }
 
@@ -4903,6 +5024,61 @@ unsafe fn clear(p: *mut Bytes, n: usize) {
 }
 unsafe fn first(p: *const Bytes) -> u8 { *tail(p) }
 "#;
+
+#[test]
+fn direct_field_views_borrow_storage_across_conditional_string_sources() {
+    let code = r#"
+#![feature(c_variadic)]
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, width: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+}
+struct Buffer { data: *mut i8, used: usize }
+unsafe fn alloc() -> Buffer {
+    Buffer { data: calloc(4,1) as *mut i8, used: 0 }
+}
+unsafe fn data(b: *mut Buffer) -> *mut i8 { return (*b).data; }
+unsafe fn len(b: *mut Buffer) -> usize { (*b).used }
+unsafe fn grow(b: *mut Buffer, n: usize) {
+    (*b).data = realloc((*b).data as *mut c_void, n) as *mut i8;
+    *(*b).data.offset(len(b) as isize) = 0;
+    *data(b).add(0) = 1;
+}
+unsafe extern "C" fn append(b: *mut Buffer, raw: i32, mut ap: ...) {
+    let mut src: *mut i8 = 0 as *mut i8;
+    let mut n = 0;
+    if raw != 0 {
+        src = ap.arg::<*mut i8>();
+        n = strlen(src);
+    } else {
+        let mut arg: *mut Buffer = ap.arg::<*mut Buffer>();
+        n = len(arg);
+        src = data(arg);
+    }
+    memcpy((*b).data as *mut c_void, src as *const c_void, n);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "data: Box<[i8]>",
+            "data_mut(",
+            "src: &[i8]",
+            "CStr::from_ptr",
+            "let __index",
+        ],
+        &["from_raw_parts", "src: *mut i8"],
+    );
+    // A counted raw buffer need not have a trailing NUL.
+    run_test(
+        &code.replace("n = strlen(src);", "n = 1;"),
+        &["src: *mut i8"],
+        &["CStr::from_ptr"],
+    );
+}
 
 #[test]
 fn resized_view_specializes_free_getter_calls_through_imports() {
