@@ -30,7 +30,7 @@ pub(super) struct Splits {
 
 #[derive(Default)]
 pub(super) struct Partition {
-    scalar: Option<rustc_span::Symbol>,
+    scalars: Vec<rustc_span::Symbol>,
     statements: String,
     args: Vec<(usize, Expr)>,
 }
@@ -38,10 +38,10 @@ pub(super) struct Partition {
 impl Partition {
     pub(super) fn apply(mut self, expr: &mut Expr) {
         let ExprKind::Call(_, args) = &mut expr.kind else { return };
-        if let Some(name) = self.scalar {
-            let value = pprust::expr_to_string(&args[1]);
-            self.statements = format!("let {name} = {value};");
-            *args[1] = utils::expr!("{name}");
+        for (arg, name) in args.iter_mut().skip(1).zip(self.scalars) {
+            let value = pprust::expr_to_string(arg);
+            write!(self.statements, "let {name} = {value};").unwrap();
+            **arg = utils::expr!("{name}");
         }
         for (i, arg) in self.args {
             *args[i] = arg;
@@ -289,50 +289,69 @@ fn partition(
     Some(out)
 }
 
-// Peel wrapping arithmetic only when its other operands are pure integers.
+// Follow built-in projections and wrapping arithmetic with pure integer operands.
 fn scalar_base<'tcx>(tcx: TyCtxt<'tcx>, mut value: &'tcx hir::Expr<'tcx>) -> &'tcx hir::Expr<'tcx> {
-    while let E::MethodCall(method, base, [rhs], _) = value.kind
-        && matches!(
-            method.ident.as_str(),
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-        )
-        && tcx.typeck(value.hir_id.owner).expr_ty(base).is_integral()
-        && position(tcx, scalar_base(tcx, rhs)).is_some()
-    {
-        value = base;
+    let typeck = tcx.typeck(value.hir_id.owner);
+    loop {
+        value = match value.kind {
+            E::Field(base, _) if typeck.expr_adjustments(base).is_empty() => base,
+            E::Unary(hir::UnOp::Deref, ptr) if typeck.expr_ty(ptr).is_raw_ptr() => ptr,
+            E::Index(base, index, _)
+                if typeck.expr_ty(base).is_array() && position(tcx, index).is_some() =>
+            {
+                base
+            }
+            E::MethodCall(method, ptr, [index], _)
+                if typeck.expr_ty(ptr).is_raw_ptr()
+                    && matches!(method.ident.as_str(), "offset" | "add")
+                    && position(tcx, index).is_some() =>
+            {
+                ptr
+            }
+            E::MethodCall(method, base, [rhs], _)
+                if typeck.expr_ty(base).is_integral()
+                    && matches!(
+                        method.ident.as_str(),
+                        "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                    )
+                    && position(tcx, scalar_base(tcx, rhs)).is_some() =>
+            {
+                base
+            }
+            _ => return value,
+        };
     }
-    value
 }
 
-// Copy a scalar field before a call borrows its entire owner mutably.
-// Only the first argument moves past the read, and it must be a plain local.
+// Copy the scalar arguments through the last field read in their original
+// order. Only the plain owner local moves past them.
 fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
     let mut plan = Splits::default();
     for call in callers(tcx, did, config)? {
-        let E::Call(_, [ptr, value]) = call.kind else { continue };
+        let E::Call(_, [ptr, values @ ..]) = call.kind else { continue };
         let Some(owner) = binding(ptr) else { continue };
-        let value = scalar_base(tcx, value);
-        let field = match value.kind {
-            E::Index(field, index, _)
-                if tcx.typeck(call.hir_id.owner).expr_ty(field).is_array()
-                    && position(tcx, index).is_some() =>
-            {
-                field
+        if !tcx.typeck(call.hir_id.owner).node_type(owner).is_raw_ptr() {
+            continue;
+        }
+        let mut count = 0;
+        for (i, value) in values.iter().enumerate() {
+            let base = scalar_base(tcx, value);
+            if binding(base) == Some(owner) {
+                count = i + 1;
+            } else if binding(base).is_none() && position(tcx, base).is_none() {
+                break;
             }
-            _ => value,
-        };
-        if let E::Field(base, _) = field.kind
-            && let E::Unary(hir::UnOp::Deref, root) = base.kind
-            && binding(root) == Some(owner)
-            && tcx.typeck(call.hir_id.owner).node_type(owner).is_raw_ptr()
-        {
+        }
+        if count > 0 {
             let mut names = existing_names(tcx, tcx.hir_body_owned_by(call.hir_id.owner.def_id));
             names.insert(tcx.item_name(did.to_def_id()).to_string());
-            let name = fresh_name("__crat_field", &mut names);
+            let scalars = (0..count)
+                .map(|_| fresh_name("__crat_field", &mut names))
+                .collect();
             plan.calls.insert(
                 call.hir_id,
                 Partition {
-                    scalar: Some(name),
+                    scalars,
                     ..Partition::default()
                 },
             );
@@ -344,10 +363,13 @@ fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Spl
 fn plan_helper(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
     let mut pointers = Vec::new();
     let typeck = tcx.typeck(did);
-    if let [owner, value] = tcx.hir_body_owned_by(did).params
+    if let [owner, values @ ..] = tcx.hir_body_owned_by(did).params
         && let ty::RawPtr(elem, Mutability::Mut) = typeck.node_type(owner.pat.hir_id).kind()
         && elem.is_adt()
-        && typeck.node_type(value.pat.hir_id).is_integral()
+        && !values.is_empty()
+        && values
+            .iter()
+            .all(|p| typeck.node_type(p.pat.hir_id).is_integral())
     {
         return scalar_reads(tcx, did, config);
     }

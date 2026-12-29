@@ -961,7 +961,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let tcx = self.tcx;
         let ty = tcx.typeck(id.owner).node_type(id);
         let ty::RawPtr(element, _) = ty.kind() else { return false };
-        let [init] = array.initializers.as_slice() else { return false };
+        // A leading null placeholder does not create a second owner.
+        let init = match array.initializers.as_slice() {
+            [init] => init,
+            [empty, init] if hir_is_null_like_ptr_arg(tcx, empty) => init,
+            _ => return false,
+        };
         hir_local_struct_did_from_ty(*element).is_some()
             && array_pointer(tcx, ty)
             && allocation(tcx, init)

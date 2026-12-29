@@ -1832,8 +1832,7 @@ unsafe fn update(left: *mut Item, right: *mut Item, i: usize) {
 
 #[test]
 fn numeric_record_array_borrowed_by_qsort_stays_owned() {
-    run_test(
-        r#"
+    let code = r#"
 #![feature(derive_clone_copy)]
 use core::ffi::c_void;
 unsafe extern "C" {
@@ -1861,9 +1860,19 @@ unsafe fn first(n: usize) -> usize {
     free(items as *mut c_void);
     result
 }
-"#,
+"#;
+    run_test(
+        code,
         &["Box<[crate::Pair]>", ".as_mut_ptr()"],
         &["items.add(", "free(items"],
+    );
+    run_test(
+        &code.replace(
+            "let mut items = malloc",
+            "let mut items = 0 as *mut Pair; items = malloc",
+        ),
+        &["Box<[crate::Pair]>"],
+        &["items.add(", "free(items", "Box::from_raw"],
     );
 }
 
@@ -19216,6 +19225,42 @@ unsafe fn run(a:*mut State,b:*mut State,i:usize){
         ],
         &[],
     );
+}
+
+#[test]
+fn indexed_record_reads_preserve_scalar_argument_order_before_a_mutable_borrow() {
+    let code = r#"
+struct Entry { score: i32 }
+struct Table { entries: *mut Entry, total: i32 }
+unsafe fn update(t: *mut Table, x: i32, y: i32, z: i32) {
+    (*t).total = x + y + z;
+}
+unsafe fn record(t: *mut Table, other: *const Entry, i: i32) {
+    update(t, (*other.offset(i as isize)).score, i + 1, (*(*t).entries.offset(i as isize)).score);
+}
+"#;
+    let (split, changed) = rewrite_epoch_split_with_config(code, &Config::default());
+    assert!(changed, "{split}");
+    run_test(
+        &split,
+        &[
+            "mut t: &mut crate::Table",
+            "let __crat_field_0 = ((other)",
+            "let __crat_field_1 = i + 1;",
+            "let __crat_field_2 = ((t.entries)",
+            "update(t, __crat_field_0, __crat_field_1, __crat_field_2)",
+        ],
+        &["t.as_mut()", "*mut crate::Table"],
+    );
+    for effect in [
+        code.replace("i + 1", "{ (*t).total += 1; i }"),
+        code.replace(
+            "entries.offset(i as isize)",
+            "entries.offset({ (*t).total += 1; 0 })",
+        ),
+    ] {
+        assert!(!rewrite_epoch_split_with_config(&effect, &Config::default()).1);
+    }
 }
 
 #[test]

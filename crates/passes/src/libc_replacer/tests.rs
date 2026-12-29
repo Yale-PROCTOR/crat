@@ -591,6 +591,47 @@ pub unsafe fn update(mut dst: SliceCursorMut<'_, u32>, src: SliceCursor<'_, u32>
 }
 
 #[test]
+fn copy_between_shifted_views_of_one_cursor_uses_a_single_borrow() {
+    let input = r#"
+extern "C" {
+    fn memcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize);
+}
+struct SliceCursorMut<'a, T>(&'a mut [T], usize);
+impl<T> SliceCursorMut<'_, T> {
+    fn as_mut_ptr(&mut self) -> *mut T { self.0[self.1..].as_mut_ptr() }
+    fn as_slice(&self) -> &[T] { &self.0[self.1..] }
+    fn as_slice_mut(&mut self) -> &mut [T] { &mut self.0[self.1..] }
+    fn as_deref_mut(&mut self) -> SliceCursorMut<'_, T> {
+        SliceCursorMut(self.0, self.1)
+    }
+    fn offset_by(mut self, n: isize) -> Self { self.1=self.1.wrapping_add_signed(n); self }
+}
+struct SliceCursor<'a, T>(&'a [T]);
+impl<'a, T> SliceCursor<'a, T> {
+    fn new(s: &'a [T]) -> Self { Self(s) }
+    fn offset_by(self, n: isize) -> Self { Self(&self.0[n as usize..]) }
+    fn as_ptr(&self) -> *const T { self.0.as_ptr() }
+    fn as_slice(&self) -> &[T] { self.0 }
+}
+unsafe fn update(mut dst: SliceCursorMut<'_, i32>, src: &[i32], skip: isize, n: usize) {
+    memcpy(dst.as_deref_mut().offset_by(-skip).as_mut_ptr() as *mut _,
+        SliceCursor::new(dst.as_slice()).offset_by(skip).as_ptr() as *const _,
+        n.wrapping_mul(core::mem::size_of::<i32>()));
+}
+"#;
+    run_test(
+        input,
+        &[".min(___src)", ".offset_by(___start)", ".copy_within("],
+        &[".to_vec()", "copy_from_slice"],
+    );
+    run_test(
+        &input.replace("new(dst.as_slice())", "new(src)"),
+        &["copy_from_slice"],
+        &["copy_within"],
+    );
+}
+
+#[test]
 fn memory_calls_keep_the_cursor_base_across_an_errno_check() {
     let input = r#"
 use core::ffi::c_void;

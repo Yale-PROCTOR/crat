@@ -113,6 +113,9 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
         if let Some(ptr2) = self.array_of_ptr_or_offset(s2, false) {
             let hir_n = self.ast_to_hir.get_expr(n.id, self.tcx)?;
+            if let Some(copy) = self.copy_within(&ptr1, &ptr2, n, hir_n.hir_id.owner.def_id) {
+                return Some(copy);
+            }
             if ptr1.ty == ptr2.ty
                 && let Some(len_expr) =
                     self.get_len_from_size(n, ptr1.ty, hir_n.hir_id.owner.def_id)
@@ -172,31 +175,8 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let ptr1 = self.array_of_ptr_or_offset(s1, true)?;
         let ptr2 = self.array_of_ptr_or_offset(s2, false)?;
         let hir_n = self.ast_to_hir.get_expr(n.id, self.tcx)?;
-        // The two views are never borrowed simultaneously. An unrelated
-        // raw access elsewhere in this function does not affect this copy.
-        if ptr1.ty == ptr2.ty
-            && ptr1.ty.is_numeric()
-            && let Some((dst, to)) = ptr1.copy_range()
-            && let Some((src, from)) = ptr2.copy_range()
-            && let Some(place) = self.copy_place(dst)
-            && self.copy_place(src).as_ref() == Some(&place)
-            && let Some(count) = if is_i8_or_u8(ptr1.ty, self.tcx) {
-                Some(pprust::expr_to_string(n))
-            } else {
-                self.get_len_from_size(n, ptr1.ty, hir_n.hir_id.owner.def_id)
-                    .map(|len| pprust::expr_to_string(&len))
-            }
-        {
-            let dst = ptr1
-                .slice_expr
-                .clone()
-                .unwrap_or_else(|| pprust::expr_to_string(dst));
-            return Some(utils::expr!(
-                "{{
-                let (___dst, ___src, ___len) = ({to}, {from}, ({count}) as usize);
-                ({dst}).copy_within(___src..___src + ___len, ___dst);
-            }}"
-            ));
+        if let Some(copy) = self.copy_within(&ptr1, &ptr2, n, hir_n.hir_id.owner.def_id) {
+            return Some(copy);
         }
         if self.current_fn_has_raw_deref {
             return None;
@@ -488,6 +468,52 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
+    // Both memcpy and memmove can use a single borrow of a common buffer.
+    // Compute both positions and the count before taking that borrow.
+    fn copy_within(
+        &self,
+        dst: &ArrayPtr<'_, 'tcx>,
+        src: &ArrayPtr<'_, 'tcx>,
+        n: &Expr,
+        owner: LocalDefId,
+    ) -> Option<Expr> {
+        if dst.ty != src.ty || !dst.ty.is_numeric() {
+            return None;
+        }
+        let to = dst.copy_range()?;
+        let from = src.copy_range()?;
+        if self.copy_place(from.base)? != self.copy_place(to.base)? {
+            return None;
+        }
+        let count = if is_i8_or_u8(dst.ty, self.tcx) {
+            pprust::expr_to_string(n)
+        } else {
+            pprust::expr_to_string(&self.get_len_from_size(n, dst.ty, owner)?)
+        };
+        let base = pprust::expr_to_string(to.base);
+        // A reborrowed cursor can step behind its current position.
+        // Move a temporary to the earlier endpoint before taking a slice.
+        let relative = to.relative || from.relative;
+        let (prepare, target) = if relative {
+            (
+                "let ___start = ___dst.min(___src);
+              let (___dst, ___src) = ((___dst - ___start) as usize, (___src - ___start) as usize);",
+                format!("({base}).as_deref_mut().offset_by(___start).as_slice_mut()"),
+            )
+        } else {
+            ("", dst.slice_expr.clone().unwrap_or(base))
+        };
+        Some(utils::expr!(
+            "{{
+                let (___dst, ___src, ___len) = ({}, {}, ({count}) as usize);
+                {prepare}
+                ({target}).copy_within(___src..___src + ___len, ___dst);
+            }}",
+            to.position(relative),
+            from.position(relative)
+        ))
+    }
+
     // An explicit (*s).field and an auto-dereferenced s.field denote the
     // same place for references and boxes. Other Deref impls can run code.
     fn copy_place(&self, base: &Expr) -> Option<(Res, Vec<Symbol>)> {
@@ -633,6 +659,22 @@ struct ArrayPtr<'e, 'tcx> {
     offset: Option<&'e Expr>,
 }
 
+struct CopyRange<'e> {
+    base: &'e Expr,
+    offset: Option<&'e Expr>,
+    relative: bool,
+}
+
+impl CopyRange<'_> {
+    fn position(&self, signed: bool) -> String {
+        let ty = if signed { "isize" } else { "usize" };
+        match self.offset {
+            Some(index) => format!("({}) as {ty}", pprust::expr_to_string(index)),
+            None => format!("0{ty}"),
+        }
+    }
+}
+
 impl ArrayPtr<'_, '_> {
     fn slice(&self, mutable: bool) -> String {
         if let Some(slice) = &self.slice_expr {
@@ -663,24 +705,34 @@ impl ArrayPtr<'_, '_> {
     // Recover the base place and element position from either form of
     // pointer arithmetic emitted by pointer. Only repeatable places can
     // identify a common allocation without evaluating a receiver twice.
-    fn copy_range(&self) -> Option<(&Expr, String)> {
+    fn copy_range(&self) -> Option<CopyRange<'_>> {
         let mut base = utils::ast::unwrap_paren(self.array);
         let mut offset = self.offset;
-        // A fresh cursor over the remaining slice starts at zero. Only
-        // interpret offset_by as a slice index in that case. In general
-        // a cursor can also move backwards before its current position.
+        let mut relative = false;
         if self.slice_expr.is_some()
             && let ExprKind::MethodCall(step) = &base.kind
             && step.seg.ident.as_str() == "offset_by"
             && let [index] = &step.args[..]
-            && let ExprKind::Call(ctor, args) = &utils::ast::unwrap_paren(&step.receiver).kind
-            && let ExprKind::Path(_, path) = &ctor.kind
-            && path.segments.last()?.ident.as_str() == "new"
-            && let [slice] = &args[..]
-            && let ExprKind::MethodCall(view) = &utils::ast::unwrap_paren(slice).kind
-            && view.seg.ident.as_str() == "as_slice"
-            && view.args.is_empty()
         {
+            let receiver = &utils::ast::unwrap_paren(&step.receiver).kind;
+            let view = if let ExprKind::MethodCall(view) = receiver
+                && view.seg.ident.as_str() == "as_deref_mut"
+                && view.args.is_empty()
+            {
+                relative = true;
+                view
+            } else if let ExprKind::Call(ctor, args) = receiver
+                && let ExprKind::Path(_, path) = &ctor.kind
+                && path.segments.last()?.ident.as_str() == "new"
+                && let [slice] = &args[..]
+                && let ExprKind::MethodCall(view) = &utils::ast::unwrap_paren(slice).kind
+                && view.seg.ident.as_str() == "as_slice"
+                && view.args.is_empty()
+            {
+                view
+            } else {
+                return None;
+            };
             base = utils::ast::unwrap_paren(&view.receiver);
             offset = Some(index);
         }
@@ -703,11 +755,11 @@ impl ArrayPtr<'_, '_> {
                 _ => break,
             }
         }
-        let pos = offset.map_or_else(
-            || "0usize".to_owned(),
-            |i| format!("({}) as usize", pprust::expr_to_string(i)),
-        );
-        Some((base, pos))
+        Some(CopyRange {
+            base,
+            offset,
+            relative,
+        })
     }
 
     fn same_array(&self, other: &Self) -> bool {
