@@ -25,6 +25,7 @@ mod fields;
 mod files;
 mod resolver;
 mod socket;
+mod termios;
 #[cfg(test)]
 mod tests;
 mod unix;
@@ -48,6 +49,8 @@ pub(crate) fn rewrite(
         file_records: FxHashSet::default(),
         transfers: FxHashMap::default(),
         socket_returns: FxHashSet::default(),
+        global_streams: FxHashSet::default(),
+        global_accesses: FxHashMap::default(),
         stream_params: FxHashMap::default(),
         unused_socket_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
@@ -68,6 +71,7 @@ pub(crate) fn rewrite(
     let calls = calls.calls;
     visitor.collect_sockets(&calls.args);
     visitor.collect_files(&calls);
+    visitor.collect_termios(&calls);
 
     visitor.visit_crate(krate);
     if !visitor.bytemuck_derives.is_empty() {
@@ -101,6 +105,8 @@ struct TransformVisitor<'tcx> {
     file_records: FxHashSet<LocalDefId>,
     transfers: FxHashMap<HirId, Expr>,
     socket_returns: FxHashSet<LocalDefId>,
+    global_streams: FxHashSet<LocalDefId>,
+    global_accesses: FxHashMap<HirId, socket::GlobalAccess>,
     stream_params: FxHashMap<LocalDefId, bool>,
     unused_socket_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
@@ -172,6 +178,20 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             return;
         }
+        if let ItemKind::Static(s) = &item.kind
+            && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
+            && self.global_streams.contains(did)
+        {
+            let name = s.ident;
+            let vis = pprust::vis_to_string(&item.vis);
+            *item = utils::item!(
+                "::std::thread_local! {{
+                {vis} static {name}: ::std::cell::RefCell<Option<::std::net::TcpStream>> =
+                    const {{ ::std::cell::RefCell::new(None) }};
+            }}"
+            );
+            return;
+        }
         if let ItemKind::Fn(f) = &mut item.kind
             && f.body.is_some()
             && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
@@ -222,6 +242,12 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         mut_visit::walk_expr(self, expr);
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(access) = self.global_accesses.remove(id)
+        {
+            access.rewrite(expr);
+            return;
+        }
         if self.rewrite_socket_call(expr) {
             return;
         }
@@ -367,10 +393,10 @@ fn error_test(e: &hir::Expr<'_>, value: HirId) -> Option<bool> {
     if lhs.hir_id != value {
         return None;
     }
-    if matches!(op.node, hir::BinOpKind::Lt)
+    if matches!(op.node, hir::BinOpKind::Lt | hir::BinOpKind::Ge)
         && matches!(rhs.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
     {
-        return Some(true);
+        return Some(op.node == hir::BinOpKind::Lt);
     }
     if !negative_one(rhs) {
         return None;

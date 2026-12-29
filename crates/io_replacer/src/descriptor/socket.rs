@@ -6,10 +6,83 @@ use super::*;
 struct SocketEdits {
     bindings: Vec<HirId>,
     returns: FxHashSet<LocalDefId>,
+    global_streams: FxHashSet<LocalDefId>,
+    global_accesses: FxHashMap<HirId, GlobalAccess>,
     stream_params: FxHashMap<LocalDefId, bool>,
     stream_calls: FxHashSet<HirId>,
     unused_stores: Vec<HirId>,
     replacements: Vec<(HirId, Expr)>,
+}
+
+pub(super) enum GlobalAccess {
+    Store,
+    Test(bool),
+    Borrow,
+    Close,
+}
+
+impl GlobalAccess {
+    pub(super) fn rewrite(&self, e: &mut Expr) {
+        *e = match (self, &mut e.kind) {
+            (Self::Store, ExprKind::Assign(dst, src, _)) => expr!(
+                "{}.set(({}).map(::std::net::TcpStream::from))",
+                pprust::expr_to_string(dst),
+                pprust::expr_to_string(src)
+            ),
+            (Self::Test(failed), ExprKind::Binary(_, socket, _)) => {
+                // Native exit callbacks may run after thread-local destructors.
+                let negate = if *failed { "!" } else { "" };
+                expr!(
+                    "{negate}{}.try_with(|stream| stream.try_borrow().is_ok_and(|s| s.is_some())).unwrap_or(false)",
+                    pprust::expr_to_string(socket)
+                )
+            }
+            (Self::Borrow, ExprKind::Call(_, args)) => {
+                let socket = pprust::expr_to_string(&args[0]);
+                args[0] = P(expr!("___stream.as_ref().unwrap()"));
+                expr!(
+                    "{socket}.with_borrow(|___stream| {})",
+                    pprust::expr_to_string(e)
+                )
+            }
+            (Self::Close, ExprKind::Call(_, args)) => {
+                // An exit handler can interrupt a blocking read. Process exit
+                // closes the stream if it is still borrowed by that operation.
+                expr!(
+                    "{{ let _ = {}.try_with(|stream| {{
+                        if let Ok(mut stream) = stream.try_borrow_mut() {{ drop(stream.take()); }}
+                    }}); }}",
+                    pprust::expr_to_string(&args[0])
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+// A one-argument local wrapper can discard close's result on behalf of
+// both the failed connection attempt and the owner of the live stream.
+fn discarded_close(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
+    let hir::ExprKind::Call(callee, [_]) = call.kind else { return false };
+    if !matches!(tcx.parent_hir_node(call.hir_id), hir::Node::Stmt(stmt) if matches!(stmt.kind, hir::StmtKind::Semi(_)))
+    {
+        return false;
+    }
+    let is_close = |e| foreign_name(tcx, e).is_some_and(|s| s.as_str() == "close");
+    if is_close(call) {
+        return true;
+    }
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callee.kind else { return false };
+    let Res::Def(DefKind::Fn, def) = path.res else { return false };
+    let Some(id) = def.as_local().filter(|_| !tcx.is_foreign_item(def)) else { return false };
+    let body = tcx.hir_body_owned_by(id);
+    let [param] = body.params else { return false };
+    let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
+    let [stmt] = block.stmts else { return false };
+    let hir::StmtKind::Semi(e) = stmt.kind else { return false };
+    block.expr.is_none()
+        && is_close(e)
+        && matches!(e.kind, hir::ExprKind::Call(_, [arg]) if local_id(arg) == Some(param.pat.hir_id))
 }
 
 impl<'tcx> TransformVisitor<'tcx> {
@@ -46,6 +119,8 @@ impl<'tcx> TransformVisitor<'tcx> {
                 continue;
             }
             self.sockets.extend(edits.bindings);
+            self.global_streams.extend(edits.global_streams);
+            self.global_accesses.extend(edits.global_accesses);
             self.stream_params.extend(edits.stream_params);
             self.socket_returns.extend(edits.returns);
             self.unused_socket_stores.extend(edits.unused_stores);
@@ -127,7 +202,22 @@ impl<'tcx> TransformVisitor<'tcx> {
                     return None;
                 }
                 for call in direct_calls(tcx, did, Some(parent.hir_id))? {
-                    self.socket_uses(tcx.hir_expect_expr(call), calls, edits)?;
+                    if let Some(store) = parent_expr(tcx, call)
+                        && let hir::ExprKind::Assign(dst, _, _) = store.kind
+                        && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = dst.kind
+                        && matches!(path.res, Res::Def(DefKind::Static { .. }, _))
+                    {
+                        if !uses.iter().any(|&u| {
+                            parent_expr(tcx, u)
+                                .and_then(|e| foreign_name(tcx, e))
+                                .is_some_and(|s| s.as_str() == "connect")
+                        }) {
+                            return None;
+                        }
+                        self.global_stream(dst.hir_id, path.res, calls, edits)?;
+                    } else {
+                        self.socket_uses(tcx.hir_expect_expr(call), calls, edits)?;
+                    }
                 }
                 continue;
             }
@@ -143,6 +233,15 @@ impl<'tcx> TransformVisitor<'tcx> {
                 return None;
             }
             let call_id = parent.hir_id;
+            if discarded_close(tcx, parent) {
+                let close = if mode.1 == Mutability::Mut {
+                    expr!("drop({name}.take())")
+                } else {
+                    expr!("drop({name})")
+                };
+                edits.replacements.push((call_id, close));
+                continue;
+            }
             if foreign_name(tcx, source).is_some_and(|s| s.as_str() == "accept")
                 && foreign_name(tcx, parent).is_none()
             {
@@ -162,21 +261,8 @@ impl<'tcx> TransformVisitor<'tcx> {
             let [_, args @ ..] = *calls.get(&call_id)? else { return None };
             let socket = format!("{name}.as_ref().unwrap()");
             let operation = match (foreign_name(tcx, parent)?.as_str(), args) {
-                ("close", []) => {
-                    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call_id) else { return None };
-                    if !matches!(stmt.kind, hir::StmtKind::Semi(_)) {
-                        return None;
-                    }
-                    let close = if mode.1 == Mutability::Mut {
-                        expr!("drop({name}.take())")
-                    } else {
-                        expr!("drop({name})")
-                    };
-                    edits.replacements.push((call_id, close));
-                    continue;
-                }
                 ("accept", [addr, len]) => {
-                    self.discard_output(addr, edits)?;
+                    self.discard_output(self.socket_address(addr), edits)?;
                     self.discard_output(len, edits)?;
                     self.socket_uses(parent, calls, edits)?;
                     edits.replacements.push((
@@ -193,7 +279,17 @@ impl<'tcx> TransformVisitor<'tcx> {
                     None => self.bind_address(addr, len)?,
                 },
                 ("connect", [_, _]) => {
-                    format!("connect(&{})", self.socket_addresses.get(&call_id)?)
+                    let address = self.socket_addresses.get(&call_id)?;
+                    if let Some(e) = parent_expr(tcx, call_id)
+                        && matches!(e.kind, hir::ExprKind::Assign(_, rhs, _) if rhs.hir_id == call_id)
+                    {
+                        edits.replacements.push((
+                            call_id,
+                            expr!("{socket}.connect(&{address}).map_or(-1, |()| 0)"),
+                        ));
+                        continue;
+                    }
+                    format!("connect(&{address})")
                 }
                 ("getsockname", [addr, len]) => {
                     let (record, ty) = self.ipv4_record(addr, true)?;
@@ -253,6 +349,53 @@ impl<'tcx> TransformVisitor<'tcx> {
                 .replacements
                 .push((check.hir_id, expr!("{socket}.{operation}.{test}()")));
         }
+        Some(())
+    }
+
+    // Require one store and account for every read of the global before
+    // changing either the owner or any of the helpers that borrow it.
+    fn global_stream(
+        &mut self,
+        dst: HirId,
+        target: Res,
+        calls: &FxHashMap<HirId, &[P<Expr>]>,
+        edits: &mut SocketEdits,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let id = target.def_id().as_local()?;
+        if tcx.is_foreign_item(id.to_def_id())
+            || tcx.type_of(id).instantiate_identity() != tcx.types.i32
+        {
+            return None;
+        }
+        let init = tcx.hir_body_owned_by(id).value;
+        if !negative_one(init)
+            && !matches!(init.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.0 == 0))
+        {
+            return None;
+        }
+        for usage in utils::ir::path_uses(tcx, target) {
+            let parent = parent_expr(tcx, usage)?;
+            let access = if usage == dst {
+                GlobalAccess::Store
+            } else if let Some(failed) = error_test(parent, usage)
+                && matches!(parent.kind, hir::ExprKind::Binary(_, lhs, _) if lhs.hir_id == usage)
+            {
+                GlobalAccess::Test(failed)
+            } else if matches!(parent.kind, hir::ExprKind::Call(_, [arg, ..]) if arg.hir_id == usage)
+            {
+                if discarded_close(tcx, parent) {
+                    GlobalAccess::Close
+                } else {
+                    self.stream_call(parent, false, calls, edits)?;
+                    GlobalAccess::Borrow
+                }
+            } else {
+                return None;
+            };
+            edits.global_accesses.insert(parent.hir_id, access);
+        }
+        edits.global_streams.insert(id);
         Some(())
     }
 
@@ -472,7 +615,27 @@ impl<'tcx> TransformVisitor<'tcx> {
         Some(())
     }
 
+    // With GNU extensions, glibc accepts a transparent union constructed
+    // from the address pointer at the call site.
+    fn socket_address<'a>(&self, addr: &'a Expr) -> &'a Expr {
+        let addr = unwrap_paren(addr);
+        if let ExprKind::Struct(record) = &addr.kind
+            && let [field] = record.fields.as_slice()
+            && let Some(e) = self.ast_to_hir.get_expr(addr.id, self.tcx)
+            && let TyKind::Adt(adt, _) = self.tcx.typeck(e.hir_id.owner).expr_ty(e).kind()
+            && adt.is_union()
+            && let Some(value) = self
+                .ast_to_hir
+                .get_expr(unwrap_paren(&field.expr).id, self.tcx)
+            && self.tcx.typeck(e.hir_id.owner).expr_ty(value).is_raw_ptr()
+        {
+            return &field.expr;
+        }
+        addr
+    }
+
     fn ipv4_record(&self, addr: &Expr, write: bool) -> Option<(HirId, rustc_middle::ty::Ty<'tcx>)> {
+        let addr = self.socket_address(addr);
         let ExprKind::AddrOf(_, mutability, loc) = &unwrap_cast_and_paren(addr).kind else {
             return None;
         };

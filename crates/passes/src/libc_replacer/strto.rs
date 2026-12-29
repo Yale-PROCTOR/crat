@@ -1,6 +1,7 @@
 use rustc_ast::Expr;
 use rustc_ast_pretty::pprust;
 use rustc_hir::{self as hir, HirId};
+use rustc_middle::ty::{TyCtxt, TyKind};
 
 use super::{foreign_name, local_id, parent_expr};
 
@@ -39,6 +40,36 @@ fn step(expr: &hir::Expr<'_>, binding: HirId, tcx: rustc_middle::ty::TyCtxt<'_>)
     Some(format!("{} as usize", tcx.hir_name(local_id(n)?)))
 }
 
+// C can reuse the end pointer to walk an unrelated allocation. Require a
+// final transfer from an owned byte buffer and start a new mutable binding.
+fn owned_buffer(tcx: TyCtxt<'_>, rhs: &hir::Expr<'_>) -> Option<HirId> {
+    use hir::ExprKind as E;
+    let E::MethodCall(ptr, slice, [], _) = rhs.kind else { return None };
+    let E::MethodCall(unwrap, option, [fallback], _) = slice.kind else { return None };
+    let E::MethodCall(borrow, buffer, [], _) = option.kind else { return None };
+    let E::AddrOf(_, _, empty) = fallback.kind else { return None };
+    let owner = local_id(buffer)?;
+    let ty = tcx.typeck(owner.owner).node_type(owner);
+    let TyKind::Adt(adt, args) = ty.kind() else { return None };
+    if ptr.ident.as_str() != "as_mut_ptr"
+        || unwrap.ident.as_str() != "unwrap_or"
+        || borrow.ident.as_str() != "as_deref_mut"
+        || !matches!(empty.kind, E::Array([]))
+        || !utils::ir::is_option(adt.did(), tcx)
+        || !matches!(args.type_at(0).kind(), TyKind::Adt(box_def, contents)
+            if box_def.is_box() && contents.type_at(0).is_slice())
+        || utils::ir::path_uses(tcx, hir::def::Res::Local(owner)).last() != Some(&buffer.hir_id)
+    {
+        return None;
+    }
+    let assignment = tcx.parent_hir_id(rhs.hir_id);
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(assignment) else { return None };
+    let E::Block(body, _) = tcx.hir_body_owned_by(owner.owner.def_id).value.kind else {
+        return None;
+    };
+    (tcx.parent_hir_id(stmt.hir_id) == body.hir_id).then_some(owner)
+}
+
 impl super::TransformVisitor<'_> {
     // Keep a byte for simple end checks. A parser comparing positions or
     // consuming unit suffixes can instead walk strto's borrowed remainder.
@@ -63,8 +94,35 @@ impl super::TransformVisitor<'_> {
         let mut distances = Vec::new();
         let mut advances = Vec::new();
         let mut indexed_reads = Vec::new();
+        let mut buffer = None;
+        let mut stores = Vec::new();
+        let name = tcx.hir_name(binding);
         for &id in uses {
             let parent = parent_expr(tcx, id)?;
+            if buffer.is_some() {
+                match parent.kind {
+                    hir::ExprKind::Unary(hir::UnOp::Deref, _)
+                        if matches!(parent_expr(tcx, parent.hir_id)?.kind,
+                            hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == parent.hir_id) =>
+                    {
+                        stores.push((parent.hir_id, utils::expr!("{name}[0]")));
+                    }
+                    hir::ExprKind::Assign(lhs, rhs, _)
+                        if lhs.hir_id == id && step(rhs, binding, tcx).is_some() => {}
+                    hir::ExprKind::MethodCall(..)
+                        if matches!(parent_expr(tcx, parent.hir_id)?.kind,
+                            hir::ExprKind::Assign(lhs, _, _) if local_id(lhs) == Some(binding)) =>
+                    {
+                        let offset = step(parent, binding, tcx)?;
+                        stores.push((
+                            parent.hir_id,
+                            utils::expr!("{name}.get_mut({offset}..).unwrap_or_default()"),
+                        ));
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
             match parent.kind {
                 hir::ExprKind::AddrOf(_, hir::Mutability::Mut, _) => {
                     let call = parent_expr(tcx, parent.hir_id)?;
@@ -91,6 +149,9 @@ impl super::TransformVisitor<'_> {
                 }
                 hir::ExprKind::Assign(lhs, rhs, _)
                     if lhs.hir_id == id && step(rhs, binding, tcx).is_some() => {}
+                hir::ExprKind::Assign(lhs, rhs, _) if lhs.hir_id == id && !writes.is_empty() => {
+                    buffer = Some((parent.hir_id, owned_buffer(tcx, rhs)?));
+                }
                 hir::ExprKind::MethodCall(method, receiver, [base], _)
                     if method.ident.as_str() == "offset_from" && receiver.hir_id == id =>
                 {
@@ -133,7 +194,6 @@ impl super::TransformVisitor<'_> {
                 _ => return None,
             }
         }
-        let name = tcx.hir_name(binding);
         let (view, read) = if positions.is_empty()
             && distances.is_empty()
             && advances.is_empty()
@@ -145,22 +205,28 @@ impl super::TransformVisitor<'_> {
             (EndView::Byte, utils::expr!("{name}"))
         } else {
             let [(_, input)] = writes.as_slice() else { return None };
-            let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
-                return None;
-            };
-            let ty = tcx.typeck(binding.owner).expr_ty(receiver);
-            let base = local_id(receiver)?;
-            if method.ident.as_str() != "as_ptr"
-                || distances.iter().any(|&(_, other)| other != base)
+            let bytes = if let Some(view) = self.option_views.get(&input.hir_id)
+                && distances.is_empty()
             {
-                return None;
-            }
-            let input = tcx.hir_name(base);
-            let bytes = if ty.peel_refs().is_slice() {
-                input.to_string()
+                view.clone()
             } else {
-                let method = utils::ir::c_string_bytes_method(tcx, ty)?;
-                format!("{input}.{method}()")
+                let hir::ExprKind::MethodCall(method, receiver, [], _) = input.kind else {
+                    return None;
+                };
+                let ty = tcx.typeck(binding.owner).expr_ty(receiver);
+                let base = local_id(receiver)?;
+                if method.ident.as_str() != "as_ptr"
+                    || distances.iter().any(|&(_, other)| other != base)
+                {
+                    return None;
+                }
+                let input = tcx.hir_name(base);
+                if ty.peel_refs().is_slice() {
+                    input.to_string()
+                } else {
+                    let method = utils::ir::c_string_bytes_method(tcx, ty)?;
+                    format!("{input}.{method}()")
+                }
             };
             for (id, _) in distances {
                 self.replacements.insert(
@@ -189,6 +255,15 @@ impl super::TransformVisitor<'_> {
         };
         self.end_views
             .extend(writes.into_iter().map(|(id, _)| (id, view)));
+        if let Some((assignment, owner)) = buffer {
+            let owner = tcx.hir_name(owner);
+            // The C allocation remains resident after the last store. Keep its
+            // address opaque so an optimized build still touches the pages.
+            self.statement_replacements.insert(assignment, utils::stmt!(
+                "let mut {name} = ::std::hint::black_box(Box::leak({owner}.unwrap_or_default()));"
+            ));
+            self.replacements.extend(stores);
+        }
         for id in reads {
             self.replacements.insert(id, read.clone());
         }

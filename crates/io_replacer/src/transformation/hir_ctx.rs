@@ -198,6 +198,16 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 self.add_binding(loc, ident.span);
                 self.add_bound(loc, ident.span);
                 self.add_assignment(ident.span, body.value);
+                let ty = self
+                    .tcx
+                    .type_of(item.owner_id.def_id)
+                    .instantiate_identity();
+                if utils::file::is_file_ptr(ty, self.tcx)
+                    && (utils::hir::eval_to_int(body.value, self.tcx) == Some(0)
+                        || utils::hir::is_null_pointer(self.tcx, body.value))
+                {
+                    self.ctx.local_writer_uses.insert(ident.span);
+                }
             }
             hir::ItemKind::Fn { ident, .. } => {
                 let loc = HirLoc::Global(item.owner_id.def_id);

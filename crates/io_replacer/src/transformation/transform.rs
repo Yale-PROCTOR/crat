@@ -376,7 +376,7 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
             }
 
             ctx.is_non_local_assign |= non_local_assigns.contains(&hir_loc);
-            ctx.owns_writer = matches!(hir_loc, HirLoc::Local(_))
+            ctx.owns_writer = matches!(hir_loc, HirLoc::Local(_) | HirLoc::Global(_))
                 && !hir_loc_to_param.contains_key(&hir_loc)
                 && permissions.contains(Permission::Write)
                 && hir_ctx

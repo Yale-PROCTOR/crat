@@ -31,7 +31,7 @@ pub fn libc_call<'tcx>(
             );
         }
         // _1 is mutated
-        "sprintf" | "snprintf" | "vsnprintf" | "regcomp" => {
+        "sprintf" | "asprintf" | "snprintf" | "vsnprintf" | "regcomp" => {
             call_sprintf(
                 destination,
                 args,

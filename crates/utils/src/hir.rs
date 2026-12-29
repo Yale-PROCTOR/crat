@@ -97,6 +97,51 @@ pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
     matches!(e.kind, ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
 }
 
+pub struct LocalValue<'tcx> {
+    pub source: &'tcx Expr<'tcx>,
+    pub reads: Vec<HirId>,
+}
+
+// Group uses in HIR evaluation order. Only direct assignments in the
+// declaring block establish a new value. Callers check each read for escape.
+pub fn local_values<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: HirId,
+    uses: &[HirId],
+) -> Option<Vec<LocalValue<'tcx>>> {
+    let Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
+    let Node::Stmt(decl) = tcx.parent_hir_node(local.hir_id) else { return None };
+    if tcx
+        .typeck(id.owner)
+        .closure_min_captures
+        .items()
+        .any(|(_, vars)| vars.contains_key(&id))
+    {
+        return None;
+    }
+    let mut values = vec![];
+    let mut source = local.init?;
+    let mut reads = vec![];
+    for &path in uses {
+        if let Some(expr) = parent_expr(tcx, path)
+            && let ExprKind::Assign(lhs, rhs, _) = expr.kind
+            && lhs.hir_id == path
+        {
+            let Node::Stmt(stmt) = tcx.parent_hir_node(expr.hir_id) else { return None };
+            if tcx.parent_hir_id(stmt.hir_id) != tcx.parent_hir_id(decl.hir_id) {
+                return None;
+            }
+            values.push(LocalValue { source, reads });
+            source = rhs;
+            reads = vec![];
+        } else {
+            reads.push(path);
+        }
+    }
+    values.push(LocalValue { source, reads });
+    Some(values)
+}
+
 #[derive(Default)]
 pub struct Uses<'tcx> {
     pub locals: FxHashMap<HirId, Vec<HirId>>,

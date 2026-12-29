@@ -48,26 +48,47 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         Some(bytes)
     }
 
+    fn local_format(&self, local: &hir::Expr<'tcx>) -> Option<&'tcx hir::Expr<'tcx>> {
+        let tcx = self.tcx;
+        let id = super::local_id(local)?;
+        let mut source = None;
+        for value in utils::hir::local_values(tcx, id, self.uses.locals.get(&id)?)? {
+            for path in value.reads {
+                let expr = utils::hir::parent_expr(tcx, path)?;
+                if !matches!(expr.kind, hir::ExprKind::MethodCall(m, _, [], _) if m.ident.as_str() == "as_ptr")
+                {
+                    return None;
+                }
+                if path == local.hir_id {
+                    source = Some(value.source);
+                }
+            }
+        }
+        source
+    }
+
     fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
-        // Keep the original selection point and read the chosen slice at
-        // the call. Infer argument types only when every literal agrees.
+        // Use the assignment reaching this call to infer the argument types.
+        // Read the actual slice here so conditional selection happens only once.
         if let Some((receiver, _)) = utils::ir::array_of_as_ptr(fmt, &self.ast_to_hir, self.tcx)
             && let Some(local) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
-            && let Some(id) = super::local_id(local)
-            && self.uses.locals.get(&id)?.as_slice() == [local.hir_id]
-            && let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(id)
-            && let Some(init) = stmt.init
-            && let hir::ExprKind::If(_, a, Some(b)) = init.kind
+            && let Some(source) = self.local_format(local)
         {
-            let mut infer = |arm: &'tcx hir::Expr<'tcx>| {
-                let hir::ExprKind::Block(block, _) = arm.kind else { return None };
-                let lit = literal_format(self.tcx, block.expr?)?;
+            let mut infer = |expr: &'tcx hir::Expr<'tcx>| {
+                let lit = literal_format(self.tcx, expr)?;
                 self.typed_values(&lit[..lit.iter().position(|&b| b == 0)?], args, None)
             };
-            let values = infer(a)?;
-            if values != infer(b)? {
-                return None;
-            }
+            let values = if let hir::ExprKind::If(_, a, Some(b)) = source.kind {
+                let hir::ExprKind::Block(a, _) = a.kind else { return None };
+                let hir::ExprKind::Block(b, _) = b.kind else { return None };
+                let values = infer(a.expr?)?;
+                if values != infer(b.expr?)? {
+                    return None;
+                }
+                values
+            } else {
+                infer(source)?
+            };
             return Some((self.c_char_slice(fmt)?, values));
         }
         // Different literal messages may use the same sequence of conversions.
@@ -255,11 +276,22 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    pub(super) fn transform_gnu_error(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+    pub(super) fn transform_gnu_error(
+        &mut self,
+        owner: super::LocalDefId,
+        args: &[P<Expr>],
+    ) -> Option<Expr> {
         let [status, errnum, fmt, args @ ..] = args else { return None };
         let status = pprust::expr_to_string(status);
         let errnum = pprust::expr_to_string(errnum);
         let (fmt, values) = self.print_arguments(fmt, args)?;
+        let mut program = "___program.as_encoded_bytes()".to_owned();
+        if let Some(name) = self.error_names.get(&owner) {
+            program = format!(
+                "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice({name}))
+                    .map_or({program}, |s| s.to_bytes())"
+            );
+        }
         // GNU error takes an explicit error number and returns on status zero.
         // A string argument can borrow a temporary CString. Keep the argument
         // expressions alive until fprintf has consumed all of them.
@@ -272,7 +304,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                         let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
                         let ___program = ::std::env::args_os().next().unwrap_or_default();
                         let mut ___stderr = ::std::io::stderr().lock();
-                        let _ = ::std::io::Write::write_all(&mut ___stderr, ___program.as_encoded_bytes());
+                        let _ = ::std::io::Write::write_all(&mut ___stderr, {program});
                         let _ = ::std::io::Write::write_all(&mut ___stderr, b": ");
                         let _ = ::proctor_libc::fprintf(&mut ___stderr, {fmt}, &___args);
                         if ___errnum != 0 {{
@@ -346,6 +378,15 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             ("snprintf", [dst, size, fmt, args @ ..]) => (dst, Some(size), fmt, args),
             _ => return None,
         };
+        if let Some(size) = size
+            && self.ast_to_hir.is_null(size, self.tcx)
+            && self.ast_to_hir.is_null(dst, self.tcx)
+        {
+            let (fmt, values) = self.print_arguments(fmt, args)?;
+            return Some(expr!(
+                "::proctor_libc::fprintf(&mut ::std::io::sink(), {fmt}, &[{values}]).0"
+            ));
+        }
         let dst = self.c_byte_slice_mut(dst)?;
         let (fmt, values) = self.print_arguments(fmt, args)?;
         Some(Self::write_formatted(

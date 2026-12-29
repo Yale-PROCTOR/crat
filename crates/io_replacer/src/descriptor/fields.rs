@@ -73,9 +73,6 @@ pub(super) fn record<'tcx>(
     tcx: TyCtxt<'tcx>,
     field: &'tcx hir::FieldDef<'tcx>,
 ) -> Option<(&'tcx hir::Expr<'tcx>, Vec<HirId>)> {
-    if tcx.type_of(field.def_id).instantiate_identity() != tcx.types.i32 {
-        return None;
-    }
     let mut record = Record {
         tcx,
         field,

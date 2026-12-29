@@ -33,7 +33,7 @@ impl<'a> Visitor<'a> for Calls<'a> {
     }
 }
 
-fn direct_calls(tcx: TyCtxt<'_>, f: LocalDefId) -> Option<Vec<HirId>> {
+pub(super) fn direct_calls(tcx: TyCtxt<'_>, f: LocalDefId) -> Option<Vec<HirId>> {
     let uses = utils::ir::path_uses(tcx, Res::Def(DefKind::Fn, f.to_def_id()));
     if uses.is_empty() {
         return None;
@@ -85,7 +85,17 @@ fn copy_target(tcx: TyCtxt<'_>, call: HirId, assignments: &mut FxHashSet<HirId>)
     Some(target)
 }
 
-type CallArgs<'a> = FxHashMap<HirId, &'a [P<Expr>]>;
+pub(super) type CallArgs<'a> = FxHashMap<HirId, &'a [P<Expr>]>;
+
+pub(super) fn call_arguments<'a>(krate: &'a Crate, map: &utils::ir::AstToHir) -> CallArgs<'a> {
+    let mut calls = Calls::default();
+    calls.visit_crate(krate);
+    calls
+        .0
+        .into_iter()
+        .filter_map(|(id, args)| Some((*map.local_map.get(&id)?, args)))
+        .collect()
+}
 
 impl<'tcx> TransformVisitor<'tcx> {
     // A shared string borrow cannot coexist with a fixed mutable argument
@@ -139,13 +149,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         if roots.is_empty() {
             return;
         }
-        let mut calls = Calls::default();
-        calls.visit_crate(krate);
-        let arguments: CallArgs<'_> = calls
-            .0
-            .into_iter()
-            .filter_map(|(id, args)| Some((*self.ast_to_hir.local_map.get(&id)?, args)))
-            .collect();
+        let arguments = call_arguments(krate, &self.ast_to_hir);
         for root in roots {
             let old = self.bytemuck;
             if let Some(plan) = self.forwarders(root, &arguments, names) {

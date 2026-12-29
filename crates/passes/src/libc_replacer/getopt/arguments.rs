@@ -129,7 +129,7 @@ impl Sites<'_> {
             let end = scan_stmt.map_or(tcx.hir_body_owned_by(f).value.span.hi(), |s| {
                 tcx.hir_span(s).hi()
             });
-            let mut project = false;
+            let mut escapes = vec![];
             let mut reads = vec![];
             let mut forwarded = vec![];
             for id in path_uses(tcx, Res::Local(argv)) {
@@ -144,12 +144,35 @@ impl Sites<'_> {
                         if let Some((f, position)) = forwarded_slot(tcx, id, exports) {
                             forwarded.push((id, f, position));
                         } else if tcx.hir_span(id).lo() >= end {
-                            project = true;
+                            escapes.push(id);
                         } else {
                             return None;
                         }
                     }
                 }
+            }
+            let mut project = !escapes.is_empty();
+            if let [id] = escapes.as_slice()
+                && f != entry
+                && let Some(rest) = self.returned_slots(tcx, *id, caller, exports)
+            {
+                let slots = match kind {
+                    Argv::Cursor => {
+                        "crate::slice_cursor::SliceCursorMut<'___slots, &'___args [i8]>"
+                    }
+                    Argv::Slice => "&'___slots mut [&'___args [i8]]",
+                    _ => return None,
+                };
+                let fun = plan.function(f);
+                fun.returns_slots = true;
+                fun.argv = Some((1, slots.to_owned()));
+                for (consumer, edits) in rest.functions {
+                    plan.function(consumer).argv = edits.argv;
+                }
+                plan.edits.extend(rest.edits);
+                plan.views.extend(rest.views);
+                plan.locals.extend(rest.locals);
+                project = false;
             }
             if project {
                 // Existing code can consume or retain an entire array of raw
@@ -188,7 +211,7 @@ impl Sites<'_> {
             }
             for (id, callee, position) in forwarded {
                 if !project || tcx.hir_span(id).lo() < end {
-                    self.consumer(tcx, plan, callee, position)?;
+                    self.consumer(tcx, plan, callee, position, exports)?;
                 }
             }
             for read in reads {
@@ -235,12 +258,69 @@ impl Sites<'_> {
         scanner_args
     }
 
+    // The scanner returns a suffix of its caller's slots. Keep their lifetime
+    // distinct from the argument bytes stored by Getopt. Only commit if every
+    // downstream consumer can retain the nested slice.
+    fn returned_slots(
+        &self,
+        tcx: TyCtxt<'_>,
+        id: HirId,
+        caller: HirId,
+        exports: &[String],
+    ) -> Option<Plan> {
+        let mut plan = Plan::default();
+        let name = self.text(tcx.hir_expect_expr(id))?;
+        let first = parent_expr(tcx, id)?;
+        let E::MethodCall(m, _, [], _) = first.kind else { return None };
+        let add = parent_expr(tcx, first.hir_id)?;
+        let E::MethodCall(step, _, [index], _) = add.kind else { return None };
+        let index = self.view_text(index)?;
+        let (ret, view) = match (m.ident.as_str(), step.ident.as_str()) {
+            ("as_deref_mut", "offset_by") => {
+                let ptr = parent_expr(tcx, add.hir_id)?;
+                if !matches!(ptr.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "as_mut_ptr")
+                {
+                    return None;
+                }
+                (ptr, expr!("{name}.offset_by({index}).into_slice_mut()"))
+            }
+            ("as_mut_ptr", "add" | "offset") => (add, expr!("&{name}[({index}) as usize..]")),
+            _ => return None,
+        };
+        if !matches!(parent_expr(tcx, ret.hir_id)?.kind, E::Ret(_)) {
+            return None;
+        }
+        let write = parent_expr(tcx, caller)?;
+        let E::Assign(dst, _, _) = write.kind else { return None };
+        let slot = local_id(dst)?;
+        let hir::Node::LetStmt(decl) = tcx.parent_hir_node(slot) else { return None };
+        if !unix::is_null_pointer(tcx, peel(decl.init?)) {
+            return None;
+        }
+        plan.edits.insert(ret.hir_id, view);
+        plan.argument_slice(decl.hir_id);
+        let mut uses = path_uses(tcx, Res::Local(slot))
+            .into_iter()
+            .filter(|u| *u != dst.hir_id);
+        while let Some(test) = uses.next() {
+            let (guard, ptr) = self.raw_view(tcx, test)?;
+            if uses.next()? != ptr {
+                return None;
+            }
+            plan.edits.insert(guard, expr!("{}", tcx.hir_name(slot)));
+            let (f, pos) = argument_receiver(tcx, guard, exports)?;
+            self.consumer(tcx, &mut plan, f, pos, exports)?;
+        }
+        Some(plan)
+    }
+
     fn consumer(
         &self,
         tcx: TyCtxt<'_>,
         plan: &mut Plan,
         f: LocalDefId,
         position: usize,
+        exports: &[String],
     ) -> Option<()> {
         let root = binding(tcx.hir_body_owned_by(f).params.get(position)?)?;
         let ty = match argv_type(tcx, root)? {
@@ -249,8 +329,35 @@ impl Sites<'_> {
             Argv::Reader => "crate::slice_cursor::SliceCursor<'_, &[i8]>",
             _ => return None,
         };
-        plan.function(f).argv = Some((position, ty.to_owned()));
-        for id in path_uses(tcx, Res::Local(root)) {
+        if plan
+            .function(f)
+            .argv
+            .replace((position, ty.to_owned()))
+            .is_some()
+        {
+            return None;
+        }
+        self.consumer_uses(tcx, plan, root, None, exports)
+    }
+
+    fn consumer_uses(
+        &self,
+        tcx: TyCtxt<'_>,
+        plan: &mut Plan,
+        root: HirId,
+        binding: Option<HirId>,
+        exports: &[String],
+    ) -> Option<()> {
+        // Include captures inside closures, such as a borrowed socket operation.
+        for id in self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| local_id(tcx.hir_expect_expr(id)) == Some(root))
+        {
+            if Some(id) == binding {
+                continue;
+            }
             let use_ = parent_expr(tcx, id)?;
             match use_.kind {
                 E::Assign(dst, rhs, _) if dst.hir_id == id => {
@@ -259,8 +366,31 @@ impl Sites<'_> {
                         return None;
                     }
                 }
+                E::Assign(dst, _, _) => {
+                    let alias = local_id(dst)?;
+                    let hir::Node::LetStmt(decl) = tcx.parent_hir_node(alias) else { return None };
+                    if argv_type(tcx, alias)? != Argv::Shared
+                        || !matches!(decl.init?.kind, E::AddrOf(_, _, a) if matches!(a.kind, E::Array([])))
+                        || !plan.argument_slice(decl.hir_id)
+                    {
+                        return None;
+                    }
+                    self.consumer_uses(tcx, plan, alias, Some(dst.hir_id), exports)?;
+                }
+                E::Call(..) => {
+                    let (f, pos) = argument_receiver(tcx, id, exports)?;
+                    self.consumer(tcx, plan, f, pos, exports)?;
+                }
+                E::MethodCall(m, _, [], _) if m.ident.as_str() == "as_ptr" => {
+                    let (f, _) = argument_receiver(tcx, use_.hir_id, exports)?;
+                    if !crate::libc_replacer::spawn::borrowed_spawn(tcx, f, exports) {
+                        return None;
+                    }
+                    plan.edits
+                        .insert(use_.hir_id, expr!("{}", tcx.hir_name(root)));
+                }
                 E::Index(..) => {
-                    if tcx.typeck(f).expr_ty(use_).is_slice()
+                    if tcx.typeck(root.owner).expr_ty(use_).is_slice()
                         && let Some(b) = parent_expr(tcx, use_.hir_id)
                         && let Some(a) = parent_expr(tcx, b.hir_id)
                         && matches!(a.kind, E::Assign(dst, _, _) if local_id(dst) == Some(root))
@@ -319,6 +449,29 @@ impl Sites<'_> {
         )
     }
 
+    pub(super) fn raw_view(&self, tcx: TyCtxt<'_>, id: HirId) -> Option<(HirId, HirId)> {
+        let usage = parent_expr(tcx, id)?;
+        let E::MethodCall(m, _, [], _) = usage.kind else { return None };
+        let condition = parent_expr(tcx, usage.hir_id)?;
+        let guard = parent_expr(tcx, condition.hir_id)?;
+        if m.ident.as_str() == "is_null"
+            && let E::DropTemps(_) = condition.kind
+            && let E::If(cond, yes, Some(no)) = guard.kind
+            && cond.hir_id == condition.hir_id
+            && empty_slice(yes)
+            && let E::Block(block, _) = no.kind
+            && block.stmts.is_empty()
+            && let E::Call(f, [ptr, len]) = block.expr?.kind
+            && errno::eval_to_int(len, tcx) == Some(2_000_000)
+            && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
+            && tcx.item_name(*def).as_str() == "from_raw_parts"
+            && self.text(ptr)? == self.text(tcx.hir_expect_expr(id))?
+        {
+            return Some((guard.hir_id, ptr.hir_id));
+        }
+        None
+    }
+
     fn read_view(
         &self,
         tcx: TyCtxt<'_>,
@@ -335,22 +488,8 @@ impl Sites<'_> {
         };
         let (target, replacement) = match usage.kind {
             E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null" => {
-                if let Some(condition) = parent_expr(tcx, usage.hir_id)
-                    && let E::DropTemps(_) = condition.kind
-                    && let Some(guard) = parent_expr(tcx, condition.hir_id)
-                    && let E::If(cond, yes, Some(no)) = guard.kind
-                    && cond.hir_id == condition.hir_id
-                    && empty_slice(yes)
-                    && let E::Block(block, _) = no.kind
-                    && block.stmts.is_empty()
-                    && let Some(other) = block.expr
-                    && let E::Call(f, [ptr, len]) = other.kind
-                    && errno::eval_to_int(len, tcx) == Some(2_000_000)
-                    && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
-                    && tcx.item_name(*def).as_str() == "from_raw_parts"
-                    && self.text(ptr)? == self.text(tcx.hir_expect_expr(id))?
-                {
-                    (guard.hir_id, expr!("{view}"))
+                if let Some((guard, _)) = self.raw_view(tcx, id) {
+                    (guard, expr!("{view}"))
                 } else {
                     (usage.hir_id, expr!("{empty}"))
                 }
@@ -433,14 +572,25 @@ fn forwarded_slot(tcx: TyCtxt<'_>, id: HirId, exports: &[String]) -> Option<(Loc
         E::MethodCall(m, _, [], _) if matches!(m.ident.as_str(), "as_slice" | "as_slice_mut") => {}
         _ => return None,
     }
-    let call = parent_expr(tcx, arg.hir_id)?;
+    argument_receiver(tcx, arg.hir_id, exports)
+}
+
+fn argument_receiver(
+    tcx: TyCtxt<'_>,
+    id: HirId,
+    exports: &[String],
+) -> Option<(LocalDefId, usize)> {
+    let call = parent_expr(tcx, id)?;
     let E::Call(callee, args) = call.kind else { return None };
     let Res::Def(DefKind::Fn, def) = path(callee)? else { return None };
     let f = def.as_local()?;
-    if only_caller(tcx, f)? != call.hir_id || crate::exposed(tcx, f, exports) {
+    if tcx.is_foreign_item(def)
+        || only_caller(tcx, f)? != call.hir_id
+        || crate::exposed(tcx, f, exports)
+    {
         return None;
     }
-    Some((f, args.iter().position(|a| a.hir_id == arg.hir_id)?))
+    Some((f, args.iter().position(|a| a.hir_id == id)?))
 }
 
 fn empty_slice(e: &hir::Expr<'_>) -> bool {

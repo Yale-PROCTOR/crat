@@ -650,10 +650,24 @@ fn main() {
                 if res.nix {
                     features.push("user");
                 }
+                if res.nix_process {
+                    features.push("process");
+                }
                 if res.nix_signal {
                     features.push("signal");
                 }
+                if res.nix_resource {
+                    features.push("resource");
+                }
                 publish_unix_dependencies(&dir, res.nix, &features, &res.rustix_features);
+                if res.regex {
+                    utils::dependency::ensure_crates_io_dependency(
+                        &dir.join("Cargo.toml"),
+                        "regex",
+                        "1",
+                    )
+                    .unwrap();
+                }
                 if res.fastrand {
                     utils::dependency::ensure_crates_io_dependency(
                         &dir.join("Cargo.toml"),
@@ -806,7 +820,12 @@ fn main() {
                 }
             }
             Pass::Static => {
-                let s = run_compiler_on_path(&file, static_replacer::replace_static).unwrap();
+                let (s, bytemuck) =
+                    run_compiler_on_path(&file, static_replacer::replace_static_with_dependencies)
+                        .unwrap();
+                if bytemuck && !utils::has_dependency(&dir, "bytemuck") {
+                    utils::add_dependency(&dir, "bytemuck", "1.24.0");
+                }
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Simpl => {

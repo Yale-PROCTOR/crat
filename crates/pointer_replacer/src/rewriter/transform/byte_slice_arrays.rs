@@ -377,18 +377,20 @@ impl ByteSliceArrays {
         &mut self,
         visitor: &TransformVisitor<'_, '_>,
         callee: LocalDefId,
+        index: usize,
     ) -> Option<()> {
         let tcx = visitor.tcx;
-        let param = callee_input_param_binding(tcx, callee, 1)?;
+        let param = callee_input_param_binding(tcx, callee, index)?;
         let sig = visitor.sig_decs.data.get(&callee)?;
         let ty::RawPtr(inner, _) = tcx.typeck(callee).node_type(param).kind() else { return None };
         let paths = path_uses(tcx, Res::Local(param));
         // A second caller may have only a raw pointer array available.
         if sig.signature_locked
+            || captured(tcx, param)
             || !matches!(inner.kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
             || (!paths.is_empty()
                 && !matches!(
-                    sig.input_decs[1],
+                    sig.input_decs[index],
                     Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
                 ))
             || path_uses(tcx, Res::Def(DefKind::Fn, callee.to_def_id())).len() != 1
@@ -398,11 +400,11 @@ impl ByteSliceArrays {
         }
         for path in paths {
             if let Some(call) = parent_expr(tcx, path)
-                && let hir::ExprKind::Call(_, [_, arg]) = call.kind
-                && arg.hir_id == path
+                && let hir::ExprKind::Call(_, args) = call.kind
+                && let Some(position) = args.iter().position(|arg| arg.hir_id == path)
                 && let Some(next) = hir_called_local_fn(tcx, call)
             {
-                self.record_parameter(visitor, next)?;
+                self.record_parameter(visitor, next, position)?;
                 self.reads.insert(path);
             } else {
                 self.record_use(visitor, param, path)?;
@@ -445,7 +447,7 @@ impl ByteSliceArrays {
                 return None;
             }
             let i = argument_index(tcx, read)?;
-            let j = element_index(byte)?;
+            let j = argument_index(tcx, byte)?;
             self.replacements
                 .insert(byte.hir_id, utils::expr!("{array}[{i}][{j}]"));
             return Some(());
@@ -639,7 +641,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return None;
         }
         let mut pending = ByteSliceArrays::default();
-        pending.record_parameter(self, callee)?;
+        pending.record_parameter(self, callee, 1)?;
         if !pending.executions.is_empty() {
             if !terminated {
                 return None;

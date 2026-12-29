@@ -19,7 +19,13 @@ use utils::{expr, item};
 
 use crate::return_escape;
 
+mod arrays;
+
 pub fn replace_static(tcx: TyCtxt<'_>) -> String {
+    replace_static_with_dependencies(tcx).0
+}
+
+pub fn replace_static_with_dependencies(tcx: TyCtxt<'_>) -> (String, bool) {
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -32,9 +38,14 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     }
     let returned_statics = return_escape::statics_returned_by_non_raw_address(tcx);
 
-    let mut visitor = HirVisitor { tcx, statics };
+    let mut visitor = HirVisitor {
+        tcx,
+        statics,
+        record_users: FxHashMap::default(),
+    };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
 
+    let mut arrays = arrays::Arrays::default();
     let mut immutables = FxHashSet::default();
     let mut cells = FxHashSet::default();
     let mut refcells = FxHashSet::default();
@@ -45,13 +56,22 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
         }
         let ty = tcx.type_of(def_id).instantiate_identity();
         let env = ty::TypingEnv::post_analysis(tcx, def_id);
-        if exprs.iter().all(|(_, mutated)| !*mutated) {
+        if arrays.collect(tcx, def_id, &exprs, &visitor.record_users) {
+            refcells.insert(def_id);
+        } else if exprs.iter().all(|(_, mutated)| !*mutated) {
             let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(env);
             if let Some(sync) = tcx.lang_items().sync_trait()
                 && type_known_to_meet_bound_modulo_regions(&infcx, param_env, ty, sync)
             {
                 immutables.insert(def_id);
             }
+        } else if exprs
+            .iter()
+            .any(|(e, _)| return_escape::borrow_stored_outside_statement(e, tcx))
+        {
+            // Only a mutable replacement would shorten a stored borrow
+            // to the lifetime of the thread-local access.
+            continue;
         } else if exprs.iter().all(|(e, _)| match e.kind {
             hir::ExprKind::AddrOf(..) | hir::ExprKind::MethodCall(..) => false,
             hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, _) => {
@@ -86,6 +106,7 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     }
 
     let mut visitor = AstVisitor {
+        arrays,
         startup: constant_startup(tcx, &cells),
         tcx,
         ast_to_hir,
@@ -97,7 +118,10 @@ pub fn replace_static(tcx: TyCtxt<'_>) -> String {
     };
     visitor.visit_crate(&mut krate);
 
-    pprust::crate_to_string_for_macros(&krate)
+    (
+        pprust::crate_to_string_for_macros(&krate),
+        visitor.arrays.bytemuck,
+    )
 }
 
 // C2Rust sometimes registers a constructor just to assign a scalar constant.
@@ -184,6 +208,7 @@ fn constant_scalar(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
 }
 
 struct AstVisitor<'tcx> {
+    arrays: arrays::Arrays,
     startup: Option<Startup>,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
@@ -252,6 +277,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
     fn visit_item(&mut self, item: &mut Item) {
         mut_visit::walk_item(self, item);
 
+        if let Some(&id) = self.ast_to_hir.global_map.get(&item.id) {
+            self.arrays.rewrite_item(id, item);
+        }
+
         if let ItemKind::Static(box static_item) = &mut item.kind
             && let Some(def_id) = self.ast_to_hir.global_map.get(&item.id)
         {
@@ -275,10 +304,15 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 let name = static_item.ident.name;
                 let ty = pprust::ty_to_string(&static_item.ty);
                 let init = pprust::expr_to_string(static_item.expr.as_ref().unwrap());
+                let qualifier = if self.arrays.owns(*def_id) {
+                    ""
+                } else {
+                    "const "
+                };
                 *item = item!(
                     "thread_local! {{
                         {visibility} static {name}: std::cell::{cell}<{ty}> =
-                            const {{ std::cell::{cell}::new({init}) }};
+                            {qualifier}{{ std::cell::{cell}::new({init}) }};
                     }}"
                 );
             }
@@ -303,7 +337,14 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                         *expr = expr!("{path}.get()");
                     } else if self.refcells.contains(&def_id) {
                         let parent = self.get_hir_parent(hir_expr.hir_id);
-                        let binding = self.borrow_static(def_id, expr, is_mut);
+                        let binding = if let Some(binding) =
+                            self.arrays.binding(def_id, hir_expr.hir_id)
+                        {
+                            binding
+                        } else {
+                            let mutable = is_mut || self.arrays.writes.contains(&hir_expr.hir_id);
+                            self.borrow_static(def_id, expr, mutable)
+                        };
                         if matches!(parent, hir::Node::Expr(e)
                             if matches!(e.kind, hir::ExprKind::Field(base, _) | hir::ExprKind::Index(base, ..)
                                 if base.hir_id == hir_expr.hir_id))
@@ -440,6 +481,8 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             }
             _ => {}
         }
+
+        self.arrays.rewrite(hir_expr.hir_id, expr);
 
         // A pending borrow from an earlier sibling must enclose both expressions.
         if had_previous_borrows || self.borrows.is_empty() {
@@ -702,6 +745,7 @@ fn find_context<'a, 'tcx>(
 struct HirVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     statics: FxHashMap<LocalDefId, Vec<(&'tcx hir::Expr<'tcx>, bool)>>,
+    record_users: FxHashMap<LocalDefId, FxHashSet<LocalDefId>>,
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
@@ -711,13 +755,24 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         self.tcx
     }
 
+    fn visit_path(&mut self, path: &hir::Path<'tcx>, id: HirId) {
+        if let Res::Def(DefKind::Struct, def) = path.res
+            && let Some(record) = def.as_local()
+        {
+            self.record_users
+                .entry(record)
+                .or_default()
+                .insert(id.owner.def_id);
+        }
+        intravisit::walk_path(self, path);
+    }
+
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         if let Some(def_id) = get_static_from_hir_expr(expr)
             && let Some(uses) = self.statics.get_mut(&def_id)
         {
             if !self.tcx.hir_is_inside_const_context(expr.hir_id)
                 && let Some(context) = find_context(expr, self.tcx)
-                && !return_escape::borrow_stored_outside_statement(context.0, self.tcx)
             {
                 uses.push(context);
             } else {
@@ -786,6 +841,21 @@ static mut X: u32 = 0;
 unsafe fn f() -> u32 { X }
 "#;
         run_test(code, &["static X"], &["static mut"]);
+    }
+
+    #[test]
+    fn stored_shared_borrow_keeps_a_read_only_static() {
+        let code = "static mut DATA: [i8; 2] = [1, 0];
+            unsafe fn read() -> i8 {
+                let bytes: &[i8] = &DATA;
+                bytes[0]
+            }";
+        run_test(code, &["static DATA:"], &["static mut", "thread_local!"]);
+        run_test(
+            &format!("{code} unsafe fn write() {{ DATA[0] = 2; }}"),
+            &["static mut DATA:"],
+            &["thread_local!"],
+        );
     }
 
     #[test]
@@ -972,6 +1042,171 @@ fn touch(_: &mut i32) {}
                 "#![feature(thread_local_internals)]",
                 "#![feature(as_array_of_cells)]",
             ],
+        );
+    }
+
+    #[test]
+    fn owns_indexed_heap_storage_and_borrows_read_only_suffixes() {
+        run_test(
+            r#"
+extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+    fn free(ptr: *mut u8);
+    fn memcmp(l: *const u8, r: *const u8, size: usize) -> i32;
+}
+static mut BYTES: *mut u8 = std::ptr::null_mut();
+unsafe fn update(i: usize) -> i32 {
+    BYTES = malloc(32);
+    if BYTES.is_null() { return -1; }
+    *BYTES.add(i) = *BYTES.offset(0);
+    let ordering = memcmp(BYTES.add(i), BYTES, 1);
+    free(BYTES);
+    ordering
+}
+unsafe fn scan(at: usize, n: usize) -> u8 {
+    let ptr = BYTES.add(at);
+    let bytes = std::slice::from_raw_parts(ptr, n);
+    *ptr.add(n - 1) ^ bytes[0]
+}
+"#,
+            &[
+                "RefCell<Box<[u8]>>",
+                "BYTES.with_borrow_mut(",
+                ".is_empty()",
+                "cast_slice",
+                "BYTES.with_borrow(",
+            ],
+            &[
+                "BYTES.add(",
+                "BYTES.offset(",
+                "from_raw_parts(",
+                "free(BYTES",
+            ],
+        );
+    }
+
+    #[test]
+    fn keep_aliases_that_reinterpret_the_array_or_move_before_their_start() {
+        for usage in [
+            "let p = WORDS as *const u8; *p.add(1)",
+            "let p = WORDS.add(1); *p.offset(-1) as u8",
+        ] {
+            run_test(
+                &format!(
+                    r#"
+extern "C" {{ fn malloc(size: usize) -> *mut u32; }}
+static mut WORDS: *mut u32 = std::ptr::null_mut();
+unsafe fn load() -> u8 {{
+    WORDS = malloc(16);
+    {usage}
+}}
+"#
+                ),
+                &["malloc(16)"],
+                &["Box<[u32]>"],
+            );
+        }
+    }
+
+    #[test]
+    fn stored_cursor_borrows_the_global_until_the_scan_finishes() {
+        run_test(
+            r#"
+mod slice_cursor {
+    pub struct SliceCursor<'a, T>(pub &'a [T]);
+    impl<'a, T> SliceCursor<'a, T> {
+        pub fn new(s: &'a [T]) -> Self { Self(s) }
+        pub unsafe fn from_raw_parts(p: *const T, n: usize) -> Self { Self(std::slice::from_raw_parts(p, n)) }
+    }
+}
+extern "C" { fn malloc(n: usize) -> *mut i8; }
+static mut DATA: *mut i8 = std::ptr::null_mut();
+unsafe fn init() { DATA = malloc(16); }
+unsafe fn scan(i: usize) -> i8 {
+    let mut pos = slice_cursor::SliceCursor::from_raw_parts(DATA, 2_000_000);
+    let first = pos.0[0];
+    pos = slice_cursor::SliceCursor::from_raw_parts(DATA.add(i), 2_000_000);
+    pos.0[0] ^ first
+}
+"#,
+            &[
+                "DATA.with_borrow(",
+                "SliceCursor::new(",
+                "let first = pos.0[0]",
+            ],
+            &["from_raw_parts(DATA", "pos = DATA.with_borrow("],
+        );
+    }
+
+    #[test]
+    fn global_byte_reads_borrow_files_and_keep_raw_descriptors() {
+        run_test(
+            r#"
+extern "C" {
+    fn malloc(n: usize) -> *mut i8;
+    fn read(fd: i32, dst: *mut i8, n: usize) -> isize;
+}
+static mut BUFFER: *mut i8 = std::ptr::null_mut();
+unsafe fn read_file(file: &std::fs::File, fd: i32) -> isize {
+    BUFFER = malloc(512);
+    *BUFFER = 0;
+    read(fd, BUFFER, 1);
+    read(std::os::fd::AsRawFd::as_raw_fd(file), BUFFER.offset(1), 511)
+}
+"#,
+            &["Read::read(", "cast_slice_mut(", "as isize", "read(fd,"],
+            &["as_raw_fd(file)", "BUFFER.offset("],
+        );
+    }
+
+    #[test]
+    fn resizes_a_single_global_record_field() {
+        run_test(
+            r#"
+struct Entry { offset: usize }
+impl Copy for Entry {}
+impl Clone for Entry { fn clone(&self) -> Entry { *self } }
+struct Table { rows: *mut Entry, len: usize }
+static mut TABLE: Table = (Table { rows: 0 as *mut Entry, len: 0 });
+extern "C" {
+    fn malloc(n: usize) -> *mut Entry;
+    fn realloc(p: *mut Entry, n: usize) -> *mut Entry;
+}
+unsafe fn append() {
+    TABLE.rows = malloc(64);
+    (*TABLE.rows.add(TABLE.len)).offset = 5;
+    TABLE.rows = realloc(TABLE.rows, 128);
+}
+"#,
+            &[
+                "rows: Box<[crate::Entry]>",
+                "TABLE.with_borrow_mut(",
+                ".resize(",
+                ".into_boxed_slice()",
+            ],
+            &[".rows.add(", "realloc(TABLE_ref"],
+        );
+    }
+
+    #[test]
+    fn leaves_escaped_pointers_and_shared_record_types_unchanged() {
+        run_test(
+            r#"
+extern "C" { fn malloc(n: usize) -> *mut i16; fn retain(p: *mut i16); }
+static mut BYTES: *mut i16 = 0 as *mut i16;
+struct Table { rows: *mut i16 }
+static mut TABLE: Table = Table { rows: 0 as *mut i16 };
+unsafe fn fill() {
+    BYTES = malloc(8);
+    *BYTES.offset(1) = 3;
+    retain(BYTES);
+    TABLE.rows = malloc(32);
+    *TABLE.rows.add(0) = 0;
+}
+fn unrelated() -> Table { Table { rows: std::ptr::null_mut() } }
+"#,
+            &["BYTES.get().offset(1)", "rows: *mut i16"],
+            &["Box<["],
         );
     }
 

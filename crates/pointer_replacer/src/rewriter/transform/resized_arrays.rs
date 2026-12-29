@@ -456,7 +456,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     returns.push(receiver);
                     continue;
                 }
-                let Some(view) = self.array_view(slot, id, kind) else {
+                // A conditional getter projects the field from both branches.
+                if views
+                    .iter()
+                    .any(|v: &array_views::View| v.method == id.owner.def_id)
+                {
+                    continue;
+                }
+                let Some(view) = self.array_view(slot, id, kind, exposed) else {
                     continue 'owner;
                 };
                 views.push(view);

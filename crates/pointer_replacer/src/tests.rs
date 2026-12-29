@@ -2409,6 +2409,33 @@ fn getenv_accepts_cast_byte_string_keys() {
 }
 
 #[test]
+fn getenv_default_and_option_share_a_read_only_string_view() {
+    let code = r#"
+extern "C" {
+    fn getenv(key: *const i8) -> *mut i8;
+    static mut optarg: *mut i8;
+}
+unsafe fn first(text: *const i8) -> i8 { *text.offset(0) }
+pub unsafe fn read(override_value: bool) -> i8 {
+    let mut value = getenv(b"KEY\0" as *const u8 as *const i8);
+    if value.is_null() { value = b"default\0" as *const u8 as *mut i8; }
+    if override_value { value = optarg; }
+    first(value)
+}
+"#;
+    run_test(
+        code,
+        &["value: &[i8]", "env::var_os", "value.is_empty()", "optarg"],
+        &["= getenv(", "CStr::from_ptr(value)"],
+    );
+    run_test(
+        &code.replace("first(value)", "*value = 42; first(value)"),
+        &["value: *mut i8", "*value = 42"],
+        &["env::var_os"],
+    );
+}
+
+#[test]
 fn getenv_does_not_return_a_pointer_to_a_local_copy() {
     run_test(
         r#"
@@ -2824,6 +2851,36 @@ fn argument_array_can_advance_and_read_flag_bytes() {
 }
 
 #[test]
+fn allocated_print_strings_and_spawn_paths_keep_their_full_extent() {
+    run_test(
+        r#"
+extern "C" {
+    fn asprintf(out: *mut *mut i8, fmt: *const i8, ...) -> i32;
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const (), attrs: *const (),
+        args: *const *mut i8, env: *const *mut i8) -> i32;
+}
+unsafe fn run(text: *const i8, path: *const i8) -> i32 {
+    let mut buf: *mut i8 = std::ptr::null_mut();
+    asprintf(&raw mut buf, b"%s\0" as *const u8 as *const i8, text);
+    let mut pid = 0;
+    let entries = [buf, std::ptr::null_mut()];
+    let env = entries.as_ptr();
+    posix_spawn(&raw mut pid, path, std::ptr::null(), std::ptr::null(),
+        std::ptr::null(), env)
+}
+"#,
+        &[
+            "text: &[i8]",
+            "path: &[i8]",
+            "env: &[*mut i8]",
+            "(text).as_ptr()",
+            "(path).as_ptr()",
+        ],
+        &[".first()"],
+    );
+}
+
+#[test]
 fn sprintf_keeps_the_entire_selected_format() {
     run_test(
         r#"
@@ -3115,6 +3172,30 @@ unsafe fn read_args(count: i32, argv: *mut *const i8) -> i32 {
     );
     let more = code + "pub unsafe fn other(p: *mut *const i8) -> i32 { read_args(2, p) }";
     run_test(&more, &[".into_raw()"], &["&[&[i8]]"]);
+}
+
+#[test]
+fn argument_reader_accepts_forwarded_arrays_and_two_variable_indices() {
+    let code = argument_array_program("read_at(count - 1, 0, words)")
+        + r#"
+unsafe fn read_at(i: i32, j: i32, argv: *mut *mut i8) -> i32 {
+    *(*argv.offset(i as isize)).offset(j as isize) as i32
+}
+"#;
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "argv: &[&[i8]]",
+            "argv[i as usize][j as usize]",
+        ],
+        &[".into_raw()", "from_raw_parts"],
+    );
+    let writes = code.replace(
+        "    *(*argv",
+        "    *(*argv.offset(i as isize)).offset(j as isize) = 0;\n    *(*argv",
+    );
+    run_test(&writes, &[".into_raw()"], &["&[&[i8]]"]);
 }
 
 #[test]
@@ -5147,6 +5228,105 @@ fn resized_view_specializes_free_getter_calls_through_imports() {
             ".resize(",
         ],
         &["from_raw_parts", "dst: *mut u8"],
+    );
+}
+
+#[test]
+fn resized_view_folds_only_the_zero_offset_guard_and_hoists_available_length() {
+    let code = FREE_VIEW
+        .replace("start: usize", "start: usize, cap: usize")
+        .replace("start: 1", "start: 1, cap: 4")
+        .replace("0, (*p).start", "0, (*p).cap.wrapping_sub((*p).start)")
+        .replace(
+            "(*p).data.wrapping_add((*p).start)",
+            "if (*p).start == 0 { (*p).data } else { (*p).data.add((*p).start) }",
+        );
+    run_test(
+        &code,
+        &[
+            "data: Box<[u8]>",
+            "view_mut(",
+            "p.data[p.start..]",
+            "let __crat_len",
+            "cap.wrapping_sub",
+        ],
+        &["from_raw_parts", "if p.start"],
+    );
+    run_test(
+        &code.replace("calloc(4, 1) as *mut u8", "std::ptr::null_mut()"),
+        &[
+            "data: Option<Box<[u8]>>",
+            ".as_deref_mut().unwrap_or(&mut [])[p.start..]",
+        ],
+        &["from_raw_parts", "if p.start"],
+    );
+    run_test(
+        &code.replace("(*p).start == 0", "(*p).cap == 0"),
+        &["data: *mut u8"],
+        &["view_mut(", "data: Box<"],
+    );
+}
+
+#[test]
+fn resized_view_lends_a_nullable_suffix_until_each_last_write() {
+    let code = format!(
+        r#"{FREE_VIEW}
+unsafe fn spare(p: *mut Bytes, at: usize) -> *mut u8 {{
+    if at == usize::MAX {{ return std::ptr::null_mut(); }}
+    storage::resize(p, at + 8);
+    return tail(p).offset(at as isize);
+}}
+unsafe fn append(p: *mut Bytes, n: usize) {{
+    let mut out = spare(p, n);
+    if !out.is_null() {{ memset(out.cast(), 2, 4); }}
+    storage::fill(p);
+    out = spare(p, 0);
+    if !out.is_null() {{ *out = 5; }}
+}}
+"#
+    );
+    run_test(
+        &code,
+        &[
+            "data: Box<[u8]>",
+            "spare<'buffer>",
+            "-> &'buffer mut [u8]",
+            "out: &mut [u8]",
+            "out.is_empty()",
+        ],
+        &["from_raw_parts", "out: *mut u8"],
+    );
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("spare".to_owned());
+    run_test_with_config(
+        &code,
+        &config,
+        &["data: *mut u8"],
+        &["spare<'buffer>", "view_mut("],
+    );
+    for change in ["storage::fill(p);", "if n == 1 { out = spare(p, n); }"] {
+        run_test(
+            &code.replace("memset(out.cast()", &format!("{change} memset(out.cast()")),
+            &["data: *mut u8"],
+            &["spare<'buffer>", "view_mut("],
+        );
+    }
+}
+
+#[test]
+fn snprintf_preserves_the_whole_format_slice_across_reassignment() {
+    run_test(
+        r#"
+extern "C" { fn snprintf(dst: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+unsafe fn count(n: i32) -> i32 {
+    let mut fmt = b"%d\0" as *const u8 as *const i8;
+    let a = snprintf(std::ptr::null_mut(), 0, fmt, n);
+    fmt = b"%x\0" as *const u8 as *const i8;
+    a + snprintf(std::ptr::null_mut(), 0, fmt, n)
+}
+"#,
+        &["fmt: &[i8]", "fmt).as_ptr()"],
+        &[".first()"],
     );
 }
 
@@ -10655,6 +10835,34 @@ pub unsafe fn helper() -> i32 {
 }
 
 #[test]
+fn caller_keeps_an_array_owner_while_a_temporary_table_holds_its_address() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(size: usize) -> *mut core::ffi::c_void;
+    fn free(ptr: *mut core::ffi::c_void);
+}
+unsafe fn update(p: *mut i64, i: isize) {
+    let mut table: *mut *mut i8 = 0 as *mut *mut i8;
+    table = malloc(2 * core::mem::size_of::<*mut i8>()) as *mut *mut i8;
+    *table.offset(1) = p as *mut i8;
+    *p.offset(i) = 3;
+    **table.offset(1) = 2;
+    free(table as *mut core::ffi::c_void);
+}
+pub unsafe fn run(i: isize) {
+    let mut words: *mut i64 = 0 as *mut i64;
+    words = malloc(64) as *mut i64;
+    if !words.is_null() { update(words, i); }
+    free(words as *mut core::ffi::c_void);
+}
+"#,
+        &["Box<[i64]>", ".as_mut_ptr()", "drop("],
+        &["malloc(64)", "free(words", "Box::leak("],
+    );
+}
+
+#[test]
 fn test_rewriter_keeps_local_callee_pointer_global_store_raw_in_m10() {
     run_test(
         r#"
@@ -12968,6 +13176,52 @@ pub unsafe fn transmit(offset: isize) -> isize {
 "#,
         &["bytemuck::cast_slice::<_", ".as_slice()", ".offset_by("],
         &["from_raw_parts"],
+    );
+}
+
+#[test]
+fn record_cursor_byte_views_initialize_only_tail_padding() {
+    let code = r#"
+#[repr(C)]
+pub struct Record { pub size: u16, pub data: [u8; 3] }
+impl Clone for Record { fn clone(&self) -> Self { *self } }
+impl Copy for Record {}
+type Alias = Record;
+unsafe extern "C" {
+    fn send(fd: i32, buf: *const core::ffi::c_void, len: usize, flags: i32) -> isize;
+    fn recv(fd: i32, buf: *mut core::ffi::c_void, len: usize, flags: i32) -> isize;
+}
+unsafe fn write(p: *mut Record, offset: isize) -> isize {
+    send(1, (p as *mut i8).offset(offset) as *const _, (*p).size as usize, 0)
+}
+unsafe fn read(p: *mut Record, offset: isize) -> isize {
+    (*p).size = 1;
+    recv(1, (p as *mut i8).offset(offset) as *mut _, 1, 0)
+}
+pub unsafe fn exchange(offset: isize) -> isize {
+    let mut p = Alias { size: 1, data: [0; 3] };
+    read(&mut p, offset) + write(&mut p, offset)
+}
+"#;
+    run_test(
+        code,
+        &[
+            "__crat_padding: [u8; 1]",
+            "__crat_padding: [0; 1]",
+            "bytemuck::Pod",
+            "cast_slice_mut::<_",
+            "cast_slice::<_",
+            ".offset_by(",
+        ],
+        &["from_raw_parts"],
+    );
+    run_test(
+        &code.replace(
+            "pub size: u16, pub data: [u8; 3]",
+            "pub data: [u8; 3], pub size: u16",
+        ),
+        &["from_raw_parts"],
+        &["__crat_padding", "bytemuck::Pod"],
     );
 }
 

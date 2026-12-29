@@ -79,13 +79,24 @@ fn pipe_call(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
         return None;
     }
     let call = parent_expr(tcx, parent.hir_id)?;
-    (foreign_name(tcx, call)?.as_str() == "pipe").then_some(call.hir_id)
+    matches!(foreign_name(tcx, call)?.as_str(), "pipe" | "pipe2").then_some(call.hir_id)
 }
 
 fn pipe_index(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<i32> {
     let E::Index(_, idx, _) = e.kind else { return None };
     let index = utils::hir::eval_to_int(idx, tcx)?;
     matches!(index, 0 | 1).then_some(index)
+}
+
+// The error path may skip an earlier close. When that close immediately
+// invalidates its local, the final cleanup can still inspect the owner.
+fn invalidated_after_close(tcx: TyCtxt<'_>, call: HirId, place: HirId) -> bool {
+    let Some(binding) = local_id(tcx.hir_expect_expr(place)) else { return false };
+    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call) else { return false };
+    let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return false };
+    let mut stmts = block.stmts.iter().skip_while(|s| s.hir_id != stmt.hir_id);
+    let Some(hir::StmtKind::Semi(next)) = stmts.nth(1).map(|s| s.kind) else { return false };
+    matches!(next.kind, E::Assign(lhs, rhs, _) if local_id(lhs) == Some(binding) && negative_one(rhs))
 }
 
 impl TransformVisitor<'_> {
@@ -110,7 +121,7 @@ impl TransformVisitor<'_> {
                         _ => None,
                     }
                 }
-                "pipe" => {
+                "pipe" | "pipe2" => {
                     let E::MethodCall(_, base, [], _) = first.kind else { continue };
                     local_id(base)
                 }
@@ -157,6 +168,9 @@ impl TransformVisitor<'_> {
                 continue;
             }
             if let hir::Node::Field(field) = tcx.hir_node(binding) {
+                if tcx.type_of(field.def_id).instantiate_identity() != tcx.types.i32 {
+                    return None;
+                }
                 let (init, uses) = fields::record(tcx, field)?;
                 let kind = self.owner(Some(init), &uses, calls, plan)?;
                 plan.handles.insert(binding, kind);
@@ -247,7 +261,17 @@ impl TransformVisitor<'_> {
             && let Some(id) = uses.iter().find_map(|&id| pipe_call(tcx, id))
         {
             let name = tcx.hir_name(binding);
-            calls.args.get(&id)?;
+            let pipe = match *calls.args.get(&id)? {
+                [_] => "pipe()".to_owned(),
+                [_, flags] => {
+                    self.nix_fs = true;
+                    format!(
+                        "pipe2(::nix::fcntl::OFlag::from_bits_retain({}))",
+                        pprust::expr_to_string(flags)
+                    )
+                }
+                _ => return None,
+            };
             if let Some(init) = stmt.init {
                 if !matches!(init.kind, E::Repeat(..) | E::Array(_)) {
                     return None;
@@ -257,7 +281,7 @@ impl TransformVisitor<'_> {
             plan.edits.insert(
                 id,
                 expr!(
-                    "match ::nix::unistd::pipe() {{
+                    "match ::nix::unistd::{pipe} {{
                 Ok((r,w)) => {{ {name}=[Some(r),Some(w)]; 0i32 }},
                 Err(_) => -1i32
             }}"
@@ -461,6 +485,18 @@ impl TransformVisitor<'_> {
             plan.pending.push(param.pat.hir_id);
             return Some(());
         };
+        if matches!(
+            (op.as_str(), index),
+            (
+                "posix_spawn_file_actions_adddup2" | "posix_spawn_file_actions_addclose",
+                1
+            ) | ("tcgetattr" | "tcsetattr", 0)
+        ) {
+            let view = kind.borrow(&name);
+            plan.edits
+                .insert(value, expr!("::std::os::fd::AsRawFd::as_raw_fd(&({view}))"));
+            return Some(());
+        }
         if index != 0 {
             return None;
         }
@@ -470,14 +506,6 @@ impl TransformVisitor<'_> {
             name.clone()
         };
         let replacement = match op.as_str() {
-            // These operations borrow the descriptor while reading or
-            // writing an ABI-specific termios record.
-            "tcgetattr" | "tcsetattr" => {
-                let view = kind.borrow(&name);
-                plan.edits
-                    .insert(value, expr!("::std::os::fd::AsRawFd::as_raw_fd(&({view}))"));
-                return Some(());
-            }
             "fdopen"
                 if matches!(kind, Handle::File) && last && calls.transfers.contains(&call_id) =>
             {
@@ -485,7 +513,10 @@ impl TransformVisitor<'_> {
                 return Some(());
             }
             "close"
-                if !matches!(kind, Handle::Borrow) && (last || matches!(kind, Handle::Pair)) =>
+                if !matches!(kind, Handle::Borrow)
+                    && (last
+                        || matches!(kind, Handle::Pair)
+                        || (mutable && invalidated_after_close(tcx, call_id, id))) =>
             {
                 if !matches!(kind, Handle::Mixed(_))
                     && matches!(tcx.parent_hir_node(call_id),hir::Node::Stmt(stmt) if matches!(stmt.kind,hir::StmtKind::Semi(_)))
@@ -514,6 +545,26 @@ impl TransformVisitor<'_> {
                 let operation = if name_op == "isatty" && rest.is_empty() {
                     self.nix_fs = true;
                     expr!("::nix::unistd::isatty({file}).unwrap_or(false) as i32")
+                } else if name_op == "read"
+                    && matches!(kind, Handle::File)
+                    && let E::Path(hir::QPath::Resolved(_, path)) = f.kind
+                    && path.segments.len() == 1
+                    && path.segments[0].ident.as_str() == "read"
+                    && let [buf, count] = rest
+                    && let Some(dst) = self
+                        .ast_to_hir
+                        .get_expr(utils::ast::unwrap_cast_and_paren(buf).id, tcx)
+                    && let E::Path(hir::QPath::Resolved(_, dst_path)) = dst.kind
+                    && let Res::Def(DefKind::Static { .. }, _) = dst_path.res
+                    && tcx.typeck(dst.hir_id.owner).expr_ty(dst).is_raw_ptr()
+                {
+                    // This may be uninitialized storage. Keep the raw read until
+                    // the static pass can establish an initialized slice owner.
+                    expr!(
+                        "read(::std::os::fd::AsRawFd::as_raw_fd({name}.as_ref().unwrap()), {}, {})",
+                        pprust::expr_to_string(buf),
+                        pprust::expr_to_string(count)
+                    )
                 } else {
                     self.descriptor_operation(&file, name_op, rest, ty, false)?
                 };

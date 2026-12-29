@@ -158,6 +158,7 @@ struct BorrowedRawParamInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalRawParamSummary {
     BorrowOnly,
+    TemporaryTable,
     ReturnedToOwningOutput,
     ReturnedToBorrowedOutput,
     Freed,
@@ -855,6 +856,18 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             let typeck = self.tcx.typeck(hir_id.owner);
             let lhs_ty = typeck.node_type(hir_id);
             let (lhs_inner_ty, lhs_mutability) = unwrap_ptr_from_mir_ty(lhs_ty).unwrap();
+            if env_key.is_some()
+                && lhs_inner_ty == self.tcx.types.i8
+                && matches!(lhs_kind, PtrKind::Raw(_) | PtrKind::Slice(true))
+                && self.read_only_environment_string(hir_id)
+            {
+                lhs_kind = PtrKind::Slice(false);
+                self.set_ownership_binding(
+                    hir_id,
+                    lhs_kind,
+                    DecisionReason::ArrayBorrowPromotedShared,
+                );
+            }
             if matches!(lhs_kind, PtrKind::Ref(false) | PtrKind::OptRef(false))
                 && let Some(init) = let_stmt.init
                 && let Some(endpoint) = self.comparison_endpoint(hir_id, init)
@@ -4371,7 +4384,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
         let PtrKind::Raw(m) = output_kind else {
             self.transform_rhs(rhs, hir_rhs, output_kind);
-            if matches!(output_kind, PtrKind::Ref(_) | PtrKind::OptRef(_)) {
+            if matches!(output_kind, PtrKind::Ref(_) | PtrKind::OptRef(_))
+                || self
+                    .array_views
+                    .returned
+                    .contains_key(&hir_rhs.hir_id.owner.def_id)
+            {
                 use_moving_opt_ref_unwraps_for_return(rhs);
             }
             return;
@@ -4758,6 +4776,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         }
         let (index, kind) = match sig.output_dec? {
             PtrKind::Raw(false) => (self.field_slice_source(did)?, PtrKind::Slice(false)),
+            PtrKind::Raw(true) if self.array_views.returned.contains_key(&did) => {
+                (self.array_views.returned[&did], PtrKind::Slice(true))
+            }
             PtrKind::Raw(true) | PtrKind::OptRef(true) => {
                 (self.nullable_field_source(did)?, PtrKind::OptRef(true))
             }
@@ -5229,6 +5250,28 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 None,
             );
         }
+    }
+
+    // A mutable pointer can select between an environment string, a literal
+    // default and an option argument without ever writing through the pointer.
+    fn read_only_environment_string(&self, id: HirId) -> bool {
+        path_uses(self.tcx, Res::Local(id)).into_iter().all(|path| {
+            let Some(parent) = parent_expr(self.tcx, path) else { return false };
+            match parent.kind {
+                hir::ExprKind::Assign(lhs, rhs, _) if lhs.hir_id == path => {
+                    match hir_unwrap_casts(rhs).kind {
+                        hir::ExprKind::Lit(lit) => matches!(lit.node, LitKind::ByteStr(..)),
+                        hir::ExprKind::Path(hir::QPath::Resolved(_, p)) =>
+                            matches!(p.res, Res::Def(DefKind::Static { .. }, def)
+                                if self.tcx.is_foreign_item(def) && self.tcx.item_name(def).as_str() == "optarg"),
+                        _ => false,
+                    }
+                }
+                hir::ExprKind::MethodCall(seg, _, [], _) => seg.ident.as_str() == "is_null",
+                hir::ExprKind::Call(..) => self.shared_call_arg(path),
+                _ => false,
+            }
+        })
     }
 
     // A C search result used only for null tests and byte distances needs
@@ -9403,15 +9446,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         };
         if !need_cast {
             e.clone()
-        } else if !m
-            && !utils::ast::has_side_effects(e)
-            && ((lhs_inner_ty.is_numeric() && rhs_inner_ty.is_numeric())
+        } else if !utils::ast::has_side_effects(e)
+            && ((!m && lhs_inner_ty.is_numeric() && rhs_inner_ty.is_numeric())
                 || (ty_is_byte_sized_raw_inner(lhs_inner_ty)
-                    && self.try_require_bytemuck_slice_cast(rhs_inner_ty, lhs_inner_ty, false)))
+                    && (!m || matches!(rhs_inner_ty.kind(), ty::Adt(adt, _) if adt.is_struct()))
+                    && (self.try_require_bytemuck_slice_cast(rhs_inner_ty, lhs_inner_ty, m)
+                        || self.bytemuck_derives.borrow_mut().require_padded_record(
+                            &mut self.bytemuck_classifier.borrow_mut(),
+                            rhs_inner_ty,
+                        ))))
         {
             self.bytemuck.set(true);
+            let suffix = if m { "_mut" } else { "" };
             utils::expr!(
-                "{}::new(bytemuck::cast_slice::<_, {}>(({}).as_slice()))",
+                "{}::new(bytemuck::cast_slice{suffix}::<_, {}>(({}).as_slice{suffix}()))",
                 cursor_ty,
                 mir_ty_to_string(lhs_inner_ty, self.tcx),
                 pprust::expr_to_string(e),
@@ -12574,14 +12622,61 @@ fn is_borrow_like_decision(kind: PtrKind) -> bool {
     )
 }
 
+fn last_use_free<'tcx>(tcx: TyCtxt<'tcx>, paths: &[HirId]) -> Option<&'tcx hir::Expr<'tcx>> {
+    let mut parent = parent_expr(tcx, *paths.last()?)?;
+    while matches!(parent.kind, hir::ExprKind::Cast(..)) {
+        parent = parent_expr(tcx, parent.hir_id)?;
+    }
+    hir_call_matches_foreign_name(tcx, parent, "free").then_some(parent)
+}
+
+// A temporary pointer table can hold a borrowed address during a call. Require
+// separate cleanup of the table here and of its backing buffer in the caller.
+fn temporary_table_store(tcx: TyCtxt<'_>, lhs: &hir::Expr<'_>) -> bool {
+    let hir::ExprKind::Unary(hir::UnOp::Deref, addr) = lhs.kind else { return false };
+    let hir::ExprKind::MethodCall(method, table, [_], _) = addr.kind else { return false };
+    if !matches!(method.ident.as_str(), "offset" | "add")
+        || !tcx.typeck(lhs.hir_id.owner).expr_ty(lhs).is_raw_ptr()
+    {
+        return false;
+    }
+    let Some(id) = hir_unwrapped_local_id(table) else { return false };
+    let uses = path_uses(tcx, Res::Local(id));
+    if last_use_free(tcx, &uses).is_none() {
+        return false;
+    }
+    let mut assignments = uses.iter().filter_map(|&path| {
+        let expr = parent_expr(tcx, path)?;
+        let hir::ExprKind::Assign(dst, value, _) = expr.kind else { return None };
+        (dst.hir_id == path).then_some(value)
+    });
+    matches!(assignments.next(), Some(value) if value.span.hi() <= lhs.span.lo()
+        && hir_is_supported_boxed_slice_allocator_root(tcx, value))
+        && assignments.next().is_none()
+}
+
+fn caller_frees_buffer(tcx: TyCtxt<'_>, owner: HirId) -> bool {
+    let body = tcx.hir_body_owned_by(owner.owner.def_id);
+    let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
+    let Some(call) = last_use_free(tcx, &path_uses(tcx, Res::Local(owner))) else { return false };
+    // A free in a different branch may be an alternative to handing off ownership.
+    block
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, hir::StmtKind::Semi(expr) if expr.hir_id == call.hir_id))
+}
+
 fn local_callee_arg_preserves_owning_usage(
+    tcx: TyCtxt<'_>,
+    owner: HirId,
     sig_decs: &SigDecisions,
     local_raw_param_summaries: &FxHashMap<(LocalDefId, usize), LocalRawParamSummary>,
     callee: LocalDefId,
     arg_index: usize,
 ) -> bool {
     if let Some(summary) = local_raw_param_summaries.get(&(callee, arg_index)).copied() {
-        return summary.preserves_owning_call_boundary();
+        return summary.preserves_owning_call_boundary()
+            || summary == LocalRawParamSummary::TemporaryTable && caller_frees_buffer(tcx, owner);
     }
     sig_decs
         .data
@@ -15322,6 +15417,7 @@ fn collect_local_raw_param_summaries(
     struct ParamFacts {
         direct_free: bool,
         direct_escape: bool,
+        temporary_table: bool,
         returned_to_owning_output: bool,
         returned_to_borrowed_output: bool,
         deps: FxHashSet<(LocalDefId, usize)>,
@@ -15472,8 +15568,13 @@ fn collect_local_raw_param_summaries(
                         && let hir::ExprKind::Assign(lhs, _, _) = expr.kind
                         && !self.track_local_storage(lhs, &params)
                     {
+                        let temporary = temporary_table_store(self.tcx, lhs);
                         for param_index in params {
-                            self.mark_escape(param_index);
+                            if temporary {
+                                self.facts.entry(param_index).or_default().temporary_table = true;
+                            } else {
+                                self.mark_escape(param_index);
+                            }
                         }
                     }
                 }
@@ -15576,27 +15677,7 @@ fn collect_local_raw_param_summaries(
         };
         visitor.visit_body(body);
         for (param_index, facts) in visitor.facts {
-            facts_by_param
-                .entry((*def_id, param_index))
-                .or_default()
-                .direct_free |= facts.direct_free;
-            facts_by_param
-                .entry((*def_id, param_index))
-                .or_default()
-                .direct_escape |= facts.direct_escape;
-            facts_by_param
-                .entry((*def_id, param_index))
-                .or_default()
-                .returned_to_owning_output |= facts.returned_to_owning_output;
-            facts_by_param
-                .entry((*def_id, param_index))
-                .or_default()
-                .returned_to_borrowed_output |= facts.returned_to_borrowed_output;
-            facts_by_param
-                .entry((*def_id, param_index))
-                .or_default()
-                .deps
-                .extend(facts.deps);
+            facts_by_param.insert((*def_id, param_index), facts);
         }
     }
 
@@ -15617,6 +15698,12 @@ fn collect_local_raw_param_summaries(
                     .any(|dep| summaries.get(dep) != Some(&LocalRawParamSummary::BorrowOnly))
             {
                 LocalRawParamSummary::Escapes
+            } else if facts.temporary_table {
+                if facts.returned_to_owning_output || facts.returned_to_borrowed_output {
+                    LocalRawParamSummary::Escapes
+                } else {
+                    LocalRawParamSummary::TemporaryTable
+                }
             } else if facts.returned_to_owning_output {
                 LocalRawParamSummary::ReturnedToOwningOutput
             } else if facts.returned_to_borrowed_output {
@@ -16677,6 +16764,8 @@ fn collect_unsupported_box_usage_bindings(
                         continue;
                     };
                     if !local_callee_arg_preserves_owning_usage(
+                        self.tcx,
+                        root,
                         self.sig_decs,
                         self.local_raw_param_summaries,
                         local_callee,
@@ -16852,6 +16941,8 @@ fn collect_unsupported_box_usage_subreasons(
                         continue;
                     };
                     if !local_callee_arg_preserves_owning_usage(
+                        self.tcx,
+                        root,
                         self.sig_decs,
                         self.local_raw_param_summaries,
                         local_callee,
@@ -21400,6 +21491,8 @@ pub unsafe fn assign(mut p: *mut core::ffi::c_void, q: *mut core::ffi::c_void) {
                             continue;
                         };
                         if !local_callee_arg_preserves_owning_usage(
+                            self.tcx,
+                            root,
                             self.sig_decs,
                             self.local_raw_param_summaries,
                             local_callee,

@@ -2,7 +2,7 @@ use std::{fs, path::Path, str::FromStr};
 
 use rustc_abi::Size;
 use rustc_ast::{
-    Item, ItemKind,
+    Expr, ExprKind, Item, ItemKind, StructRest, VariantData,
     mut_visit::{self, MutVisitor},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -61,6 +61,7 @@ pub enum BytemuckDerive {
 #[derive(Debug, Default, Clone)]
 pub struct BytemuckDerivePlan {
     pub per_type: FxHashMap<LocalDefId, FxHashSet<BytemuckDerive>>,
+    trailing_padding: FxHashMap<LocalDefId, u64>,
 }
 
 impl BytemuckDerivePlan {
@@ -90,6 +91,37 @@ impl BytemuckDerivePlan {
         }
         let mut visited_tys = FxHashSet::default();
         self.collect_requirement_from_ty(tcx, classifier, ty, requirement, &mut visited_tys);
+        true
+    }
+
+    // A byte view may cover the tail of a C record. Preserve the original
+    // offsets and size by making only the final alignment gap explicit.
+    pub fn require_padded_record<'tcx>(
+        &mut self,
+        classifier: &mut BytemuckTypeClassifier<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> bool {
+        let TyKind::Adt(adt, args) = ty.kind() else { return false };
+        let Some(id) = adt.did().as_local() else { return false };
+        if !args.is_empty()
+            || !adt.is_struct()
+            || !adt.repr().c()
+            || adt.non_enum_variant().ctor.is_some()
+            || !classifier.satisfies_requirement(ty, BytemuckRequirement::AnyBitPattern)
+            || !adt.all_fields().all(|field| {
+                field.name.as_str() != "__crat_padding"
+                    && BytemuckTypeClassifier::primitive_class(field.ty(classifier.tcx, args))
+                        == Some(FieldTypeClass::Pod)
+            })
+        {
+            return false;
+        }
+        let Some(size @ 1..) = classifier.trailing_padding(id, args) else { return false };
+        self.trailing_padding.insert(id, size);
+        self.per_type
+            .entry(id)
+            .or_default()
+            .extend([BytemuckDerive::Zeroable, BytemuckDerive::Pod]);
         true
     }
 
@@ -329,7 +361,7 @@ impl<'tcx> BytemuckTypeClassifier<'tcx> {
                 if !(repr.c() || repr.transparent()) {
                     return false;
                 }
-                if !self.has_no_padding(local_def_id, args) {
+                if self.trailing_padding(local_def_id, args) != Some(0) {
                     return false;
                 }
             }
@@ -353,12 +385,10 @@ impl<'tcx> BytemuckTypeClassifier<'tcx> {
                 .type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), ty)
     }
 
-    fn has_no_padding(&self, owner: LocalDefId, args: ty::GenericArgsRef<'tcx>) -> bool {
+    fn trailing_padding(&self, owner: LocalDefId, args: ty::GenericArgsRef<'tcx>) -> Option<u64> {
         let ty = Ty::new_adt(self.tcx, self.tcx.adt_def(owner.to_def_id()), args);
         let typing_env = ty::TypingEnv::post_analysis(self.tcx, owner);
-        let Ok(layout) = self.tcx.layout_of(typing_env.as_query_input(ty)) else {
-            return false;
-        };
+        let layout = self.tcx.layout_of(typing_env.as_query_input(ty)).ok()?;
 
         let adt = self.tcx.adt_def(owner.to_def_id());
         let mut fields = adt
@@ -372,13 +402,7 @@ impl<'tcx> BytemuckTypeClassifier<'tcx> {
                 };
                 Some((layout.fields.offset(index), field_size))
             })
-            .collect::<Option<Vec<_>>>();
-
-        let Some(fields) = fields.take() else {
-            return false;
-        };
-
-        let mut fields = fields;
+            .collect::<Option<Vec<_>>>()?;
         fields.sort_by_key(|(offset, _)| offset.bytes());
 
         let mut cursor = Size::ZERO;
@@ -387,12 +411,12 @@ impl<'tcx> BytemuckTypeClassifier<'tcx> {
                 continue;
             }
             if offset != cursor {
-                return false;
+                return None;
             }
             cursor = offset + size;
         }
 
-        cursor == layout.size
+        Some((layout.size - cursor).bytes())
     }
 }
 
@@ -400,6 +424,7 @@ pub struct BytemuckDeriveVisitor<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: &'a AstToHir,
     derives_by_type: FxHashMap<LocalDefId, Vec<BytemuckDerive>>,
+    trailing_padding: FxHashMap<LocalDefId, u64>,
 }
 
 impl<'a, 'tcx> BytemuckDeriveVisitor<'a, 'tcx> {
@@ -442,6 +467,7 @@ impl<'a, 'tcx> BytemuckDeriveVisitor<'a, 'tcx> {
             tcx,
             ast_to_hir,
             derives_by_type,
+            trailing_padding: plan.trailing_padding,
         }
     }
 }
@@ -457,6 +483,21 @@ impl MutVisitor for BytemuckDeriveVisitor<'_, '_> {
             return;
         };
         let local_def_id = hir_item.owner_id.def_id;
+        if let Some(size) = self.trailing_padding.get(&local_def_id)
+            && let ItemKind::Struct(_, _, VariantData::Struct { fields, .. }) = &mut item.kind
+        {
+            let ItemKind::Struct(
+                _,
+                _,
+                VariantData::Struct {
+                    fields: padding, ..
+                },
+            ) = crate::item!("struct Record {{ pub __crat_padding: [u8; {size}] }}").kind
+            else {
+                unreachable!()
+            };
+            fields.extend(padding);
+        }
         let Some(derives) = self.derives_by_type.get(&local_def_id) else {
             return;
         };
@@ -469,6 +510,25 @@ impl MutVisitor for BytemuckDeriveVisitor<'_, '_> {
         let mut new_attrs = crate::attr!("#[derive({derive_list})]");
         new_attrs.extend(item.attrs.drain(..));
         item.attrs = new_attrs;
+    }
+
+    fn visit_expr(&mut self, expr: &mut Expr) {
+        mut_visit::walk_expr(self, expr);
+        if !self.trailing_padding.is_empty()
+            && let ExprKind::Struct(record) = &mut expr.kind
+            && matches!(record.rest, StructRest::None)
+            && let Some(e) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+            && let TyKind::Adt(adt, _) = self.tcx.typeck(e.hir_id.owner).expr_ty(e).kind()
+            && let Some(id) = adt.did().as_local()
+            && let Some(size) = self.trailing_padding.get(&id)
+        {
+            let ExprKind::Struct(padding) =
+                crate::expr!("Record {{ __crat_padding: [0; {size}] }}").kind
+            else {
+                unreachable!()
+            };
+            record.fields.extend(padding.fields);
+        }
     }
 }
 

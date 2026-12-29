@@ -79,6 +79,87 @@ unsafe fn probe(pid: i32, signal: i32) -> i32 {
 }
 
 #[test]
+fn signal_dispositions_stay_in_the_platform_type_until_restored() {
+    let input = r#"
+type Handler = Option<unsafe extern "C" fn(i32)>;
+type Saved = Option<unsafe extern "C" fn()>;
+extern "C" { fn signal(n: i32, value: Handler) -> Handler; }
+unsafe fn replace(n: i32) {
+    let saved: Saved = std::mem::transmute::<Handler, Saved>(
+        signal(n, std::mem::transmute::<isize, Handler>(1)));
+    if saved != std::mem::transmute::<Handler, Saved>(std::mem::transmute::<isize, Handler>(1)) {
+        signal(n, std::mem::transmute::<Saved, Handler>(saved));
+    }
+}
+"#;
+    let result = run_test(
+        input,
+        &[
+            "saved: ::nix::libc::sighandler_t",
+            "signal(n, ::nix::libc::SIG_IGN)",
+            "signal(n, saved)",
+        ],
+        &["transmute"],
+    );
+    assert!(result.nix_signal);
+    run_test(
+        &input.replace("if saved", "saved.unwrap()(); if saved"),
+        &["transmute", "saved.unwrap()"],
+        &["sighandler_t"],
+    );
+}
+
+#[test]
+fn wait_copies_the_single_child_status_and_counters_to_nested_outputs() {
+    let input = r#"
+#[repr(C)] struct timeval { tv_sec: i64, tv_usec: i64 }
+#[repr(C)] union Counter { ru_maxrss: i64, __ru_maxrss_word: i64 }
+#[repr(C)] struct rusage { ru_utime: timeval, rss: Counter, ru_nvcsw: i64 }
+struct Sample { usage: rusage, start: timeval }
+extern "C" {
+    fn gettimeofday(time: *mut timeval, zone: *mut i8) -> i32;
+    fn wait3(status: *mut i32, flags: i32, out: *mut rusage) -> i32;
+    fn memset(dest: *mut i8, value: i32, bytes: usize) -> *mut i8;
+}
+unsafe fn sample(out: &mut Sample) -> i64 {
+    let mut code = 0;
+    gettimeofday(&raw mut (*out).start, std::ptr::null_mut());
+    memset(&raw mut (*out).usage as *mut i8, 0, std::mem::size_of::<rusage>());
+    let pid = wait3(&mut code, 0, &raw mut (*out).usage);
+    let c = Counter { __ru_maxrss_word: 1 };
+    out.usage.rss.ru_maxrss + c.__ru_maxrss_word + (code + pid) as i64
+}
+"#;
+    let result = run_test(
+        input,
+        &[
+            "ClockId::Realtime",
+            "struct Counter",
+            "getrusage(UsageWho::RUSAGE_CHILDREN)",
+            "code = ___state.as_raw()",
+            "___usage.ru_maxrss",
+            "___usage.ru_nvcsw",
+        ],
+        &[
+            "__ru_maxrss_word",
+            "wait3(&mut code",
+            "memset(&raw",
+            "gettimeofday(&raw",
+        ],
+    );
+    assert!(result.nix_resource);
+    assert_eq!(result.rustix_features, ["process", "time"]);
+    run_test(
+        &input.replace(
+            "let pid = wait3",
+            "wait3(&mut code, 0, &mut out.usage); let pid = wait3",
+        ),
+        &["wait3(&mut code"],
+        &["RUSAGE_CHILDREN"],
+    );
+}
+
+#[test]
 fn group_lookups_preserve_the_callers_count_and_capacity() {
     let input = r#"
 pub struct Account { pw_name: *mut i8 }
@@ -1022,6 +1103,39 @@ unsafe fn find(s: &[i8], dst: &mut [u8], n: usize, raw: *const c_void) {
 }
 
 #[test]
+fn bounded_search_cursor_keeps_the_rest_of_the_slice() {
+    run_test(
+        r#"
+mod slice_cursor {
+    pub struct SliceCursor<'a, T>(&'a [T]);
+    impl<'a, T> SliceCursor<'a, T> {
+        pub fn new(s: &'a [T]) -> Self { Self(s) }
+        pub fn empty() -> Self { Self(&[]) }
+        pub unsafe fn from_raw_parts(p: *const T, n: usize) -> Self { Self(std::slice::from_raw_parts(p, n)) }
+    }
+}
+extern "C" { fn memchr(p: *const u8, byte: i32, n: usize) -> *mut u8; }
+unsafe fn search(s: &[i8], n: usize) -> slice_cursor::SliceCursor<'_, i8> {
+    {
+        let found = memchr(s.as_ptr() as *const u8, 42, n);
+        if found.is_null() {
+            slice_cursor::SliceCursor::empty()
+        } else {
+            slice_cursor::SliceCursor::from_raw_parts(found as *const _, 2_000_000)
+        }
+    }
+}
+"#,
+        &[
+            "__bytes[..n]",
+            ".position(",
+            "SliceCursor::new(&__bytes[i..])",
+        ],
+        &["memchr(s.as_ptr()", "from_raw_parts(found"],
+    );
+}
+
+#[test]
 fn test_string_and_memory_searches_use_safe_replacements() {
     run_test(
         r#"
@@ -1717,6 +1831,40 @@ pub unsafe fn parse(s: &[i8]) -> bool {
 }
 
 #[test]
+fn strtol_remainder_can_be_rebound_to_walk_an_owned_buffer() {
+    let input = r#"
+extern "C" { fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64; }
+unsafe fn parse(input: &[i8], mut bytes: Option<Box<[i8]>>) {
+    let mut end = std::ptr::null_mut();
+    let count = strtol(input.as_ptr(), &mut end, 10);
+    if end == input.as_ptr().cast_mut() || *end != 0 { return; }
+    end = bytes.as_deref_mut().unwrap_or(&mut []).as_mut_ptr();
+    let mut i = 0;
+    while i < count {
+        *end = 1;
+        end = end.offset(13);
+        i += 13;
+    }
+}
+"#;
+    run_test(
+        input,
+        &[
+            "end = ___rest",
+            "black_box(Box::leak(",
+            "end[0] = 1",
+            "end.get_mut(13..)",
+        ],
+        &["*end", "end.offset("],
+    );
+    run_test(
+        &input.replace("i += 13;", "i += 13; if bytes.is_none() { break; }"),
+        &["end.offset("],
+        &["Box::leak("],
+    );
+}
+
+#[test]
 fn strtol_preserves_conversion_errors_for_the_caller() {
     let result = run_test(
         r#"
@@ -1796,6 +1944,54 @@ unsafe fn f(dst: &mut [i8], n: i32) {
             r#"sprintf(dst.as_mut_ptr(), b"%*2$d"#,
         ],
         &[r#"sprintf(dst.as_mut_ptr(), b"%d $name"#],
+    );
+}
+
+#[test]
+fn snprintf_measures_then_writes_with_each_assigned_format() {
+    let code = r#"
+extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+unsafe fn f(out: &mut [i8], n: i32) -> i32 {
+    let mut fmt: &[i8] = bytemuck::cast_slice(b"%d\0");
+    let a = snprintf(0 as *mut i8, 0, fmt.as_ptr(), n);
+    snprintf(out.as_mut_ptr(), out.len(), fmt.as_ptr(), n);
+    fmt = bytemuck::cast_slice(b"\xff%s\0");
+    a + snprintf(std::ptr::null_mut(), 0, fmt.as_ptr(), b"\x80\0".as_ptr())
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "::std::io::sink()",
+            "Argument::Long",
+            "Argument::String",
+            "copy_from_slice",
+            "&*(fmt)",
+        ],
+        &["snprintf(0", "snprintf(std", "snprintf(out"],
+    );
+    assert_eq!(result.code.matches("::proctor_libc::fprintf").count(), 3);
+    run_test(
+        &code.replace(
+            "fmt = bytemuck::cast_slice(b\"\\xff%s\\0\");",
+            "if n == 0 { fmt = bytemuck::cast_slice(b\"%s\\0\"); }",
+        ),
+        &["snprintf(std"],
+        &["::proctor_libc::Argument::String"],
+    );
+}
+
+#[test]
+fn snprintf_requires_a_known_zero_size_for_a_null_destination() {
+    run_test(
+        r#"
+extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+unsafe fn f(n: usize) -> i32 {
+    snprintf(std::ptr::null_mut(), n, b"%d\0" as *const u8 as *const i8, 2)
+}
+"#,
+        &["snprintf(std"],
+        &["::std::io::sink()", "::proctor_libc::fprintf"],
     );
 }
 
@@ -2475,6 +2671,135 @@ pub fn main() {{
 }
 
 #[test]
+fn getopt_retains_strings_from_options_environment_constants_and_boxes() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    fn getenv(key: *const i8) -> *mut i8;
+    fn error(status: i32, number: i32, fmt: *const i8, ...);
+}
+static mut BUILTIN: [i8; 2] = [65, 0];
+static mut TEXT: *const i8 = 0 as *const i8;
+unsafe fn build(available: bool) -> *const i8 {
+    if !available { return std::ptr::null(); }
+    let data = Some(Vec::from([65i8, 0]).into_boxed_slice());
+    return data.map_or(std::ptr::null(), |v| Box::leak(v).as_ptr());
+}
+fn scan(mut text: &[i8]) {
+    while text[0] != 0 { text = &text[1..]; }
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    let mut env: Option<&i8> = None;
+    TEXT = BUILTIN.as_ptr();
+    env = getenv(b"VALUE\0" as *const u8 as *const i8).as_ref();
+    if env.is_some() { TEXT = env.as_deref().map_or(std::ptr::null(), |p| p); }
+    while getopt(n, args.as_ptr(), b"t:\0" as *const u8 as *const i8) != -1 {
+        TEXT = optarg;
+    }
+    if n == 1 { TEXT = build(true) as *const i8; }
+    if !TEXT.is_null() {
+        error(0, 0, b"%s\0" as *const u8 as *const i8, TEXT);
+        scan(if TEXT.is_null() { &[] } else { std::slice::from_raw_parts(TEXT, 2_000_000) });
+    }
+    (TEXT != BUILTIN.as_ptr()) as i32
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "static BUILTIN:",
+            "static mut TEXT: &'static [i8]",
+            "var_os(\"VALUE\")",
+            "bytes.push(0)",
+            "TEXT = &BUILTIN",
+            "Argument::String(TEXT)",
+            "scan(TEXT)",
+            "text.first().copied().unwrap_or_default()",
+            "BUILTIN.as_ptr()",
+            "s => s.as_ptr()",
+        ],
+        &["from_raw_parts", "getenv(b", "Box::leak(v).as_ptr()"],
+    );
+    for write in ["BUILTIN[0] = 66;", "let escape = &raw mut TEXT;"] {
+        let code = code.replace("TEXT = BUILTIN", &format!("{write} TEXT = BUILTIN"));
+        run_test(
+            &code,
+            &["static mut TEXT: *const i8", "from_raw_parts"],
+            &["scan(TEXT)"],
+        );
+    }
+}
+
+#[test]
+fn getopt_follows_invocation_name_suffixes_and_diagnostic_prefixes() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    static mut program_invocation_name: *mut i8;
+    static mut program_invocation_short_name: *mut i8;
+    fn strrchr(p: *const i8, c: i32) -> *mut i8;
+    fn strncmp(a: *const i8, b: *const i8, n: usize) -> i32;
+    fn error(status: i32, number: i32, fmt: *const i8, ...);
+}
+static mut LABEL: *const i8 = std::ptr::null();
+unsafe fn label(mut input: *const i8) {
+    let mut section: &[i8] = &[];
+    let mut selected: *const i8 = std::ptr::null();
+    if input.is_null() { return; }
+    section = {
+        let p = strrchr(input, 58);
+        if p.is_null() { &[] } else { std::slice::from_raw_parts(p, 2_000_000) }
+    };
+    selected = if !section.is_empty() { section[1..].as_ptr() } else { input };
+    if selected.offset_from(input) >= 2
+        && strncmp(selected.offset(-2), b"x:\0" as *const u8 as *const i8, 2) == 0 {
+        input = selected;
+        if strncmp(selected, b"_\0" as *const u8 as *const i8, 1) == 0 {
+            input = selected.offset(1);
+            program_invocation_short_name = input as *mut i8;
+        }
+    }
+    LABEL = input;
+    program_invocation_name = input as *mut i8;
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    label(args[0]);
+    while getopt(n, args.as_ptr(), b"a\0" as *const u8 as *const i8) != -1 {}
+    let _ = std::ffi::CStr::from_ptr(LABEL as _);
+    error(0, 0, b"problem\0" as *const u8 as *const i8);
+    0
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "label(args[0])",
+            "::proctor_libc::strrchr(input, 58)",
+            "&input[input.len() - selected.len() -",
+            "input = &selected[1",
+            "cast_slice(crate::LABEL)",
+        ],
+        &[
+            "from_ptr(",
+            "from_raw_parts",
+            ".offset(",
+            "program_invocation_name =",
+        ],
+    );
+    let code = code.replace(
+        "label(args[0]);",
+        "label(args[0]); let _ = program_invocation_name;",
+    );
+    run_test(
+        &code,
+        &["program_invocation_name =", "from_raw_parts"],
+        &["cast_slice(crate::LABEL)"],
+    );
+}
+
+#[test]
 fn getopt_preserves_the_ordered_views_and_advances_the_option_value() {
     let code = getopt_program(
         r#"
@@ -2560,6 +2885,35 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
 }
 
 #[test]
+fn getopt_rewrites_borrowed_arguments_captured_by_a_closure() {
+    let code = getopt_program(
+        r#"
+mod slice_cursor {
+    pub struct SliceCursor<'a, T>(pub &'a [T]);
+    impl<T> std::ops::Index<usize> for SliceCursor<'_, T> {
+        type Output = T;
+        fn index(&self, index: usize) -> &T { &self.0[index] }
+    }
+}
+fn size(word: &[i8]) -> i32 { word.len() as i32 }
+unsafe fn read(v: slice_cursor::SliceCursor<'_, *mut i8>) -> i32 {
+    let n = optind as usize;
+    let value = || size(if v[n].is_null() { &[] } else { std::slice::from_raw_parts(v[n], 2_000_000) });
+    value()
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    while getopt(n, v.as_ptr(), b"f\0" as *const u8 as *const i8) != -1 {}
+    read(slice_cursor::SliceCursor(v))
+}"#,
+    );
+    run_test(
+        &code,
+        &["___options.getopt(", "SliceCursor<'_, &[i8]>", "size(v[n])"],
+        &["from_raw_parts", ".is_null()"],
+    );
+}
+
+#[test]
 fn getopt_threads_state_through_private_helpers_and_uses_the_whole_argument_array() {
     let code = getopt_program(
         r#"
@@ -2583,6 +2937,46 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
             "position(&___options)",
         ],
         &[".first_mut()", ".map_or("],
+    );
+}
+
+#[test]
+fn getopt_borrows_the_returned_operands_through_private_readers() {
+    let code = getopt_program(
+        r#"
+extern "C" { fn strtol(s: *const i8, end: *mut *mut i8, base: i32) -> i64; }
+unsafe fn scan(n: i32, v: &mut [*mut i8]) -> *mut *mut i8 {
+    while getopt(n, v.as_ptr(), b"a:\0" as *const u8 as *const i8) != -1 {
+        let mut end = std::ptr::null_mut();
+        let value = strtol(optarg, &mut end, 10);
+        if end == optarg || *end != 0 { break; }
+    }
+    return v.as_mut_ptr().add(optind as usize);
+}
+unsafe fn count(words: &[*mut i8]) -> i32 {
+    let mut rest: &[*mut i8] = &[];
+    rest = words;
+    let mut n = 0;
+    while !rest[0].is_null() { rest = &rest[1..]; n += 1; }
+    n
+}
+unsafe fn forward(words: &[*mut i8]) -> i32 { count(words) }
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let mut args: *mut *mut i8 = std::ptr::null_mut();
+    args = scan(n, v);
+    forward(if args.is_null() { &[] } else { std::slice::from_raw_parts(args, 2_000_000) })
+}"#,
+    );
+    run_test(
+        &code,
+        &[
+            "&'___slots [&'___args [i8]]",
+            "forward(args)",
+            "words: &[&[i8]]",
+            "rest: &[&[i8]]",
+            "end = ___rest",
+        ],
+        &["___arg_ptrs", "from_raw_parts", "*end", "rest[0].is_null()"],
     );
 }
 
@@ -2657,6 +3051,364 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
             &getopt_program(&source.replace("ACTION", action)),
             &["getopt(n, v.as_ptr()", ".into_raw()"],
             &["::proctor_libc::Getopt", "___options"],
+        );
+    }
+}
+
+#[test]
+fn spawn_preserves_file_actions_signal_defaults_and_empty_arguments() {
+    let code = r#"
+struct Actions(i32);
+struct Attributes(i32);
+struct Set(i32);
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn posix_spawn_file_actions_init(out: *mut Actions) -> i32;
+    fn posix_spawn_file_actions_adddup2(out: *mut Actions, from: i32, to: i32) -> i32;
+    fn posix_spawn_file_actions_addclose(out: *mut Actions, fd: i32) -> i32;
+    fn posix_spawn_file_actions_destroy(out: *mut Actions) -> i32;
+    fn posix_spawnattr_init(out: *mut Attributes) -> i32;
+    fn posix_spawnattr_setsigdefault(out: *mut Attributes, defaults: *const Set) -> i32;
+    fn posix_spawnattr_setflags(out: *mut Attributes, flags: i16) -> i32;
+    fn posix_spawnattr_destroy(out: *mut Attributes) -> i32;
+    fn sigemptyset(s: *mut Set) -> i32;
+    fn sigaddset(s: *mut Set, sig: i32) -> i32;
+    fn posix_spawn(pid: *mut i32, path: *const i8, ops: *const Actions, settings: *const Attributes,
+        args: *const *mut i8, envp: *const *mut i8) -> i32;
+}
+unsafe fn launch(path: &[i8], fd: i32, signal: i32) -> i32 {
+    let mut ops = Actions(0);
+    let mut settings = Attributes(0);
+    let mut set = Set(0);
+    let mut args: [*mut i8; 1] = [std::ptr::null_mut()];
+    let mut pid = 0;
+    if posix_spawn_file_actions_init(&mut ops) != 0 || posix_spawnattr_init(&mut settings) != 0 {
+        return -1;
+    }
+    posix_spawn_file_actions_adddup2(&mut ops, fd, 0);
+    posix_spawn_file_actions_addclose(&mut ops, fd);
+    sigemptyset(&mut set);
+    sigaddset(&mut set, signal);
+    posix_spawnattr_setsigdefault(&mut settings, &set);
+    posix_spawnattr_setflags(&mut settings, 4);
+    let code = posix_spawn(&raw mut pid, path.as_ptr(), &ops, &settings, args.as_ptr(), environ);
+    posix_spawnattr_destroy(&mut settings);
+    posix_spawn_file_actions_destroy(&mut ops);
+    if code == 0 { pid } else { -code }
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "add_dup2(fd,",
+            "add_close(fd)",
+            "set_sigdefault(&set)",
+            "SigSet::empty()",
+            "PosixSpawnFlags::from_bits_retain",
+            "[&::std::ffi::CStr; 0]",
+            "vars_os()",
+            "::nix::spawn::posix_spawn(",
+            "pid = ___pid.as_raw()",
+        ],
+        &[
+            "sigaddset(&mut",
+            "posix_spawn_file_actions_init(&mut",
+            "args.as_ptr()",
+        ],
+    );
+    assert!(result.nix_process && result.nix_signal);
+    run_test(
+        &code.replace(
+            "let mut pid = 0;",
+            "let mut pid = 0; args[0] = path.as_ptr().cast_mut();",
+        ),
+        &["args.as_ptr()", "posix_spawn_file_actions_init(&mut"],
+        &["::nix::spawn::"],
+    );
+}
+
+#[test]
+fn spawn_wait_preserves_status_and_leaves_unhandled_options_and_local_calls() {
+    let result = run_test(
+        r#"
+extern "C" { fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32; }
+unsafe fn reap(child: i32) -> i32 {
+    let mut status = 0;
+    if waitpid(child, &raw mut status, 0) < 0 { return -1; }
+    waitpid(child, std::ptr::null_mut(), 0);
+    waitpid(child, &mut status, 1);
+    status
+}
+mod own {
+    fn waitpid(a: i32, b: *mut i32, c: i32) -> i32 { a }
+    fn test() -> i32 { waitpid(9, std::ptr::null_mut(), 0) }
+}
+"#,
+        &[
+            "___process::waitpid(",
+            "___process::waitpgid(",
+            "status = ___status.as_raw()",
+            "Errno::set_raw(",
+            "waitpid(child, &mut status, 1)",
+            "waitpid(9,",
+        ],
+        &["waitpid(child, &raw mut status, 0)"],
+    );
+    assert!(result.nix_process);
+    assert!(result.rustix_features.contains(&"process"));
+}
+
+#[test]
+fn formatted_child_environment_keeps_the_key_and_value_as_bytes() {
+    let code = r#"
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn memcpy(dst: *mut *mut i8, src: *mut *mut i8, size: usize) -> *mut *mut i8;
+    fn asprintf(dst: *mut *mut i8, fmt: *const i8, ...) -> i32;
+    fn strncmp(a: *const i8, b: *const i8, n: usize) -> i32;
+    fn free(p: *mut i8);
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const (), attrs: *const (),
+        argv: *const *mut i8, env: *const *mut i8) -> i32;
+}
+unsafe fn update(table: &mut [*mut i8], n: &mut usize, value: &[i8], key: usize) {
+    if *n > 0 && strncmp(table[0], value.as_ptr(), key) == 0 {
+        table[0] = value.as_ptr().cast_mut();
+    } else {
+        table[*n] = value.as_ptr().cast_mut();
+        *n += 1;
+    }
+}
+unsafe fn run(program: &[i8], data: &[i8]) -> i32 {
+    let mut record: *mut i8 = std::ptr::null_mut();
+    let mut env: Option<Box<[*mut i8]>> = None;
+    let mut n: usize = 0;
+    let mut pid = 0;
+    let args: [*mut i8; 1] = [std::ptr::null_mut()];
+    if asprintf(&raw mut record, b"NAME=%s\0" as *const u8 as *const i8, data.as_ptr()) < 0 {return -1;}
+    while !(*environ.offset(n as isize)).is_null() {n = n.wrapping_add(1);}
+    env = Some(std::iter::repeat_with(std::ptr::null_mut).take(n + 2).collect::<Vec<_>>().into_boxed_slice());
+    if env.is_none() {return -1;}
+    memcpy(env.as_deref_mut().unwrap().as_mut_ptr(), environ, n.wrapping_mul(std::mem::size_of::<*mut i8>()));
+    update(env.as_deref_mut().unwrap(), &mut n,
+        if record.is_null() { &[] } else { std::slice::from_raw_parts(record, 1024) }, 5);
+    env.as_deref_mut().unwrap()[n] = std::ptr::null_mut();
+    let status = posix_spawn(&raw mut pid, program.as_ptr(), std::ptr::null(), std::ptr::null(),
+        args.as_ptr(), env.as_deref().unwrap().as_ptr());
+    free(record);
+    status
+}
+"#;
+    run_test(
+        code,
+        &[
+            "std::env::vars_os()",
+            "proctor_libc::fprintf",
+            "proctor_libc::strncmp",
+            "nix::spawn::posix_spawn(",
+            "record.push(0)",
+            ".truncate(n)",
+        ],
+        &["environ.offset(", "from_raw_parts(", "free(record)"],
+    );
+    for unsupported in [
+        code.replace("free(record);", "let alias = record; free(record);"),
+        code.replace("let args:", "let actions = (); let args:")
+            .replace(
+                "program.as_ptr(), std::ptr::null()",
+                "program.as_ptr(), &actions",
+            ),
+    ] {
+        run_test(
+            &unsupported,
+            &["environ.offset(", "free(record)", "from_raw_parts("],
+            &["std::env::vars_os()", "nix::spawn::posix_spawn("],
+        );
+    }
+}
+
+#[test]
+fn byte_regex_uses_owned_format_results_and_optarg_copies() {
+    let code = getopt_program(
+        r#"
+struct Pattern { bits: usize }
+struct Range { rm_so: i32, rm_eo: i32 }
+static mut RE: Pattern = Pattern { bits: 0 };
+extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn strdup(p: *const i8) -> *mut i8;
+    fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32;
+    fn setlocale(category: i32, locale: *const i8) -> *mut i8;
+    fn regcomp(re: *mut Pattern, pattern: *const i8, flags: i32) -> i32;
+    fn regexec(re: *const Pattern, p: *const i8, count: usize, r: *mut Range, flags: i32) -> i32;
+}
+unsafe fn word(s: &[i8]) -> *mut i8 {
+    let fmt: &[i8] = bytemuck::cast_slice(b"(%s)+\0");
+    let mut buf: *mut i8 = std::ptr::null_mut();
+    buf = malloc(32) as *mut i8;
+    if buf.is_null() { std::process::exit(1); }
+    snprintf(buf, 32, fmt.as_ptr(), s.as_ptr());
+    return buf;
+}
+unsafe fn search(s: &[i8]) -> i32 {
+    let mut hit = Range { rm_so: 0, rm_eo: 0 };
+    if regexec(&raw const RE, s.as_ptr(), 1, &raw mut hit, 0) == 0 {
+        return hit.rm_eo - hit.rm_so;
+    }
+    0
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    let mut pat: *mut i8 = std::ptr::null_mut();
+    setlocale(0, b"\0" as *const u8 as *const i8);
+    pat = word(&[97, 0]);
+    if getopt(n, args.as_ptr(), b"e:\0" as *const u8 as *const i8) == 101 {
+        free(pat as *mut u8);
+        pat = strdup(optarg);
+    }
+    if regcomp(&raw mut RE, pat, 7) != 0 { return 1; }
+    search(&[97, 98, 0])
+}
+"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "Option<::regex::bytes::Regex>",
+            "RegexBuilder::new",
+            "Box::<[i8]>::from(___options.optarg",
+            "hit.rm_so =",
+            "hit.rm_eo =",
+            "locale.contains(\"utf-8\")",
+            "proctor_libc::fprintf",
+        ],
+        &[
+            "free(pat",
+            "snprintf(buf",
+            "setlocale(0",
+            "regcomp(&raw",
+            "regexec(&raw",
+        ],
+    );
+    assert!(result.regex);
+    for unsupported in [
+        code.replace("1, &raw mut hit", "2, &raw mut hit"),
+        code.replace("pat, 7", "pat, 0"),
+        code.replace("return buf;", "let _ = &buf; return buf;"),
+        code.replace("pat = word", "let _ = word; pat = word"),
+    ] {
+        let result = run_test(
+            &unsupported,
+            &["regcomp(&raw", "snprintf(buf", "regexec(&raw"],
+            &["RegexBuilder", "drop(pat)"],
+        );
+        assert!(!result.regex);
+    }
+}
+
+#[test]
+fn command_table_owns_option_operands_and_keeps_a_default_word() {
+    let code = getopt_program(
+        r#"
+struct Actions { used: i32 }
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn posix_spawn_file_actions_init(out: *mut Actions) -> i32;
+    fn posix_spawnp(pid: *mut i32, file: *const i8, actions: *const Actions,
+        attr: *const u8, argv: *const *mut i8, env: *const *mut i8) -> i32;
+    static mut environ: *mut *mut i8;
+    fn err(status: i32, fmt: *const i8, ...) -> !;
+}
+static mut WORDS: *mut *mut i8 = std::ptr::null_mut();
+unsafe fn invoke(actions: Option<&Actions>, words: *const *mut i8) -> i32 {
+    let mut pid = 0;
+    posix_spawnp(&mut pid, *words.offset(0), actions.unwrap(), std::ptr::null(), words, environ)
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    let mut actions = Actions { used: 0 };
+    if posix_spawn_file_actions_init(&mut actions) != 0 {return 1;}
+    getopt(n, args.as_ptr(), b"\0" as *const u8 as *const i8);
+    WORDS = calloc(2, core::mem::size_of::<*mut i8>()) as *mut *mut i8;
+    *WORDS.offset(0) = b"date\0" as *const u8 as *mut i8;
+    if optind < n {
+        *WORDS.offset(0) = args[optind as usize];
+    }
+    let result = invoke(Some(&actions), WORDS as *const *mut i8);
+    if result != 0 {err(result, b"%s\0" as *const u8 as *const i8, *WORDS.offset(0));}
+    result
+}
+"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "Vec<::std::ffi::CString>",
+            "Vec::push",
+            "args[___options.optind",
+            "posix_spawnp",
+            "as_bytes_with_nul",
+        ],
+        &["WORDS.offset", "calloc(2", "err(result"],
+    );
+    assert!(!result.regex);
+    run_test(
+        &code.replace("let result =", "let _ = &raw const WORDS; let result ="),
+        &["WORDS.offset", "calloc(2"],
+        &["Vec<::std::ffi::CString>"],
+    );
+    let result = utils::compilation::run_compiler_on_str(&code, |tcx| {
+        super::replace_libc_with_exports(tcx, &["invoke".to_owned()])
+    })
+    .unwrap();
+    utils::compilation::run_compiler_on_str(&result.code, utils::type_check).expect(&result.code);
+    assert!(result.code.contains("WORDS.offset"));
+    assert!(!result.nix_process);
+}
+
+#[test]
+fn spawn_preserves_path_offsets_and_requires_whole_command_views() {
+    let code = r#"
+struct Actions(i32);
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn posix_spawn_file_actions_init(out: *mut Actions) -> i32;
+    fn posix_spawnp(pid: *mut i32, file: *const i8, actions: *const Actions,
+        attr: *const u8, argv: *const *mut i8, env: *const *mut i8) -> i32;
+    static mut environ: *mut *mut i8;
+}
+static mut WORDS: *mut *mut i8 = std::ptr::null_mut();
+unsafe fn launch(actions: Option<&Actions>, args: &[*mut i8], file: *const i8) -> i32 {
+    let mut pid = 0;
+    posix_spawnp(&mut pid, file.offset(1), actions.unwrap(), std::ptr::null(), args.as_ptr(), environ)
+}
+unsafe fn forward(actions: Option<&Actions>, argv: &[*mut i8], file: *const i8) -> i32 {
+    launch(actions, argv, file)
+}
+unsafe fn invoke(actions: Option<&Actions>, words: *const *mut i8) -> i32 {
+    forward(actions, if words.is_null() { &[] } else { std::slice::from_raw_parts(words, 2_000_000) },
+        *words.offset(0))
+}
+unsafe fn entry() -> i32 {
+    let mut actions = Actions(0);
+    if posix_spawn_file_actions_init(&mut actions) != 0 {return 1;}
+    WORDS = calloc(2, core::mem::size_of::<*mut i8>()) as *mut *mut i8;
+    *WORDS.offset(0) = b"-date\0" as *const u8 as *mut i8;
+    invoke(Some(&actions), WORDS as *const *mut i8)
+}
+"#;
+    run_test(
+        code,
+        &["::nix::spawn::posix_spawnp", "cast_slice(&(file)[(1)"],
+        &["from_raw_parts(", "WORDS.offset"],
+    );
+    for shifted in [
+        code.replace("actions, argv, file", "actions, &argv[1..], file"),
+        code.replace("from_raw_parts(words,", "from_raw_parts(words.add(1),"),
+        code.replace("args.as_ptr()", "args.as_ptr().add(1)"),
+    ] {
+        run_test(
+            &shifted,
+            &["WORDS.offset", "from_raw_parts("],
+            &["::nix::spawn::", "Vec<::std::ffi::CString>"],
         );
     }
 }

@@ -2,24 +2,45 @@ pub(super) use utils::hir::is_null_pointer;
 
 use super::*;
 
-impl TransformVisitor<'_> {
+// Only repeat projections rooted at a local variable or reference.
+pub(super) fn record_place(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
+    match e.kind {
+        hir::ExprKind::Field(base, _) => record_place(tcx, base),
+        hir::ExprKind::Unary(hir::UnOp::Deref, base) => {
+            tcx.typeck(base.hir_id.owner).expr_ty(base).is_ref() && local_id(base).is_some()
+        }
+        _ => local_id(e).is_some(),
+    }
+}
+
+impl<'tcx> TransformVisitor<'tcx> {
+    pub(super) fn record_argument(
+        &self,
+        arg: &Expr,
+        output: bool,
+    ) -> Option<(String, rustc_middle::ty::Ty<'tcx>)> {
+        let ExprKind::AddrOf(_, mutability, place) = &utils::ast::unwrap_cast_and_paren(arg).kind
+        else {
+            return None;
+        };
+        let place = unwrap_paren(place);
+        let value = self.ast_to_hir.get_expr(place.id, self.tcx)?;
+        if output && *mutability != Mutability::Mut || !record_place(self.tcx, value) {
+            return None;
+        }
+        let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value);
+        Some((expr_to_parenthesized_string(place), ty))
+    }
+
     // The caller owns a C time record. Copy its fields rather than relying on
     // the layout of rustix's native time type.
     fn time_record(&self, arg: &Expr, record: &str, output: bool) -> Option<String> {
-        let expr = self
-            .ast_to_hir
-            .get_expr(utils::ast::unwrap_cast_and_paren(arg).id, self.tcx)?;
-        let hir::ExprKind::AddrOf(_, mutability, value) = expr.kind else { return None };
-        if output && mutability != Mutability::Mut {
-            return None;
-        }
-        let id = local_id(value)?;
-        let ty = self.tcx.typeck(id.owner).node_type(id);
+        let (place, ty) = self.record_argument(arg, output)?;
         let TyKind::Adt(adt, _) = ty.kind() else { return None };
         if !adt.is_struct() || self.tcx.item_name(adt.did()).as_str() != record {
             return None;
         }
-        Some(self.tcx.hir_name(id).to_string())
+        Some(place)
     }
 
     pub(super) fn clock_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
@@ -512,7 +533,7 @@ impl TransformVisitor<'_> {
             if self.command_envs.contains_key(&exec) {
                 return None;
             }
-            self.env_captures.insert(set, capture);
+            self.statement_replacements.insert(set, capture);
             self.command_envs.insert(exec, key);
         }
         self.bytemuck |= bytemuck;

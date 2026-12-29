@@ -495,13 +495,12 @@ impl AstVisitor<'_> {
         }
         let ExprKind::Call(callee, _) = &condition.kind else { return None };
         let callee = self.ast_to_hir.get_expr(callee.id, self.tcx)?;
-        if self
+        let checked_type = self
             .tcx
             .typeck(callee.hir_id.owner)
             .node_args(callee.hir_id)
-            .type_at(0)
-            != arguments.type_at(0)
-        {
+            .type_at(0);
+        if self.tcx.erase_regions(checked_type) != self.tcx.erase_regions(arguments.type_at(0)) {
             return None;
         }
         let ExprKind::Block(non_dropping, None) = &non_dropping.kind else { return None };
@@ -1445,6 +1444,25 @@ fn read() -> bool { VALUE.with(|value| value.get().is_none()) }
             "{source}"
         );
         assert_eq!(normalize_source(&source), source);
+    }
+
+    #[test]
+    fn thread_local_reconstruction_with_borrowed_and_boxed_values() {
+        let source = normalize_source(
+            r#"
+std::thread_local! {
+    static DATA: std::cell::Cell<&'static [i8]> = const { std::cell::Cell::new(&[]) };
+    static OUT: std::cell::RefCell<Option<Box<dyn std::io::Write>>> =
+        const { std::cell::RefCell::new(None) };
+}
+"#,
+        );
+        assert_eq!(
+            source.matches("::std::thread_local!").count(),
+            2,
+            "{source}"
+        );
+        assert!(!source.contains("LocalKey::new"), "{source}");
     }
 
     #[test]

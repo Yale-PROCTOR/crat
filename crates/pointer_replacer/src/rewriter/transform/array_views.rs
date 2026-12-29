@@ -3,11 +3,18 @@
 use super::*;
 
 pub(super) struct View {
-    method: LocalDefId,
+    pub(super) method: LocalDefId,
     base: Symbol,
     index: Option<Symbol>,
     optional: bool,
     calls: Vec<(HirId, bool, Option<HirId>)>,
+    returns: Vec<ReturnedView>,
+}
+
+struct ReturnedView {
+    function: LocalDefId,
+    input: usize,
+    bindings: FxHashSet<HirId>,
 }
 
 #[derive(Default)]
@@ -15,6 +22,7 @@ pub(super) struct ArrayViews {
     methods: FxHashMap<LocalDefId, View>,
     pub(super) calls: FxHashMap<HirId, bool>,
     pub(super) c_strings: FxHashSet<HirId>,
+    pub(super) returned: FxHashMap<LocalDefId, usize>,
 }
 
 // A saved view can also come from a raw string in the other arm of
@@ -70,7 +78,19 @@ pub(super) fn fill_view(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<HirId> 
     }
     let base = view_receiver(view)?;
     let count = hir_unwrap_casts(count);
-    let (owner, _) = hir_top_level_field_projection_use(count)?;
+    let owner = match count.kind {
+        hir::ExprKind::MethodCall(method, lhs, [rhs], _)
+            if method.ident.as_str() == "wrapping_sub"
+                && tcx.typeck(expr.hir_id.owner).expr_ty(lhs).is_integral() =>
+        {
+            let (owner, _) = hir_top_level_field_projection_use(lhs)?;
+            if hir_top_level_field_projection_use(rhs)?.0 != owner {
+                return None;
+            }
+            owner
+        }
+        _ => hir_top_level_field_projection_use(count)?.0,
+    };
     (hir_whole_ptr_root(base) == Some(owner)
         && tcx.typeck(expr.hir_id.owner).expr_ty(count).is_integral()
         && matches!(
@@ -414,6 +434,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         slot: StructFieldSlot,
         field: HirId,
         kind: PtrKind,
+        exposed: &FxHashSet<String>,
     ) -> Option<View> {
         let tcx = self.tcx;
         let method = field.owner.def_id;
@@ -432,6 +453,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             hir::Node::Item(item) => {
                 let hir::ItemKind::Fn { sig, generics, .. } = item.kind else { return None };
                 if self.sig_decs.data.get(&method)?.signature_locked
+                    || is_c_exposed_fn(tcx, method, exposed)
                     || tcx.def_kind(tcx.local_parent(method)) != DefKind::Mod
                 {
                     return None;
@@ -462,27 +484,54 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             _ => return None,
         };
-        let expr = tail(body.value)?;
+        let projection = |expr: &hir::Expr<'_>| {
+            let hir::ExprKind::Field(base, name) = expr.kind else { return None };
+            (receiver_id(base) == Some(receiver)).then_some(name.name)
+        };
+        let mut expr = tail(body.value)?;
+        // An offset of zero also returns the allocation base. Only fold
+        // this guard if both projections refer to the same receiver.
+        let mut guard = None;
+        if let hir::ExprKind::If(test, yes, Some(no)) = expr.kind {
+            let hir::ExprKind::Binary(op, index, zero) = utils::hir::unwrap_drop_temps(test).kind
+            else {
+                return None;
+            };
+            if !utils::hir::is_null_pointer(tcx, zero) {
+                return None;
+            }
+            let (suffix, base) = match op.node {
+                hir::BinOpKind::Ne => (yes, no),
+                hir::BinOpKind::Eq => (no, yes),
+                _ => return None,
+            };
+            guard = Some((projection(index)?, tail(base)?));
+            expr = tail(suffix)?;
+        }
         let (ptr, index) = if let hir::ExprKind::MethodCall(seg, ptr, [offset], _) = expr.kind {
             // Only peel the conversion to the signed element count of offset.
             let offset = match offset.kind {
                 hir::ExprKind::Cast(value, _) if seg.ident.as_str() == "offset" => value,
                 _ => offset,
             };
-            let hir::ExprKind::Field(b, index) = offset.kind else { return None };
-            if receiver_id(b) != Some(receiver)
-                || !typeck.expr_ty(offset).is_usize()
+            if !typeck.expr_ty(offset).is_usize()
                 || !matches!(seg.ident.as_str(), "add" | "offset" | "wrapping_add")
-                || kind.is_optional()
             {
                 return None;
             }
-            (ptr, Some(index.name))
+            (ptr, Some(projection(offset)?))
         } else {
             (expr, None)
         };
-        let hir::ExprKind::Field(a, base) = ptr.kind else { return None };
-        if ptr.hir_id != field || receiver_id(a) != Some(receiver) {
+        let base = projection(ptr)?;
+        if let Some((test, direct)) = guard {
+            if test != index?
+                || projection(direct)? != base
+                || (field != ptr.hir_id && field != direct.hir_id)
+            {
+                return None;
+            }
+        } else if field != ptr.hir_id {
             return None;
         }
 
@@ -499,13 +548,22 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return None;
         }
         let mut calls = vec![];
+        let mut returns = vec![];
         for call in uses.calls {
             let receiver = view_receiver(call)?;
             if !local_def_id_has_fn_body(tcx, tcx.hir_enclosing_body_owner(call.hir_id)) {
                 return None;
             }
             let owner = hir_projection_root_local_id(receiver)?;
-            let (write, alias) = self.view_use(call.hir_id, Some(owner))?;
+            let (write, alias) = if let Some(usage) = self.view_use(call.hir_id, Some(owner)) {
+                usage
+            } else {
+                if is_c_exposed_fn(tcx, owner.owner.def_id, exposed) {
+                    return None;
+                }
+                returns.push(self.returned_view(call, owner)?);
+                (true, None)
+            };
             if write && !self.mutable_array_owner(owner) {
                 return None;
             }
@@ -530,10 +588,100 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         Some(View {
             method,
-            base: base.name,
+            base,
             index,
             optional: kind.is_optional(),
             calls,
+            returns,
+        })
+    }
+
+    // A helper can first resize the allocation, then lend a writable suffix.
+    // The null exits use the same empty-slice convention as slice parameters.
+    fn returned_view(&self, call: &hir::Expr<'tcx>, owner: HirId) -> Option<ReturnedView> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let (function, input) = param_index_for_binding(tcx, owner)?;
+        let sig = self.sig_decs.data.get(&function)?;
+        let result = parent_expr(tcx, call.hir_id)?;
+        let E::MethodCall(method, base, [offset], _) = result.kind else { return None };
+        let offset = hir_unwrap_casts(offset);
+        let exits = return_values(tcx, function)?;
+        if sig.signature_locked
+            || tcx.codegen_fn_attrs(function).contains_extern_indicator()
+            || hir_whole_ptr_root(view_receiver(call)?) != Some(owner)
+            || sig.output_dec != Some(PtrKind::Raw(true))
+            || !matches!(
+                sig.input_decs[input],
+                Some(PtrKind::Ref(true) | PtrKind::OptRef(true))
+            )
+            || base.hir_id != call.hir_id
+            || !matches!(method.ident.as_str(), "add" | "offset")
+            || !matches!(offset.kind, E::Path(_) | E::Lit(_))
+            || !tcx.typeck(function).expr_ty(offset).is_usize()
+            || !exits.iter().any(|e| e.hir_id == result.hir_id)
+            || exits.iter().any(|e| {
+                e.hir_id != result.hir_id && !utils::hir::is_null_pointer(tcx, hir_unwrap_casts(e))
+            })
+        {
+            return None;
+        }
+        let mut bindings = FxHashSet::default();
+        for path in path_uses(tcx, Res::Def(DefKind::Fn, function.to_def_id())) {
+            let site = parent_expr(tcx, path)?;
+            let E::Call(callee, _) = site.kind else { return None };
+            if callee.hir_id != path {
+                return None;
+            }
+            let id = match tcx.parent_hir_node(site.hir_id) {
+                hir::Node::LetStmt(local) => {
+                    let hir::PatKind::Binding(_, id, _, None) = local.pat.kind else { return None };
+                    id
+                }
+                hir::Node::Expr(hir::Expr {
+                    kind: E::Assign(lhs, _, _),
+                    ..
+                }) => hir_unwrapped_local_id(lhs)?,
+                _ => return None,
+            };
+            if !bindings.insert(id) {
+                continue;
+            }
+            // Reassignment starts a fresh borrow. The owner may be reused
+            // after the last access to each saved view.
+            let paths = path_uses(tcx, Res::Local(id));
+            let block = tcx
+                .hir_parent_iter(id)
+                .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))?;
+            for value in utils::hir::local_values(tcx, id, &paths)? {
+                let E::Call(_, args) = value.source.kind else { return None };
+                let arg = args.get(input)?;
+                let mut end = value.source.span.hi();
+                for usage in value.reads {
+                    let e = parent_expr(tcx, usage)?;
+                    if !matches!(e.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+                    {
+                        self.view_use(usage, None)?;
+                    }
+                    // Include the rest of a call and any loop containing it.
+                    let stmt = tcx
+                        .hir_parent_id_iter(usage)
+                        .take_while(|&p| p != block)
+                        .last()?;
+                    end = end.max(tcx.hir_span(stmt).hi());
+                }
+                if hir_called_local_fn(tcx, value.source) != Some(function)
+                    || !self.mutable_array_owner(hir_unwrapped_local_id(arg)?)
+                    || !resized_arrays::uninterrupted_borrow(tcx, arg, end, &[])
+                {
+                    return None;
+                }
+            }
+        }
+        (!bindings.is_empty()).then_some(ReturnedView {
+            function,
+            input,
+            bindings,
         })
     }
 
@@ -687,6 +835,18 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     }
 
     pub(super) fn install_view(&mut self, view: View) {
+        for returned in &view.returns {
+            self.array_views
+                .returned
+                .insert(returned.function, returned.input);
+            for &id in &returned.bindings {
+                self.set_ownership_binding(
+                    id,
+                    PtrKind::Slice(true),
+                    DecisionReason::ReturnBorrowLifetimePlan,
+                );
+            }
+        }
         for &(call, write, alias) in &view.calls {
             self.array_views.calls.insert(call, write);
             if let Some(binding) = alias {
@@ -764,13 +924,17 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 rustc_span::kw::SelfLower
             };
             f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("{borrow}[{elem}]")));
-            let view = if view.optional {
-                let suffix = if write { "_mut" } else { "" };
-                utils::stmt!("{owner}.{base}.as_deref{suffix}().unwrap_or({borrow}[])")
-            } else if let Some(index) = index {
-                utils::stmt!("{borrow}{owner}.{base}[{owner}.{index}..]")
+            let storage = if view.optional {
+                format!("{owner}.{base}.as_deref{suffix}().unwrap_or({borrow}[])")
             } else {
-                utils::stmt!("{borrow}{owner}.{base}[..]")
+                format!("{owner}.{base}")
+            };
+            let view = if let Some(index) = index {
+                utils::stmt!("{borrow}{storage}[{owner}.{index}..]")
+            } else if view.optional {
+                utils::stmt!("{storage}")
+            } else {
+                utils::stmt!("{borrow}{storage}[..]")
             };
             f.body.as_mut()?.stmts = [view].into();
             items.push(new);

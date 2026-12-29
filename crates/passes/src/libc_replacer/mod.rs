@@ -21,9 +21,14 @@ use utils::{
 
 use crate::libc_replacer::errno::ErrorCode;
 
+mod environment;
 mod errno;
 mod getopt;
 mod mem_utils;
+mod owned_strings;
+mod resource;
+mod signal;
+mod spawn;
 mod stdio_string;
 mod str_utils;
 mod strto;
@@ -41,6 +46,9 @@ pub struct TransformationResult {
     pub xj_scanf: bool,
     pub nix: bool,
     pub nix_signal: bool,
+    pub nix_resource: bool,
+    pub nix_process: bool,
+    pub regex: bool,
     pub rustix_features: Vec<&'static str>,
     pub fastrand: bool,
 }
@@ -67,11 +75,15 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         uses: utils::hir::Uses::collect(tcx),
         replacements: FxHashMap::default(),
         option_views: FxHashMap::default(),
+        error_names: FxHashMap::default(),
         end_views: FxHashMap::default(),
         command_envs: FxHashMap::default(),
-        env_captures: FxHashMap::default(),
+        statement_replacements: FxHashMap::default(),
         nix: false,
         nix_signal: false,
+        nix_resource: false,
+        nix_process: false,
+        environment_types: FxHashMap::default(),
         rustix_features: Default::default(),
         fastrand: false,
         errno_calls,
@@ -85,8 +97,11 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         forwarding: Default::default(),
     };
     visitor.collect_forwarders(&krate, exports);
+    visitor.signal_dispositions(&mut krate);
     visitor.recover_getopt(&mut krate, exports);
+    let regex = visitor.recover_owned_strings(&mut krate, exports);
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
+    visitor.recover_spawn(&mut krate, exports);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -104,6 +119,9 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
         nix_signal: visitor.nix_signal,
+        nix_resource: visitor.nix_resource,
+        nix_process: visitor.nix_process,
+        regex,
         rustix_features: visitor.rustix_features.into_iter().collect(),
         fastrand: visitor.fastrand,
     }
@@ -115,11 +133,15 @@ struct TransformVisitor<'tcx> {
     uses: utils::hir::Uses<'tcx>,
     replacements: FxHashMap<HirId, Expr>,
     option_views: FxHashMap<HirId, String>,
+    error_names: FxHashMap<LocalDefId, String>,
     end_views: FxHashMap<HirId, strto::EndView>,
     command_envs: FxHashMap<HirId, String>,
-    env_captures: FxHashMap<HirId, Stmt>,
+    statement_replacements: FxHashMap<HirId, Stmt>,
     nix: bool,
     nix_signal: bool,
+    nix_resource: bool,
+    nix_process: bool,
+    environment_types: FxHashMap<HirId, Ty>,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
     errno_calls: errno::ErrnoCalls,
@@ -139,6 +161,11 @@ impl MutVisitor for TransformVisitor<'_> {
             && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
         {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
+            if let Some(ty) = self.environment_types.remove(&binding) {
+                local.ty = Some(P(ty));
+                mut_visit::walk_local(self, local);
+                return;
+            }
             if self.forwarding.copies.contains(&binding) {
                 local.ty = Some(P(utils::ty!("&[::proctor_libc::Argument<'_>]")));
             }
@@ -170,9 +197,9 @@ impl MutVisitor for TransformVisitor<'_> {
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
         if let StmtKind::Semi(call) = &stmt.kind
             && let Some(id) = self.ast_to_hir.local_map.get(&call.id)
-            && let Some(capture) = self.env_captures.remove(id)
+            && let Some(replacement) = self.statement_replacements.remove(id)
         {
-            return smallvec::smallvec![capture];
+            return smallvec::smallvec![replacement];
         }
         let mut stmts = mut_visit::walk_flat_map_stmt(self, stmt);
         for stmt in &mut stmts {
@@ -182,6 +209,14 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn visit_item(&mut self, item: &mut Item) {
+        if let ItemKind::Union(name, generics, data) = &mut item.kind
+            && let Some(id) = self.ast_to_hir.global_map.get(&item.id)
+            && resource::counter(self.tcx, self.tcx.type_of(*id).instantiate_identity()).is_some()
+            && let VariantData::Struct { fields, .. } = data
+        {
+            fields.truncate(1);
+            item.kind = ItemKind::Struct(*name, generics.clone(), data.clone());
+        }
         if let ItemKind::Mod(_, ident, ..) = &item.kind
             && ident.name.as_str() == "c_lib"
         {
@@ -192,6 +227,13 @@ impl MutVisitor for TransformVisitor<'_> {
             && let Some(body) = &f.body
         {
             self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
+            if !self.environment_types.is_empty()
+                && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
+                && let Some(param) = self.tcx.hir_body_owned_by(*did).params.first()
+                && let Some(ty) = self.environment_types.remove(&param.pat.hir_id)
+            {
+                f.sig.decl.inputs[0].ty = P(ty);
+            }
             if let Some(did) = self.ast_to_hir.global_map.get(&item.id)
                 && self.forwarding.functions.contains(did)
             {
@@ -226,10 +268,15 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        self.counter_word(expr);
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(replacement) = self.replacements.remove(id)
         {
             *expr = replacement;
+            return;
+        }
+        if let Some(cursor) = self.memchr_cursor(expr) {
+            *expr = cursor;
             return;
         }
         if let Some(presence) = self.environment_presence(expr) {
@@ -723,6 +770,8 @@ impl TransformVisitor<'_> {
                 return Some(expr!("::rustix::param::page_size() as i32"));
             }
             "kill" | "raise" | "pause" => return self.signal_call(name, args),
+            "waitpid" => return self.wait_for_child(args),
+            "wait3" => return self.wait_with_usage(args),
             "clock_gettime" | "gettimeofday" | "nanosleep" => return self.clock_call(name, args),
             "clock" if args.is_empty() => {
                 self.rustix_features.insert("time");
@@ -807,7 +856,7 @@ impl TransformVisitor<'_> {
                 return Some(expr!("{ty}::to_be({value})"));
             }
             "err" | "errx" => return self.transform_err(id, args, name == "err"),
-            "error" => self.transform_gnu_error(args)?,
+            "error" => self.transform_gnu_error(callee.hir_id.owner.def_id, args)?,
             "sscanf" => {
                 let call = self.transform_sscanf(id, args)?;
                 self.xj_scanf = true;

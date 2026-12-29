@@ -612,6 +612,35 @@ pub unsafe fn run() {
         ],
         &["bind(server", "accept(s,", "getsockname(server"],
     );
+    let wrapped = code
+        .replace(
+            "extern \"C\"",
+            "#[repr(C)] union Addr { p: *mut c_void } extern \"C\"",
+        )
+        .replace("addr: *const c_void", "addr: Addr")
+        .replace("addr: *mut c_void", "addr: Addr")
+        .replace(
+            "&raw const addr as *const _",
+            "Addr { p: &raw mut addr as *mut _ }",
+        )
+        .replace(
+            "getsockname(server, &raw mut addr as *mut _",
+            "getsockname(server, Addr { p: &raw mut addr as *mut _ }",
+        )
+        .replace(
+            "accept(s, std::ptr::null_mut()",
+            "accept(s, Addr { p: std::ptr::null_mut() }",
+        );
+    run_test(
+        &wrapped,
+        &["SocketAddrV4::new", ".local_addr()", ".accept_raw()"],
+        &["bind(server", "accept(s,", "getsockname(server"],
+    );
+    run_test(
+        &wrapped.replace("union Addr", "struct Addr"),
+        &["bind(server", "accept(s,", "getsockname(server"],
+        &["SocketAddrV4::new", ".accept_raw()"],
+    );
     for change in [
         "if *port == 0 { return -1; } return server;",
         "if *port == 0 { return server; } -1",
@@ -714,6 +743,64 @@ fn address_cursor_recognizes_only_the_pointer_pass_identity_conversion() {
         &["as_deref_mut", "freeaddrinfo(list)"],
         &["dns_lookup", "Socket::new_raw"],
     );
+}
+
+#[test]
+fn returned_connection_lives_in_a_global_and_is_lent_to_direct_helpers() {
+    let mut code = ADDRESS_LIST
+        .replace("bind(", "connect(")
+        .replace("let status =", "let mut status =")
+        .replace("return status;", "std::process::abort();")
+        .replace("let mut item =", "let mut fd = -1; let mut item =")
+        .replace("let fd = socket", "fd = socket")
+        .replace("if connect(", "status = connect(")
+        .replace("ai_addrlen) == 0", "ai_addrlen); if status == 0")
+        .replace("close(fd);", "release(fd);")
+        .replace("item.is_null() as i32", "return fd;");
+    code.push_str(
+        r#"
+extern "C" { fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize; }
+static mut ACTIVE: i32 = -1;
+unsafe fn release(fd: i32) { close(fd); }
+unsafe fn read(fd: i32) -> isize {
+    let mut byte = 0;
+    recv(fd, &raw mut byte, 1, 0)
+}
+unsafe fn poll(fd: i32) -> isize { read(fd) }
+unsafe fn stop() { if ACTIVE != -1 { release(ACTIVE); } }
+pub unsafe fn start(hints: addrinfo, service: &[i8]) -> isize {
+    ACTIVE = open_socket(hints, service);
+    if (ACTIVE == -1) { return -1; }
+    poll(ACTIVE)
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "RefCell<Option<::std::net::TcpStream>>",
+            ".connect(&::socket2::SockAddr::from(",
+            "drop(fd.take())",
+            "ACTIVE.try_with(",
+            "try_borrow_mut()",
+            "ACTIVE.with_borrow(",
+            "poll(fd: &::std::net::TcpStream)",
+            "Read::read(",
+        ],
+        &["release(ACTIVE)", "recv(fd, &raw", "static mut ACTIVE"],
+    );
+    for other in [
+        code.replace("poll(ACTIVE)", "ACTIVE = 4; poll(ACTIVE)"),
+        code.replace("poll(ACTIVE)", "let _copy = ACTIVE; poll(ACTIVE)"),
+        code.replace("close(fd);", "close(fd); close(fd);"),
+        format!("{code} unsafe fn other() {{ poll(1); }}"),
+    ] {
+        run_test(
+            &other,
+            &["static mut ACTIVE", "poll(fd: i32)"],
+            &["TcpStream", "Socket::new_raw"],
+        );
+    }
 }
 
 #[test]
@@ -957,6 +1044,41 @@ unsafe fn launch(child:bool, data:&mut [u8])->i32 {
 }
 
 #[test]
+fn pipe_file_actions_borrow_both_local_and_forwarded_descriptors() {
+    let code = r#"
+extern "C" {
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn posix_spawn_file_actions_adddup2(actions: *mut (), fd: i32, target: i32) -> i32;
+    fn posix_spawn_file_actions_addclose(actions: *mut (), fd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+unsafe fn redirect(actions: *mut (), src: i32) {
+    posix_spawn_file_actions_adddup2(actions, src, 1);
+}
+unsafe fn launch(actions: *mut (), flags: i32) {
+    let mut ends = [0; 2];
+    if pipe2(ends.as_mut_ptr(), flags) < 0 { return; }
+    redirect(actions, ends[1]);
+    posix_spawn_file_actions_addclose(actions, ends[0]);
+    close(ends[0]);
+    close(ends[1]);
+}
+"#;
+    let res = run_test(
+        code,
+        &[
+            "unistd::pipe2",
+            "OFlag::from_bits_retain(flags)",
+            "BorrowedFd",
+            "AsRawFd::as_raw_fd",
+            "ends[1].take()",
+        ],
+        &["close(ends", "from_raw_fd"],
+    );
+    assert!(res.dependencies.nix_fs);
+}
+
+#[test]
 fn only_non_escaping_records_can_own_descriptor_fields() {
     let code = r#"
 #[repr(C)]
@@ -1039,6 +1161,41 @@ unsafe fn probe(path:&[i8])->i32 {
 }
 
 #[test]
+fn conditional_file_cleanup_after_read_into_a_global_buffer() {
+    let src = r#"
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn read(fd: i32, dst: *mut core::ffi::c_void, len: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+static mut DATA: *mut i8 = core::ptr::null_mut();
+unsafe fn load(path: &[i8], len: usize) -> isize {
+    let mut fd = open(path.as_ptr(), 0) as i64;
+    if fd < 0 { return -1; }
+    let mut result = 0;
+    if !DATA.is_null() {
+        result = read(fd as i32, DATA as *mut core::ffi::c_void, len);
+        close(fd as i32);
+        fd = -1;
+    }
+    if fd >= 0 { close(fd as i32); }
+    result
+}
+"#;
+    let res = run_test(
+        src,
+        &["read(::std::os::fd::AsRawFd::as_raw_fd", "fd.is_some()"],
+        &["close(fd as", "read(fd as", "from_raw_parts_mut"],
+    );
+    assert_eq!(res.code.matches("drop(fd.take())").count(), 2);
+    run_test(
+        &src.replace("fd = -1;", ""),
+        &["close(fd as"],
+        &["::nix::unistd::read"],
+    );
+}
+
+#[test]
 fn direct_writes_keep_the_checked_close_status_and_invalid_descriptor_result() {
     let result = run_test(
         r#"
@@ -1058,4 +1215,57 @@ unsafe fn send(path:&[i8],data:&[u8])->isize{
         &["write_all", "close(fd)"],
     );
     assert!(result.dependencies.nix_fs);
+}
+
+#[test]
+fn saved_terminal_modes_are_copied_before_editing() {
+    let code = r#"
+#[derive(Clone, Copy)]
+struct Modes { c_iflag: u32, c_lflag: u32 }
+struct State { fd: i32, saved: Modes }
+static mut SCREEN: State = State { fd: -1, saved: Modes { c_iflag: 0, c_lflag: 0 } };
+extern "C" {
+    fn open(path: *const i8, flags: i32) -> i32;
+    fn tcgetattr(fd: i32, out: *mut Modes) -> i32;
+    fn tcsetattr(fd: i32, action: i32, src: *const Modes) -> i32;
+}
+unsafe fn change(path: &[i8]) -> i32 {
+    let mut copy = Modes { c_iflag: 0, c_lflag: 0 };
+    SCREEN.fd = open(path.as_ptr(), 0);
+    if SCREEN.fd == -1 || tcgetattr(SCREEN.fd, &raw mut SCREEN.saved) < 0 { return -1; }
+    copy = SCREEN.saved;
+    copy.c_iflag |= 4;
+    copy.c_lflag &= !3u32;
+    tcsetattr(SCREEN.fd, 1, &copy)
+}
+unsafe fn restore() -> i32 { tcsetattr(SCREEN.fd, 0, &raw const SCREEN.saved) }
+"#;
+    let result = run_test(
+        code,
+        &[
+            "Option<::rustix::termios::Termios>",
+            "Clone::clone(&SCREEN.saved)",
+            "InputModes::from_bits_retain",
+            "LocalModes::from_bits_retain",
+            "OptionalActions::Drain",
+            "OptionalActions::Now",
+            "Errno::set_raw",
+        ],
+        &["AsRawFd::as_raw_fd", "tcsetattr(SCREEN.fd"],
+    );
+    assert_eq!(result.dependencies.rustix_features, ["termios"]);
+    for unsupported in [
+        code.replace("copy.c_iflag |= 4;", "let _ = copy.c_iflag;"),
+        code.replace("SCREEN.fd, 1,", "SCREEN.fd, 8,"),
+        code.replace(
+            "copy = SCREEN.saved;",
+            "let _ = &copy; copy = SCREEN.saved;",
+        ),
+    ] {
+        run_test(
+            &unsupported,
+            &["AsRawFd::as_raw_fd"],
+            &["::rustix::termios"],
+        );
+    }
 }

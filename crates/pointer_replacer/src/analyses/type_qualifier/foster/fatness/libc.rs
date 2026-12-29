@@ -101,10 +101,11 @@ pub fn libc_call<'tcx>(
             let dest_vars = place_vars(destination, local_decls, locals, struct_fields);
             assert!(!dest_vars.is_empty());
         }
-        // Both the destination and the format are byte buffers.
-        "sprintf" => {
+        // The first asprintf argument points to a single output slot.
+        "sprintf" | "asprintf" if args.len() >= 2 => {
+            let first_buffer = usize::from(callee.as_str() == "asprintf");
             mark_args_bottom(
-                &args[..2.min(args.len())],
+                &args[first_buffer..2],
                 local_decls,
                 locals,
                 struct_fields,
@@ -119,15 +120,9 @@ pub fn libc_call<'tcx>(
                 database,
             );
         }
-        // first arg is a fat buffer, second is size, rest are printf-like
-        "snprintf" => {
-            mark_args_bottom(
-                &args[..1.min(args.len())],
-                local_decls,
-                locals,
-                struct_fields,
-                database,
-            );
+        "snprintf" if args.len() >= 3 => {
+            mark_args_bottom(&args[..1], local_decls, locals, struct_fields, database);
+            mark_args_bottom(&args[2..3], local_decls, locals, struct_fields, database);
             call_printf(
                 &args[2..],
                 local_decls,

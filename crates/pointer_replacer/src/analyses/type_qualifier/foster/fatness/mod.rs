@@ -74,6 +74,25 @@ fn forwards_format(tcx: TyCtxt<'_>, callee: rustc_span::def_id::LocalDefId, inde
         })
 }
 
+// In a direct spawn with a local child environment, preserve both the
+// executable string and the table through its final null pointer.
+fn private_spawn_path(
+    tcx: TyCtxt<'_>,
+    owner: rustc_span::def_id::LocalDefId,
+    span: rustc_span::Span,
+) -> bool {
+    use rustc_hir::{ExprKind, def::Res};
+    tcx.hir_body_owned_by(owner).params.iter().any(|param| {
+        utils::ir::path_uses(tcx, Res::Local(param.pat.hir_id))
+            .into_iter()
+            .any(|id| {
+                let Some(call) = utils::hir::parent_expr(tcx, id) else { return false };
+                matches!(call.kind, ExprKind::Call(_, [_, path, _, _, _, env])
+                if path.hir_id == id && path.span == span && utils::hir::local_id(env).is_some())
+            })
+    })
+}
+
 pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
     let mut result = FatnessResult::new_empty(rust_program);
     let mut database = BooleanSystem::new(&result.model);
@@ -96,6 +115,7 @@ pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
 
         let mut analysis = FatnessAnalysis {
             ctxt,
+            owner: *r#fn,
             database: &mut database,
             string_literals: FxHashMap::default(),
         };
@@ -177,6 +197,7 @@ impl BooleanLattice for Fatness {}
 
 pub struct FatnessAnalysis<'infer, 'tcx, D> {
     ctxt: InferCtxt<'infer, 'tcx, D>,
+    owner: rustc_span::def_id::LocalDefId,
     database: &'infer mut BooleanSystem<Fatness>,
     string_literals: FxHashMap<Local, &'tcx [u8]>,
 }
@@ -384,6 +405,20 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                         for (param, arg) in param_arg {
                             database.guard(arg, param);
                             database.guard(param, arg);
+                        }
+                    }
+                }
+                CallKind::LibC(ident) if ident.as_str() == "posix_spawn" => {
+                    if let [_, path, _, _, _, env] = args
+                        && private_spawn_path(tcx, self.owner, path.span)
+                    {
+                        for arg in [path, env] {
+                            if let Some(value) = arg.node.place()
+                                && let Some(var) =
+                                    place_vars(&value, local_decls, locals, struct_fields).next()
+                            {
+                                database.bottom(var);
+                            }
                         }
                     }
                 }

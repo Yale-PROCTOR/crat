@@ -35,6 +35,10 @@ fn zero_value<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, owner: LocalDefId) 
             "::std::array::from_fn(|_| {})",
             zero_value(tcx, *elem, owner)?
         ),
+        ty::Adt(adt, _) if adt.is_union() => {
+            let name = super::resource::counter(tcx, ty)?;
+            format!("crate::{} {{ {name}: 0 }}", tcx.def_path_str(adt.did()))
+        }
         ty::Adt(adt, args)
             if adt.is_struct()
                 && adt.did().is_local()
@@ -209,7 +213,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             && let Some(value) = self
                 .ast_to_hir
                 .get_expr(utils::ast::unwrap_paren(pointee).id, self.tcx)
-            && super::local_id(value).is_some()
+            && super::unix::record_place(self.tcx, value)
             && let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value)
             && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
             && utils::ir::bytes::size_matches_type(
@@ -270,6 +274,66 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let n = pprust::expr_to_string(n);
         Some(utils::expr!(
             "::proctor_libc::memcmp({s1}, {s2}, ({n}) as usize)"
+        ))
+    }
+
+    // The pointer pass can wrap a nullable search result in a cursor.
+    // Search only the requested bytes, but retain the entire suffix on success.
+    pub(super) fn memchr_cursor(&self, expr: &Expr) -> Option<Expr> {
+        use hir::ExprKind as E;
+        let ExprKind::Block(block, _) = &expr.kind else { return None };
+        let [stmt, _] = &block.stmts[..] else { return None };
+        let StmtKind::Let(local) = &stmt.kind else { return None };
+        let LocalKind::Init(init) = &local.kind else { return None };
+        let ExprKind::Call(_, args) = &init.kind else { return None };
+        let [input, needle, len] = args.as_slice() else { return None };
+        let call = self.ast_to_hir.get_expr(init.id, self.tcx)?;
+        if utils::hir::foreign_name(self.tcx, call)?.as_str() != "memchr" {
+            return None;
+        }
+        let binding = self.ast_to_hir.get_let_stmt(local.id, self.tcx)?;
+        let hir::PatKind::Binding(_, id, _, _) = binding.pat.kind else { return None };
+        let result = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
+        let E::Block(body, _) = result.kind else { return None };
+        let E::If(test, yes, Some(no)) = body.expr?.kind else { return None };
+        let E::MethodCall(test, value, [], _) = utils::hir::unwrap_drop_temps(test).kind else {
+            return None;
+        };
+        let E::Block(yes, _) = yes.kind else { return None };
+        let E::Block(no, _) = no.kind else { return None };
+        let E::Call(empty, []) = yes.expr?.kind else { return None };
+        let E::Call(cursor, [cast, len_hint]) = no.expr?.kind else { return None };
+        let E::Cast(ptr, _) = cast.kind else { return None };
+        let types = self.tcx.typeck(id.owner);
+        let ty::Adt(adt, params) = types.expr_ty(result).kind() else { return None };
+        let (slice, element) = utils::ir::array_of_as_ptr(input, &self.ast_to_hir, self.tcx)?;
+        let method = |expr, name: &str| matches!(*types.expr_ty(expr).kind(), ty::FnDef(def, _) if self.tcx.item_name(def).as_str() == name);
+        if !adt.did().is_local()
+            || self.tcx.def_path_str(adt.did()) != "slice_cursor::SliceCursor"
+            || params.types().next()? != element
+            || !(element == self.tcx.types.i8 || element == self.tcx.types.u8)
+            || !yes.stmts.is_empty()
+            || !no.stmts.is_empty()
+            || test.ident.as_str() != "is_null"
+            || !method(empty, "empty")
+            || !method(cursor, "from_raw_parts")
+            || utils::hir::local_id(value)? != id
+            || utils::hir::local_id(ptr)? != id
+            || utils::hir::eval_to_int(len_hint, self.tcx) != Some(2_000_000)
+        {
+            return None;
+        }
+        let slice = pprust::expr_to_string(slice);
+        let needle = pprust::expr_to_string(needle);
+        let len = pprust::expr_to_string(len);
+        Some(utils::expr!(
+            "{{
+            let __bytes = &({slice})[..];
+            let __byte = ({needle}) as u8;
+            __bytes[..{len}].iter().position(|&b| b as u8 == __byte)
+                .map_or_else(crate::slice_cursor::SliceCursor::empty,
+                    |i| crate::slice_cursor::SliceCursor::new(&__bytes[i..]))
+        }}"
         ))
     }
 

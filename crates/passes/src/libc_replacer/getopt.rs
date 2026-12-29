@@ -8,6 +8,7 @@ use utils::ir::{AstToHir, path_uses};
 use super::*;
 
 mod arguments;
+mod stored;
 
 #[derive(Default)]
 struct Sites<'a> {
@@ -60,7 +61,7 @@ impl<'a> Visitor<'a> for Collect<'a, '_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Plan {
     // Functions that declare, mutably borrow or only read the same parser.
     functions: FxHashMap<LocalDefId, Function>,
@@ -69,14 +70,17 @@ struct Plan {
     skip: FxHashSet<HirId>,
     copies: FxHashMap<HirId, Stmt>,
     views: FxHashMap<HirId, String>,
+    locals: FxHashMap<HirId, (Ty, Expr)>,
+    stored: stored::Strings,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Function {
     argv: Option<(usize, String)>,
     prefix: Vec<Stmt>,
     params: Vec<Param>,
     lifetime: bool,
+    returns_slots: bool,
     wrapper: bool,
     project: Option<(HirId, Vec<Stmt>)>,
 }
@@ -218,6 +222,9 @@ impl Sites<'_> {
             }
         }
         let slots = self.arguments(tcx, &mut plan, wrapper_call, to_scanner, argv, exports)?;
+        if exports.is_empty() {
+            self.stored_strings(tcx, &mut plan, &reachable);
+        }
         let mut invoke = format!(
             "___options.{name}(&mut {slots}[..{argc} as usize], ::bytemuck::cast_slice({short})"
         );
@@ -439,6 +446,12 @@ fn only_caller(tcx: TyCtxt<'_>, f: LocalDefId) -> Option<HirId> {
 }
 
 impl Plan {
+    fn argument_slice(&mut self, id: HirId) -> bool {
+        self.locals
+            .insert(id, (utils::ty!("&[&[i8]]"), expr!("&[]")))
+            .is_none()
+    }
+
     fn function(&mut self, f: LocalDefId) -> &mut Function {
         self.functions.entry(f).or_default()
     }
@@ -487,6 +500,9 @@ struct Apply<'a> {
 
 impl MutVisitor for Apply<'_> {
     fn visit_item(&mut self, item: &mut Item) {
+        if let Some(id) = self.map.global_map.get(&item.id) {
+            self.plan.stored.item(*id, item);
+        }
         if let ItemKind::Fn(f) = &mut item.kind
             && let Some(body) = &mut f.body
             && let Some(id) = self.map.global_map.get(&item.id)
@@ -497,6 +513,10 @@ impl MutVisitor for Apply<'_> {
             }
             if edits.lifetime {
                 f.generics.params.insert(0, utils::ty_param!("'___args"));
+            }
+            if edits.returns_slots {
+                f.generics.params.insert(0, utils::ty_param!("'___slots"));
+                f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("&'___slots [&'___args [i8]]")));
             }
             f.sig.decl.inputs.extend(edits.params);
             if edits.wrapper {
@@ -515,7 +535,23 @@ impl MutVisitor for Apply<'_> {
         mut_visit::walk_item(self, item);
     }
 
+    fn visit_local(&mut self, local: &mut Local) {
+        if let Some(id) = self.map.local_map.get(&local.id)
+            && let Some((ty, init)) = self.plan.locals.remove(id)
+        {
+            local.ty = Some(P(ty));
+            local.kind = LocalKind::Init(P(init));
+        }
+        mut_visit::walk_local(self, local);
+    }
+
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let StmtKind::Semi(e) = &stmt.kind
+            && let Some(id) = self.map.local_map.get(&e.id)
+            && self.plan.skip.contains(id)
+        {
+            return smallvec::smallvec![];
+        }
         if let StmtKind::Let(local) = &stmt.kind
             && let Some(id) = self.map.local_map.get(&local.id)
         {
@@ -592,6 +628,7 @@ impl TransformVisitor<'_> {
             };
             apply.visit_crate(krate);
             self.option_views.extend(apply.plan.views);
+            self.error_names.extend(apply.plan.stored.error_names);
             self.proctor_libc = true;
             self.bytemuck = true;
         }

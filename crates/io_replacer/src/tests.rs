@@ -2733,6 +2733,33 @@ unsafe fn write(path: *const i8, use_file: bool) {
 }
 
 #[test]
+fn global_writer_borrows_across_calls() {
+    run_test(
+        r#"
+static mut OUT: *mut FILE = 0 as *const FILE as *mut FILE;
+unsafe fn setup(path: *const i8) {
+    OUT = stderr;
+    if !path.is_null() {
+        OUT = fopen(path, b"w\0".as_ptr() as *const i8);
+        if OUT.is_null() { return; }
+    }
+}
+unsafe fn emit(stream: *mut FILE) { fputc(65, stream); }
+unsafe fn write() {
+    emit(OUT);
+    fflush(OUT);
+}
+"#,
+        &[
+            "Option<Box<dyn std::io::Write>>",
+            "(OUT).as_mut()",
+            "std::io::Write::flush",
+        ],
+        &["Box::leak", "*mut dyn", "FILE"],
+    );
+}
+
+#[test]
 fn test_stdout_stderr() {
     run_test(
         r#"
