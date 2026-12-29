@@ -16,13 +16,18 @@ fn row_element(ty: ty::Ty<'_>) -> Option<ty::Ty<'_>> {
     elem.is_numeric().then_some(*elem)
 }
 
+// The holder of a duplicated string may only expose read access to its bytes.
+fn storage_field<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    storage_pointer(tcx, ty)
+        || matches!(ty.kind(), ty::RawPtr(t, Mutability::Not) if *t == tcx.types.i8)
+}
+
 fn place(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<Place> {
     let ty = tcx.typeck(e.hir_id.owner).expr_ty(e);
-    if storage_pointer(tcx, ty) {
-        if let Some(slot) = hir_struct_field_slot(tcx, e) {
-            return Some(Place::Field(slot));
-        }
-    } else {
+    if matches!(e.kind, hir::ExprKind::Field(..)) && storage_field(tcx, ty) {
+        return hir_struct_field_slot(tcx, e).map(Place::Field);
+    }
+    if !storage_pointer(tcx, ty) {
         row_element(ty)?;
     }
     hir_unwrapped_local_id(e).map(Place::Local)
@@ -195,7 +200,7 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
                 let typeck = tcx.typeck(expr.hir_id.owner);
                 if let Some(struct_did) = hir_local_struct_did_from_ty(typeck.expr_ty(expr)) {
                     for field in fields {
-                        if storage_pointer(tcx, typeck.expr_ty_adjusted(field.expr))
+                        if storage_field(tcx, typeck.expr_ty_adjusted(field.expr))
                             && let Some(field_index) =
                                 hir_field_index_by_name(tcx, struct_did, field.ident.name)
                         {
@@ -319,7 +324,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         'owner: for (&owner, array) in &collector.arrays {
-            if array.initializers.is_empty() {
+            let Some(init) = array.initializers.first() else { continue };
+            // Const string fields are collected for the duplication check below.
+            if matches!(
+                tcx.typeck(init.hir_id.owner).expr_ty_adjusted(init).kind(),
+                ty::RawPtr(_, Mutability::Not)
+            ) {
                 continue;
             }
             // Without a resize, require indexed storage and matching cleanup.

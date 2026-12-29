@@ -1210,12 +1210,28 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     );
                     return;
                 }
+                if let Some(duplicate) = self.duplicated_string(hir_rhs.hir_id) {
+                    **rhs = duplicate;
+                    return;
+                }
                 if self.resized_arrays.record_moves.contains(&hir_rhs.hir_id) {
                     let empty = self.default_value_expr(typeck.expr_ty(hir_rhs));
                     **rhs = utils::expr!(
                         "::std::mem::replace(&mut {}, {})",
                         pprust::expr_to_string(rhs),
                         pprust::expr_to_string(&empty)
+                    );
+                    return;
+                }
+                if let Some(id) = hir_unwrapped_local_id(hir_rhs)
+                    && self.resized_arrays.record_reads.contains_key(&id)
+                    && hir_local_ids_in_expr(hir_lhs).contains(&id)
+                {
+                    // Evaluate a lookup borrowing the record before moving it.
+                    *expr = utils::expr!(
+                        "::std::mem::drop(::std::mem::replace(&mut {}, {}))",
+                        pprust::expr_to_string(lhs),
+                        pprust::expr_to_string(rhs)
                     );
                     return;
                 }
@@ -4853,33 +4869,48 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         Some(index)
     }
 
-    // The non-null results must project through the same existing &mut
-    // parameter. Stay within ordinary fields, indexing and Option borrows.
+    // All non-null results must borrow from the same mutable parameter.
     fn nullable_field_source(&mut self, did: LocalDefId) -> Option<usize> {
         let tcx = self.tcx;
         let ty = tcx.fn_sig(did).instantiate_identity().skip_binder();
         let ty::RawPtr(inner, Mutability::Mut) = ty.output().kind() else { return None };
         let mutable_ref = |ty: &ty::Ty<'_>| matches!(ty.kind(), ty::Ref(_, _, Mutability::Mut));
-        if inner.is_raw_ptr() || !ty.inputs().iter().any(mutable_ref) {
+        if inner.is_raw_ptr()
+            || self.array_views.indexed_sources.is_empty() && !ty.inputs().iter().any(mutable_ref)
+        {
             return None;
         }
         let typeck = tcx.typeck(did);
         let mut source = None;
         let mut nullable = false;
-        for value in return_values(tcx, did)? {
+        let mut values = return_values(tcx, did)?;
+        while let Some(value) = values.pop() {
+            if let Some((left, right)) = fresh_buffers::alternatives(value) {
+                values.extend([left, right]);
+                continue;
+            }
             if hir_is_null_like_ptr_arg(tcx, value) {
                 nullable = true;
                 continue;
             }
-            let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, field) =
-                hir_unwrap_casts(value).kind
-            else {
-                return None;
+            let mut base = match hir_unwrap_casts(value).kind {
+                hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, field)
+                    if typeck.expr_ty(field) == *inner =>
+                {
+                    let hir::ExprKind::Field(base, _) = field.kind else { return None };
+                    base
+                }
+                hir::ExprKind::Path(_)
+                    if typeck.expr_ty(value) == ty.output()
+                        && self
+                            .array_views
+                            .indexed_sources
+                            .contains_key(&hir_unwrapped_local_id(value)?) =>
+                {
+                    value
+                }
+                _ => return None,
             };
-            let hir::ExprKind::Field(mut base, _) = field.kind else { return None };
-            if typeck.expr_ty(field) != *inner {
-                return None;
-            }
             loop {
                 base = match base.kind {
                     hir::ExprKind::Field(e, _)
@@ -4898,8 +4929,26 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     _ => break,
                 };
             }
-            let id = hir_unwrapped_local_id(base)?;
-            if !mutable_ref(&typeck.node_type(id)) || *source.get_or_insert(id) != id {
+            // A lookup can lend either the whole element or a field of it.
+            // Trace that saved borrow back to its containing array.
+            let id =
+                hir_direct_raw_deref_local_id(base).or_else(|| hir_unwrapped_local_id(base))?;
+            let owner = if let Some(&array) = self.array_views.indexed_sources.get(&id) {
+                let hir::ExprKind::Field(base, _) = tcx.hir_expect_expr(array).kind else {
+                    return None;
+                };
+                let owner = hir_direct_raw_deref_local_id(base)?;
+                if self.effective_ptr_kind(owner) != Some(PtrKind::Ref(true)) {
+                    return None;
+                }
+                owner
+            } else {
+                if !mutable_ref(&typeck.node_type(id)) {
+                    return None;
+                }
+                id
+            };
+            if *source.get_or_insert(owner) != owner {
                 return None;
             }
         }
@@ -6391,7 +6440,21 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     unreachable!("non-optional pointer targets are handled before addr_of")
                 }
                 PtrCtx::Rhs(PtrKind::Raw(m)) => {
-                    if !need_cast && !ty_updated {
+                    // A raw slot may retain its *mut type even when every use
+                    // is a read. Keep the shared provenance of a field address.
+                    if m && !need_cast
+                        && rhs_inner_ty.is_numeric()
+                        && let hir::ExprKind::Field(base, _) = pe.hir_base.kind
+                        && let Some(local) = hir_direct_raw_deref_local_id(base)
+                        && matches!(
+                            self.effective_ptr_kind(local),
+                            Some(PtrKind::Ref(false) | PtrKind::OptRef(false))
+                        )
+                        && self.read_only_field_store(hir_ptr)
+                    {
+                        *ptr =
+                            utils::expr!("(&raw const ({})).cast_mut()", pprust::expr_to_string(e));
+                    } else if !need_cast && !ty_updated {
                         *ptr = utils::expr!(
                             "&raw {} ({})",
                             if m { "mut" } else { "const" },
@@ -9561,6 +9624,34 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 | hir::ExprKind::Ret(..) => true,
                 _ => false,
             };
+        }
+        false
+    }
+
+    fn read_only_field_store(&self, value: &hir::Expr<'tcx>) -> bool {
+        let mut current = value.hir_id;
+        for (id, node) in self.tcx.hir_parent_iter(current) {
+            match node {
+                hir::Node::Block(block) if block.expr.is_some_and(|e| e.hir_id == current) => {}
+                hir::Node::Expr(expr) => match expr.kind {
+                    hir::ExprKind::Block(..) | hir::ExprKind::If(..) => {}
+                    hir::ExprKind::Assign(lhs, rhs, _) if rhs.hir_id == current => {
+                        let Some(slot) = hir_struct_field_slot(self.tcx, lhs) else { return false };
+                        return !self.c_exposed_abi_fields.contains(&slot)
+                            && !self.c_exposed_thin_abi_fields.contains(&slot)
+                            && !self.c_exposed_cursor_abi_fields.contains(&slot)
+                            && !self.analysis.opaque_pointer_accesses.fields.contains(&slot)
+                            && self
+                                .analysis
+                                .mutability_result
+                                .struct_field_fact(slot.struct_did, slot.field_index, 0)
+                                .is_some_and(|fact| fact.is_immutable());
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+            current = id;
         }
         false
     }

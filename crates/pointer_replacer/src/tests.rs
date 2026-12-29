@@ -1651,6 +1651,98 @@ unsafe fn run() {
 }
 
 #[test]
+fn direct_lookup_borrows_a_record_name_before_moving_the_record() {
+    let code = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn strdup(src: *const i8) -> *mut i8;
+}
+#[derive(Clone, Copy)]
+struct Record { name: *const i8, code: i32 }
+#[derive(Clone, Copy)]
+struct Store { rows: *mut Record }
+#[derive(Clone, Copy)]
+struct Cursor { store: *mut Store, text: *const i8 }
+unsafe fn create(s: *mut Store) {
+    (*s).rows = calloc(1, core::mem::size_of::<Record>()) as *mut Record;
+}
+unsafe fn locate(rows: *mut Record, i: usize, name: *const i8) -> *mut Record {
+    if *name.add(0) != 0 { return &mut *rows.add(i) as *mut Record; }
+    return &mut *rows.add(0) as *mut Record;
+}
+unsafe fn put(s: *mut Store, name: *const i8) {
+    let mut row = locate((*s).rows, 0, name);
+    (*row).name = strdup(name);
+}
+unsafe fn read(s: *mut Store, name: *const i8) -> i32 {
+    (*locate((*s).rows, 0, name)).code
+}
+unsafe fn cursor(s: *mut Store) -> Cursor {
+    let mut cursor = Cursor { store: 0 as *mut Store, text: 0 as *const i8 };
+    cursor.store = s;
+    return cursor;
+}
+unsafe fn visit(c: *mut Cursor, i: usize) {
+    let mut s = (*c).store;
+    let mut row = &mut *(*s).rows.add(i) as *mut Record;
+    (*c).text = (*row).name;
+}
+unsafe fn grow(s: *mut Store) {
+    let mut next = calloc(2, core::mem::size_of::<Record>()) as *mut Record;
+    let mut row = *(*s).rows.add(0);
+    if !row.name.is_null() {
+        *locate(next, 1, row.name) = row;
+    }
+    free((*s).rows as *mut c_void);
+    (*s).rows = next;
+}
+unsafe fn destroy(s: *mut Store) {
+    free((*(*s).rows.add(0)).name as *mut c_void);
+    free((*s).rows as *mut c_void);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "locate<'",
+            "name: Option<Box<[i8]>>",
+            "text: &'",
+            "mem::replace",
+        ],
+        &["row.name = strdup(", "from_raw_parts"],
+    );
+    run_test(
+        &code.replace(
+            "row.name) = row;",
+            "row.name) = row; let _later = row.code;",
+        ),
+        &["name: *const i8"],
+        &["name: Option<Box<[i8]>>"],
+    );
+}
+
+#[test]
+fn lookup_returning_elements_of_different_arrays_has_no_single_source() {
+    run_test(
+        r#"
+struct Item { value: u32 }
+unsafe fn select(left: *mut Item, right: *mut Item, i: usize) -> *mut Item {
+    if i == 0 { return &mut *left.add(i) as *mut Item; }
+    return &mut *right.add(i) as *mut Item;
+}
+unsafe fn update(left: *mut Item, right: *mut Item, i: usize) {
+    (*select(left, right, i)).value = 1;
+}
+"#,
+        &["-> *mut crate::Item"],
+        &["select<'element>"],
+    );
+}
+
+#[test]
 fn numeric_record_array_borrowed_by_qsort_stays_owned() {
     run_test(
         r#"
@@ -8836,6 +8928,50 @@ pub unsafe fn run() -> i32 { get(&Settings { flag: 7 }) }
 }
 
 #[test]
+fn read_only_raw_field_can_point_into_a_shared_record() {
+    run_test(
+        r#"
+pub struct Record { number: i32 }
+pub struct View { pointer: *mut i32 }
+pub fn empty() -> View { View { pointer: std::ptr::null_mut() } }
+pub unsafe fn select(view: *mut View, record: *mut Record, other: *mut i32) {
+    (*view).pointer = if other.is_null() {
+        &mut (*record).number as *mut i32
+    } else { other };
+}
+pub unsafe fn project(view: *mut View, direct: *mut Record) {
+    (*view).pointer = &raw mut (*direct).number;
+}
+pub unsafe fn read(view: *mut View) -> i32 { *(*view).pointer }
+"#,
+        &[
+            "record: Option<&crate::Record>",
+            "direct: &crate::Record",
+            "pointer: *mut i32",
+            "&raw const",
+        ],
+        &["&raw mut"],
+    );
+}
+
+#[test]
+fn writable_raw_field_keeps_a_mutable_record_address() {
+    run_test(
+        r#"
+pub struct Record { number: i32 }
+pub struct View { pointer: *mut i32 }
+pub fn empty() -> View { View { pointer: std::ptr::null_mut() } }
+pub unsafe fn select(view: *mut View, record: *mut Record) {
+    (*view).pointer = &mut (*record).number as *mut i32;
+}
+pub unsafe fn write(view: *mut View) { *(*view).pointer = 1; }
+"#,
+        &["pointer: *mut i32", "&raw mut"],
+        &["&raw const"],
+    );
+}
+
+#[test]
 fn test_rewriter_preserves_address_taken_field_base_for_promoted_struct_param() {
     run_test(
         r#"
@@ -9269,6 +9405,58 @@ unsafe fn bump(found: bool) {
             "lookup(((row).as_deref_mut()).unwrap()",
         ],
         &["-> *mut i32"],
+    );
+}
+
+#[test]
+fn nullable_return_traces_the_borrow_through_a_slot_lookup() {
+    let code = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+#[derive(Clone, Copy)]
+struct Row { n: i32 }
+struct Store { rows: *mut Row }
+unsafe fn locate(rows: *mut Row, i: usize) -> *mut Row {
+    return &mut *rows.add(i) as *mut Row;
+}
+unsafe fn lookup(store: *mut Store, i: usize) -> *mut i32 {
+    let mut row = locate((*store).rows, i);
+    return if (*row).n != 0 { &mut (*row).n } else { 0 as *mut i32 };
+}
+unsafe fn use_store(s: *mut Store) {
+    (*s).rows = calloc(2, core::mem::size_of::<Row>()) as *mut Row;
+    (*(*s).rows.add(1)).n = 1;
+    let mut value = lookup(s, 1);
+    if !value.is_null() { *value += 1; }
+    free((*s).rows as *mut c_void);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "-> Option<&'buffer mut i32>",
+            "let mut value: Option<&mut i32>",
+        ],
+        &["-> *mut i32", "&raw mut"],
+    );
+    let whole = code
+        .replace("-> *mut i32", "-> *mut Row")
+        .replace(
+            "return if (*row).n != 0 { &mut (*row).n } else { 0 as *mut i32 };",
+            "if (*row).n == 0 { return 0 as *mut Row; } return row;",
+        )
+        .replace("*value += 1", "(*value).n += 1");
+    run_test(
+        &whole,
+        &[
+            "-> Option<&'buffer mut crate::Row>",
+            "let mut value: Option<&mut crate::Row>",
+        ],
+        &["-> *mut Row"],
     );
 }
 

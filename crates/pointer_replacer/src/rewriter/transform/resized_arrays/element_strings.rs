@@ -3,7 +3,21 @@ use super::*;
 impl<'tcx> TransformVisitor<'_, 'tcx> {
     // A cursor can lend out an element's string for the lifetime of its
     // shared owner. Check the actual projection chain, not just its types.
-    fn cursor_source(&self, base: &'tcx hir::Expr<'tcx>) -> Option<StructFieldSlot> {
+    fn cursor_source(&self, entry: HirId, moves: &[HirId]) -> Option<StructFieldSlot> {
+        let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(entry) else { return None };
+        let init = hir_unwrap_casts(stmt.init?);
+        let load = match init.kind {
+            hir::ExprKind::AddrOf(_, _, load)
+                if self.effective_ptr_kind(entry) == Some(PtrKind::Ref(false)) =>
+            {
+                load
+            }
+            hir::ExprKind::Unary(UnOp::Deref, _) if !moves.contains(&init.hir_id) => init,
+            _ => return None,
+        };
+        let base = element_array(load)?;
+        let field = hir_struct_field_slot(self.tcx, base)?;
+        self.resized_arrays.fields.get(&field)?;
         let owner = hir_projection_root_local_id(base)?;
         let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(owner) else { return None };
         let slot = hir_struct_field_slot(self.tcx, stmt.init?)?;
@@ -13,13 +27,44 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             .then_some(slot)
     }
 
-    // Moving to a replacement array empties the old element. Ordinary
-    // projection-only reads borrow an element instead of cloning its owner.
-    fn element_copy(
+    fn lookup_array(&self, lookup: &hir::Expr<'_>) -> Option<HirId> {
+        let hir::ExprKind::Call(_, args) = lookup.kind else { return None };
+        let sig = self
+            .sig_decs
+            .data
+            .get(&hir_called_local_fn(self.tcx, lookup)?)?;
+        if sig.output_dec != Some(PtrKind::Ref(true)) {
+            return None;
+        }
+        let lifetime = sig.output_lifetime?;
+        let index = sig
+            .input_lifetimes
+            .iter()
+            .position(|&l| l == Some(lifetime))?;
+        hir_unwrapped_local_id(args.get(index)?)
+    }
+
+    fn replaces_array(
         &self,
         collector: &Collector<'tcx>,
-        copy: HirId,
-    ) -> Option<(HirId, &'tcx hir::Expr<'tcx>, bool)> {
+        source: StructFieldSlot,
+        base: &hir::Expr<'_>,
+        target: HirId,
+        after: rustc_span::BytePos,
+    ) -> bool {
+        let Some(array) = collector.arrays.get(&Place::Field(source)) else { return false };
+        self.effective_ptr_kind(target) == Some(PtrKind::BoxedSlice)
+            && array.initializers.iter().any(|init| {
+                hir_unwrapped_local_id(init) == Some(target)
+                    && init.span.lo() > after
+                    && matches!(parent_expr(self.tcx, init.hir_id).map(|e| e.kind),
+                        Some(hir::ExprKind::Assign(lhs, _, _)) if same_place(lhs, base))
+            })
+    }
+
+    // Moving to a replacement array empties the old element. Ordinary
+    // projection-only reads borrow an element instead of cloning its owner.
+    fn element_copy(&self, collector: &Collector<'tcx>, copy: HirId) -> Option<(HirId, bool)> {
         use hir::ExprKind as E;
         let tcx = self.tcx;
         let hir::Node::Expr(load) = tcx.hir_node(copy) else { return None };
@@ -30,9 +75,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(copy) else { return None };
         let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
-        let mut moved = false;
+        let mut destination = None;
         for path in path_uses(tcx, Res::Local(id)) {
-            if moved {
+            // HIR visits the value before the destination. The destination
+            // lookup can read this record before the move, but later code cannot.
+            if let Some(dst) = destination
+                && !tcx.hir_parent_iter(path).any(|(parent, _)| parent == dst)
+            {
                 return None;
             }
             let usage = parent_expr(tcx, path)?;
@@ -46,24 +95,20 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 continue;
             }
             let E::Assign(dst, rhs, _) = usage.kind else { return None };
-            let target = hir_unwrapped_local_id(element_array(dst)?)?;
-            if rhs.hir_id != path
-                || self.effective_ptr_kind(target) != Some(PtrKind::BoxedSlice)
-                || !collector
-                    .arrays
-                    .get(&Place::Field(source))?
-                    .initializers
-                    .iter()
-                    .any(|init| {
-                        hir_unwrapped_local_id(init) == Some(target)
-                            && init.span.lo() > usage.span.hi()
-                    })
+            let E::Unary(UnOp::Deref, pointer) = dst.kind else { return None };
+            let target = match pointer.kind {
+                E::Call(..) => self.lookup_array(pointer)?,
+                _ => hir_unwrapped_local_id(element_array(dst)?)?,
+            };
+            if destination.is_some()
+                || rhs.hir_id != path
+                || !self.replaces_array(collector, source, base, target, usage.span.hi())
             {
                 return None;
             }
-            moved = true;
+            destination = Some(dst.hir_id);
         }
-        Some((id, base, moved))
+        Some((id, destination.is_some()))
     }
 
     // The same move can go through two saved pointers: one element of the
@@ -81,27 +126,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         };
         let base = element_array(load)?;
         let field = hir_struct_field_slot(tcx, base)?;
-        let lookup = dst_stmt.init?;
-        let E::Call(_, args) = lookup.kind else { return None };
-        let sig = self.sig_decs.data.get(&hir_called_local_fn(tcx, lookup)?)?;
-        let lifetime = sig.output_lifetime?;
-        let index = sig
-            .input_lifetimes
-            .iter()
-            .position(|&l| l == Some(lifetime))?;
-        let target = hir_unwrapped_local_id(args.get(index)?)?;
+        let target = self.lookup_array(dst_stmt.init?)?;
         if self.resized_arrays.fields.get(&field) != Some(&PtrKind::BoxedSlice)
-            || self.effective_ptr_kind(target) != Some(PtrKind::BoxedSlice)
-            || sig.output_dec != Some(PtrKind::Ref(true))
             || self.effective_ptr_kind(dest) != Some(PtrKind::Ref(true))
             || !uninterrupted_borrow(tcx, base, rhs.span.hi(), &[])
-            || !collector
-                .arrays
-                .get(&Place::Field(field))?
-                .initializers
-                .iter()
-                .any(|e| hir_unwrapped_local_id(e) == Some(target) && e.span.lo() > rhs.span.hi()
-                    && matches!(parent_expr(tcx,e.hir_id).map(|x| x.kind), Some(E::Assign(lhs,_,_)) if same_place(lhs,base)))
+            || !self.replaces_array(collector, field, base, target, rhs.span.hi())
         {
             return None;
         }
@@ -123,8 +152,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some(src)
     }
 
-    // An allocation duplicated from a borrowed string belongs to the
-    // record once the initializing local hands it off. Check every use of
+    // A duplicated string belongs to the record when initialized directly
+    // or handed off by the allocating local. Check every use of
     // both the string and the containing records before dropping Copy.
     pub(super) fn infer_element_string(
         &mut self,
@@ -142,19 +171,28 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return None;
         }
         let [source] = array.initializers.as_slice() else { return None };
-        let owner = hir_unwrapped_local_id(source)?;
-        let local = collector.arrays.get(&Place::Local(owner))?;
-        let [call] = local.initializers.as_slice() else { return None };
+        let owner = hir_unwrapped_local_id(source);
+        let typeck = tcx.typeck(source.hir_id.owner);
+        let call = if let Some(owner) = owner {
+            let local = collector.arrays.get(&Place::Local(owner))?;
+            let [call] = local.initializers.as_slice() else { return None };
+            let (&handoff, earlier) = local.uses.split_last()?;
+            if handoff != source.hir_id
+                || !earlier.iter().all(|&id| self.borrow_only_use(id))
+                || typeck.node_type(owner) != typeck.expr_ty(call)
+            {
+                return None;
+            }
+            *call
+        } else {
+            let E::Assign(..) = parent_expr(tcx, source.hir_id)?.kind else { return None };
+            *source
+        };
         let E::Call(_, [arg]) = call.kind else { return None };
         let bytes = hir_unwrapped_local_id(arg)?;
-        let (&handoff, earlier) = local.uses.split_last()?;
-        let typeck = tcx.typeck(owner.owner);
         if !hir_call_matches_foreign_name(tcx, call, "strdup")
             || self.effective_ptr_kind(bytes) != Some(PtrKind::Slice(false))
-            || handoff != source.hir_id
-            || !earlier.iter().all(|&id| self.borrow_only_use(id))
-            || typeck.node_type(owner) != typeck.expr_ty(call)
-            || !matches!(typeck.node_type(owner).kind(),ty::RawPtr(t,Mutability::Mut) if *t==tcx.types.i8)
+            || !matches!(typeck.expr_ty(call).kind(),ty::RawPtr(t,Mutability::Mut) if *t==tcx.types.i8)
         {
             return None;
         }
@@ -167,11 +205,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 moves.push(copy);
                 continue;
             }
-            let (id, base, moved) = self.element_copy(collector, copy)?;
+            let (id, moved) = self.element_copy(collector, copy)?;
             if moved {
                 moves.push(copy);
             }
-            reads.push((id, copy, base));
+            reads.push((id, copy));
         }
         if moves.is_empty() {
             return None;
@@ -185,10 +223,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 E::Assign(lhs, rhs, _) if rhs.hir_id == path => {
                     let cursor = hir_struct_field_slot(tcx, lhs)?;
                     let entry = hir_projection_root_local_id(rhs)?;
-                    let (_, _, base) = reads
-                        .iter()
-                        .find(|&&(id, copy, _)| entry == id && !moves.contains(&copy))?;
-                    let source = self.cursor_source(base)?;
+                    let source = self.cursor_source(entry, &moves)?;
                     if source.struct_did != cursor.struct_did
                         || view.replace((cursor, source)).is_some()
                     {
@@ -229,10 +264,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         self.resized_arrays.borrowed_addresses.extend(addresses);
         self.resized_arrays
             .duplicates
-            .insert(owner, tcx.hir_name(bytes));
-        self.resized_arrays
-            .record_reads
-            .extend(reads.into_iter().map(|(id, copy, _)| (id, copy)));
+            .insert(owner.unwrap_or(call.hir_id), tcx.hir_name(bytes));
+        self.resized_arrays.record_reads.extend(reads);
         self.resized_arrays.record_moves.extend(moves);
         for src in borrowed_moves {
             self.set_ownership_binding(src, PtrKind::Ref(true), DecisionReason::BorrowPromotedMut);
@@ -240,21 +273,28 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         self.resized_arrays
             .fields
             .insert(slot, PtrKind::OptBoxedSlice);
-        self.raw_bridge_bindings.remove(&owner);
-        self.set_ownership_binding(
-            owner,
-            PtrKind::OptBoxedSlice,
-            DecisionReason::OwningArrayBoxedSlice,
-        );
+        if let Some(owner) = owner {
+            self.raw_bridge_bindings.remove(&owner);
+            self.set_ownership_binding(
+                owner,
+                PtrKind::OptBoxedSlice,
+                DecisionReason::OwningArrayBoxedSlice,
+            );
+        }
         Some(())
     }
 
+    pub(in super::super) fn duplicated_string(&self, id: HirId) -> Option<Expr> {
+        let bytes = self.resized_arrays.duplicates.get(&id)?;
+        Some(utils::expr!(
+            "Some({bytes}.iter().copied().take_while(|&b| b != 0).chain([0]).collect::<Vec<_>>().into_boxed_slice())"
+        ))
+    }
+
     pub(in super::super) fn rewrite_record_local(&self, id: HirId, local: &mut Local) -> bool {
-        if let Some(bytes) = self.resized_arrays.duplicates.get(&id) {
+        if let Some(duplicate) = self.duplicated_string(id) {
             local.ty = Some(P(utils::ty!("Option<Box<[i8]>>")));
-            local.kind = LocalKind::Init(P(utils::expr!(
-                "Some({bytes}.iter().copied().take_while(|&b| b != 0).chain([0]).collect::<Vec<_>>().into_boxed_slice())"
-            )));
+            local.kind = LocalKind::Init(P(duplicate));
             return true;
         }
         if let Some(copy) = self.resized_arrays.record_reads.get(&id)

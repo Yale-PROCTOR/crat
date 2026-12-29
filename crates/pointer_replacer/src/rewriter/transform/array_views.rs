@@ -20,6 +20,7 @@ struct ReturnedView {
 #[derive(Default)]
 pub(super) struct ArrayViews {
     methods: FxHashMap<LocalDefId, View>,
+    pub(super) indexed_sources: FxHashMap<HirId, HirId>,
     pub(super) calls: FxHashMap<HirId, bool>,
     pub(super) c_strings: FxHashSet<HirId>,
     pub(super) returned: FxHashMap<LocalDefId, usize>,
@@ -175,31 +176,39 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if sig.signature_locked || sig.output_dec != Some(PtrKind::Raw(true)) {
             return None;
         }
-        let value = sole_return_value(tcx, did)?;
-        let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, place) = hir_unwrap_casts(value).kind
-        else {
-            return None;
-        };
-        let E::Unary(UnOp::Deref, pointer) = place.kind else { return None };
-        let E::MethodCall(method, array, [_], _) = pointer.kind else { return None };
-        let (_, index) = param_index_for_binding(tcx, hir_unwrapped_local_id(array)?)?;
-        let ty = tcx.typeck(did).expr_ty(pointer);
+        let ty = tcx
+            .fn_sig(did)
+            .instantiate_identity()
+            .skip_binder()
+            .output();
         let ty::RawPtr(elem, Mutability::Mut) = *ty.kind() else { return None };
         hir_local_struct_did_from_ty(elem)?;
-        if !matches!(method.ident.as_str(), "add" | "offset")
-            || sig.input_decs[index] != Some(PtrKind::Slice(true))
-            || tcx.typeck(did).expr_ty(array) != ty
-            || tcx
-                .fn_sig(did)
-                .instantiate_identity()
-                .skip_binder()
-                .output()
-                != ty
-        {
+        let mut source = None;
+        for value in return_values(tcx, did)? {
+            let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, place) =
+                hir_unwrap_casts(value).kind
+            else {
+                return None;
+            };
+            let E::Unary(UnOp::Deref, pointer) = place.kind else { return None };
+            let E::MethodCall(method, array, [_], _) = pointer.kind else { return None };
+            let (_, index) = param_index_for_binding(tcx, hir_unwrapped_local_id(array)?)?;
+            if !matches!(method.ident.as_str(), "add" | "offset")
+                || sig.input_decs[index] != Some(PtrKind::Slice(true))
+                || tcx.typeck(did).expr_ty(array) != ty
+                || tcx.typeck(did).expr_ty(pointer) != ty
+                || *source.get_or_insert(index) != index
+            {
+                return None;
+            }
+        }
+        let index = source?;
+        let paths = path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()));
+        if paths.is_empty() {
             return None;
         }
         let mut callers = Vec::new();
-        for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
+        for path in paths {
             let call = parent_expr(tcx, path)?;
             let E::Call(_, args) = call.kind else { return None };
             let array = args.get(index)?;
@@ -212,31 +221,42 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 E::Path(_) => self.effective_ptr_kind(hir_unwrapped_local_id(array)?),
                 _ => None,
             };
-            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(call.hir_id) else { return None };
-            let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
-            let uses = path_uses(tcx, Res::Local(id));
             if hir_called_local_fn(tcx, call) != Some(did)
                 || !matches!(source, Some(PtrKind::Slice(true) | PtrKind::BoxedSlice))
-                || byte_slice_arrays::captured(tcx, id)
-                || !resized_arrays::uninterrupted_borrow(
-                    tcx,
-                    array,
-                    tcx.hir_span(*uses.last()?).hi(),
-                    &[],
-                )
-                || !uses.into_iter().all(|p| {
-                    matches!(
-                        parent_expr(tcx, p).map(|e| e.kind),
-                        Some(E::Unary(UnOp::Deref, _))
-                    )
-                })
             {
                 return None;
             }
-            callers.push(id);
-        }
-        if callers.is_empty() {
-            return None;
+            let end = if let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(call.hir_id) {
+                let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
+                if byte_slice_arrays::captured(tcx, id) {
+                    return None;
+                }
+                let uses = path_uses(tcx, Res::Local(id));
+                let last = *uses.last()?;
+                for p in uses {
+                    match parent_expr(tcx, p)?.kind {
+                        E::Unary(UnOp::Deref, _) => {}
+                        E::Ret(_)
+                            if p == last
+                                && self.sig_decs.data.get(&id.owner.def_id)?.output_dec
+                                    == Some(PtrKind::Raw(true)) => {}
+                        _ => return None,
+                    }
+                }
+                callers.push((id, array.hir_id));
+                tcx.hir_span(last).hi()
+            } else {
+                let deref = parent_expr(tcx, call.hir_id)?;
+                if !matches!(deref.kind, E::Unary(UnOp::Deref, _))
+                    || !matches!(self.expr_ctx(deref), ExprCtx::Lvalue | ExprCtx::Rvalue)
+                {
+                    return None;
+                }
+                deref.span.hi()
+            };
+            if !resized_arrays::uninterrupted_borrow(tcx, array, end, &[]) {
+                return None;
+            }
         }
         let sig = self.sig_decs.data.get_mut(&did)?;
         let lifetime = *sig.input_lifetimes[index].get_or_insert_with(|| Symbol::intern("element"));
@@ -251,7 +271,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             DecisionReason::ReturnBorrowLifetimePlan,
             None,
         );
-        for id in callers {
+        for (id, array) in callers {
+            self.array_views.indexed_sources.insert(id, array);
             self.set_ownership_binding(
                 id,
                 PtrKind::Ref(true),
