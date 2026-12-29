@@ -1046,6 +1046,7 @@ unsafe fn launch(child:bool, data:&mut [u8])->i32 {
 #[test]
 fn pipe_file_actions_borrow_both_local_and_forwarded_descriptors() {
     let code = r#"
+const OUTPUT: i32 = 1;
 extern "C" {
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn posix_spawn_file_actions_adddup2(actions: *mut (), fd: i32, target: i32) -> i32;
@@ -1053,13 +1054,15 @@ extern "C" {
     fn close(fd: i32) -> i32;
 }
 unsafe fn redirect(actions: *mut (), src: i32) {
-    posix_spawn_file_actions_adddup2(actions, src, 1);
+    posix_spawn_file_actions_adddup2(actions, src, OUTPUT);
+    if OUTPUT == src { return; }
+    posix_spawn_file_actions_addclose(actions, src);
 }
 unsafe fn launch(actions: *mut (), flags: i32) {
     let mut ends = [0; 2];
     if pipe2(ends.as_mut_ptr(), flags) < 0 { return; }
     redirect(actions, ends[1]);
-    posix_spawn_file_actions_addclose(actions, ends[0]);
+    if ends[0] != OUTPUT { posix_spawn_file_actions_addclose(actions, ends[0]); }
     close(ends[0]);
     close(ends[1]);
 }
@@ -1070,12 +1073,18 @@ unsafe fn launch(actions: *mut (), flags: i32) {
             "unistd::pipe2",
             "OFlag::from_bits_retain(flags)",
             "BorrowedFd",
-            "AsRawFd::as_raw_fd",
+            "OUTPUT == ::std::os::fd::AsRawFd::as_raw_fd",
+            "!= OUTPUT",
             "ends[1].take()",
         ],
-        &["close(ends", "from_raw_fd"],
+        &["close(ends", "from_raw_fd", "ends[0] != OUTPUT"],
     );
     assert!(res.dependencies.nix_fs);
+    run_test(
+        &code.replace("ends[0] != OUTPUT", "ends[0] != flags"),
+        &["pipe2(ends.as_mut_ptr()", "ends[0] != flags"],
+        &["OwnedFd", "BorrowedFd", "::nix::"],
+    );
 }
 
 #[test]

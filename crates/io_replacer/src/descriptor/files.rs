@@ -42,6 +42,11 @@ impl Handle {
             Self::Borrow => name.to_owned(),
         }
     }
+
+    fn raw_fd(self, name: &str) -> Expr {
+        let view = self.borrow(name);
+        expr!("::std::os::fd::AsRawFd::as_raw_fd(&({view}))")
+    }
 }
 
 #[derive(Default)]
@@ -472,6 +477,16 @@ impl TransformVisitor<'_> {
             plan.edits.insert(parent.hir_id, expr!("{name}.{method}()"));
             return Some(());
         }
+        // A redirection may skip closing its source if it is already the target.
+        if let E::Binary(op, lhs, rhs) = parent.kind
+            && matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne)
+            && matches!(kind, Handle::Pair | Handle::Borrow)
+        {
+            let target = if lhs.hir_id == value { rhs } else { lhs };
+            standard(utils::hir::eval_to_int(target, tcx)?)?;
+            plan.edits.insert(value, kind.raw_fd(&name));
+            return Some(());
+        }
         let E::Call(f, args) = parent.kind else { return None };
         let index = args.iter().position(|arg| arg.hir_id == value)?;
         let call_id = parent.hir_id;
@@ -492,9 +507,7 @@ impl TransformVisitor<'_> {
                 1
             ) | ("tcgetattr" | "tcsetattr", 0)
         ) {
-            let view = kind.borrow(&name);
-            plan.edits
-                .insert(value, expr!("::std::os::fd::AsRawFd::as_raw_fd(&({view}))"));
+            plan.edits.insert(value, kind.raw_fd(&name));
             return Some(());
         }
         if index != 0 {

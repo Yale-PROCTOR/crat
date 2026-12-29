@@ -83,6 +83,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         end_views: FxHashMap::default(),
         command_envs: FxHashMap::default(),
         statement_replacements: FxHashMap::default(),
+        before_statements: FxHashMap::default(),
         nix: false,
         nix_signal: false,
         nix_resource: false,
@@ -143,6 +144,7 @@ struct TransformVisitor<'tcx> {
     end_views: FxHashMap<HirId, strto::EndView>,
     command_envs: FxHashMap<HirId, String>,
     statement_replacements: FxHashMap<HirId, Stmt>,
+    before_statements: FxHashMap<HirId, Stmt>,
     nix: bool,
     nix_signal: bool,
     nix_resource: bool,
@@ -201,15 +203,23 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
-        if let StmtKind::Semi(call) = &stmt.kind
-            && let Some(id) = self.ast_to_hir.local_map.get(&call.id)
-            && let Some(replacement) = self.statement_replacements.remove(id)
+        let mut before = None;
+        if let StmtKind::Semi(e) | StmtKind::Expr(e) = &stmt.kind
+            && let Some(id) = self.ast_to_hir.local_map.get(&e.id)
         {
-            return smallvec::smallvec![replacement];
+            if matches!(stmt.kind, StmtKind::Semi(_))
+                && let Some(replacement) = self.statement_replacements.remove(id)
+            {
+                return smallvec::smallvec![replacement];
+            }
+            before = self.before_statements.remove(id);
         }
         let mut stmts = mut_visit::walk_flat_map_stmt(self, stmt);
         for stmt in &mut stmts {
             replace_assert_stmt(stmt);
+        }
+        if let Some(before) = before {
+            stmts.insert(0, before);
         }
         stmts
     }

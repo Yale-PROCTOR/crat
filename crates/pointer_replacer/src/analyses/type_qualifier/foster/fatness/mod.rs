@@ -87,8 +87,18 @@ fn private_spawn_path(
             .into_iter()
             .any(|id| {
                 let Some(call) = utils::hir::parent_expr(tcx, id) else { return false };
-                matches!(call.kind, ExprKind::Call(_, [_, path, _, _, _, env])
-                if path.hir_id == id && path.span == span && utils::hir::local_id(env).is_some())
+                let ExprKind::Call(_, [_, path, _, _, _, env]) = call.kind else { return false };
+                // C2Rust represents a local variable-length table as a Vec.
+                // Inherited environments follow the command-vector rewrite.
+                let table = match env.kind {
+                    ExprKind::MethodCall(m, receiver, [], _)
+                        if matches!(m.ident.as_str(), "as_ptr" | "as_mut_ptr") =>
+                    {
+                        receiver
+                    }
+                    _ => env,
+                };
+                path.hir_id == id && path.span == span && utils::hir::local_id(table).is_some()
             })
     })
 }

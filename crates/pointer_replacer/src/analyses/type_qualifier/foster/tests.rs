@@ -1,6 +1,35 @@
 use super::{fatness::fatness_analysis, mutability::mutability_analysis};
 
 #[test]
+fn private_spawn_paths_keep_their_extent_for_slice_backed_environments() {
+    let input = r#"
+extern "C" {
+    static mut environ: *const *mut i8;
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const u8, attrs: *const u8,
+        args: *const *mut i8, env: *const *mut i8) -> i32;
+}
+pub unsafe fn launch(path: *const i8, env: &[*mut i8]) -> i32 {
+    let mut pid = 0;
+    posix_spawn(&raw mut pid, path, std::ptr::null(), std::ptr::null(),
+        std::ptr::null(), env.as_ptr())
+}
+"#;
+    for (env, array) in [("env.as_ptr()", true), ("environ", false)] {
+        let code = input.replace("env.as_ptr()", env);
+        utils::compilation::run_compiler_on_str(&code, |tcx| {
+            let program = crate::rewriter::collect_input(tcx);
+            let fatness = fatness_analysis(&program);
+            let path = fatness
+                .function_facts(program.functions[0], tcx)
+                .nth(1)
+                .unwrap();
+            assert_eq!(path[0].is_arr(), array);
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn forwarded_format_preserves_only_string_argument_extents() {
     let input = r#"
 extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }

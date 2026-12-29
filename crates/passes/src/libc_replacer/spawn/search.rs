@@ -15,7 +15,7 @@ fn indexed(e: &Expr) -> Option<String> {
     Some(format!("{}[({}) as usize]", text(root), text(n)))
 }
 
-fn table_size(mut e: &Expr) -> Option<String> {
+pub(in crate::libc_replacer) fn table_size(mut e: &Expr) -> Option<String> {
     loop {
         e = match &unwrap_paren(e).kind {
             ExprKind::Call(_, args) if args.len() == 1 => &args[0],

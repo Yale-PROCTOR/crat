@@ -4,6 +4,7 @@ use utils::hir::{foreign_name, is_null_pointer, local_id};
 
 use super::*;
 mod search;
+pub(super) use search::table_size;
 
 pub(super) fn inherited_environment() -> &'static str {
     r#"::std::env::vars_os().map(|(key, value)| {
@@ -39,11 +40,15 @@ pub(super) fn local_callee(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Loca
     def.as_local().filter(|&id| !tcx.is_foreign_item(id))
 }
 
-pub(super) fn inherited(tcx: TyCtxt<'_>, mut e: &hir::Expr<'_>) -> bool {
+fn uncast<'a>(mut e: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
     while let E::Cast(arg, _) = e.kind {
         e = arg;
     }
-    matches!(e.kind, E::Path(hir::QPath::Resolved(_, p))
+    e
+}
+
+pub(super) fn inherited(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
+    matches!(uncast(e).kind, E::Path(hir::QPath::Resolved(_, p))
         if matches!(p.res, Res::Def(DefKind::Static { .. }, d)
             if tcx.is_foreign_item(d) && tcx.item_name(d).as_str() == "environ"))
 }
@@ -116,42 +121,71 @@ pub(super) fn null_checked_slice(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(
     .then_some((id, errno::eval_to_int(len, tcx)?))
 }
 
-pub(super) fn empty_spawn(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
-    let E::Call(_, [pid, path, actions, attr, argv, _]) = call.kind else { return false };
-    if foreign_name(tcx, call).is_none_or(|n| n.as_str() != "posix_spawn")
-        || base(pid).is_none()
-        || (!is_null_pointer(tcx, actions) && base(actions).is_none())
-        || (!is_null_pointer(tcx, attr) && base(attr).is_none())
+// Borrow a whole local array only when neither it nor its contents can be
+// changed through another use between initialization and the spawn.
+fn borrowed_array<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ptr: &hir::Expr<'_>,
+) -> Option<(HirId, &'tcx [hir::Expr<'tcx>])> {
+    let ptr = uncast(ptr);
+    let E::MethodCall(_, array, [], _) = ptr.kind else { return None };
+    let method = tcx
+        .typeck(ptr.hir_id.owner)
+        .type_dependent_def_id(ptr.hir_id)?;
+    if tcx.crate_name(method.krate).as_str() != "core"
+        || !matches!(tcx.item_name(method).as_str(), "as_ptr" | "as_mut_ptr")
     {
-        return false;
+        return None;
     }
-    let E::MethodCall(m, path, [], _) = path.kind else { return false };
-    if m.ident.as_str() != "as_ptr"
+    let id = local_id(array)?;
+    let uses = utils::ir::path_uses(tcx, Res::Local(id));
+    let values = utils::hir::local_values(tcx, id, &uses)?;
+    let [value] = values.as_slice() else { return None };
+    let E::Array(items) = value.source.kind else { return None };
+    (value.reads == [array.hir_id]).then_some((id, items))
+}
+
+fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<String>> {
+    let E::Call(_, [_, path, _, _, argv, _]) = call.kind else { return None };
+    let E::MethodCall(m, path, [], _) = path.kind else { return None };
+    if foreign_name(tcx, call)?.as_str() != "posix_spawn"
+        || m.ident.as_str() != "as_ptr"
         || !matches!(tcx.typeck(call.hir_id.owner).expr_ty(path).peel_refs().kind(),
             TyKind::Slice(elem) | TyKind::Array(elem, _) if *elem == tcx.types.i8)
     {
-        return false;
+        return None;
     }
-    let Some(id) = base(argv) else { return false };
-    let hir::Node::LetStmt(l) = tcx.parent_hir_node(id) else { return false };
-    let Some(hir::Expr {
-        kind: E::Array([value]),
-        ..
-    }) = l.init
-    else {
-        return false;
-    };
-    let mut ptr = value;
-    while let E::Cast(arg, _) = ptr.kind {
-        ptr = arg;
+    let (table, [args @ .., end]) = borrowed_array(tcx, argv)? else { return None };
+    if !matches!(tcx.typeck(table.owner).node_type(table).kind(),
+        TyKind::Array(elem, _) if matches!(elem.kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8))
+        || !is_null_pointer(tcx, uncast(end))
+    {
+        return None;
     }
-    is_null_pointer(tcx, ptr)
-        && utils::ir::path_uses(tcx, Res::Local(id))
-            .iter()
-            .all(|&use_id| {
-                tcx.hir_parent_iter(use_id)
-                    .any(|(parent, _)| parent == argv.hir_id)
-            })
+    // Only the final NULL slot disappears. An empty string still occupies
+    // one argument, even in the first position.
+    let mut strings = Vec::new();
+    for arg in args {
+        let bytes = if let E::Lit(lit) = uncast(arg).kind {
+            let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+            let bytes = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+            format!(r#"b"{}""#, bytes.to_bytes_with_nul().escape_ascii())
+        } else {
+            let (id, [.., end]) = borrowed_array(tcx, arg)? else { return None };
+            if !matches!(tcx.typeck(id.owner).node_type(id).kind(),
+                TyKind::Array(elem, _) if *elem == tcx.types.i8 || *elem == tcx.types.u8)
+                || !(matches!(uncast(end).kind, E::Lit(l) if matches!(l.node, LitKind::Byte(0)))
+                    || errno::eval_to_int(end, tcx) == Some(0))
+            {
+                return None;
+            }
+            format!("::bytemuck::cast_slice(&{})", tcx.hir_name(id))
+        };
+        strings.push(format!(
+            "::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()"
+        ));
+    }
+    Some(strings)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,7 +193,6 @@ enum Role {
     Actions,
     Attributes,
     Defaults,
-    Empty,
     Command,
     Shell,
     String,
@@ -179,6 +212,7 @@ impl Role {
 #[derive(Default)]
 struct Plan {
     roles: FxHashMap<HirId, Role>,
+    fixed_arguments: FxHashMap<HirId, Vec<String>>,
     helpers: FxHashMap<LocalDefId, usize>,
     sources: FxHashSet<HirId>,
 }
@@ -242,11 +276,11 @@ impl Plan {
             }
             base(path)?;
             let vector = base(argv)?;
-            if empty_spawn(tcx, call) {
+            if let Some(args) = fixed_arguments(tcx, call) {
                 if !inherited(tcx, env) {
                     plan.sources.insert(env.hir_id);
                 }
-                plan.roles.insert(vector, Role::Empty);
+                plan.fixed_arguments.insert(vector, args);
             } else {
                 if !inherited(tcx, env) {
                     return None;
@@ -331,7 +365,10 @@ impl Plan {
         }
         for call in &spawns {
             let E::Call(_, [_, _, _, _, argv, _]) = call.kind else { return None };
-            plan.roles.get(&base(argv)?)?;
+            let vector = base(argv)?;
+            if !plan.fixed_arguments.contains_key(&vector) {
+                plan.roles.get(&vector)?;
+            }
         }
         Some(plan)
     }
@@ -499,10 +536,11 @@ impl Rewrite<'_, '_> {
         let path = format!(
             "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice({path})).unwrap()"
         );
-        let vector = text(receiver(command));
-        let vector = if self.plan.roles.get(&base(argv)?) == Some(&Role::Empty) {
-            format!("&{vector}")
+        let id = base(argv)?;
+        let vector = if self.plan.fixed_arguments.contains_key(&id) {
+            format!("&{}", self.tcx.hir_name(id))
         } else {
+            let vector = text(receiver(command));
             format!(
                 "&({vector}).iter().take_while(|s| !s.is_empty()).map(|s|
               ::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice(s)).unwrap()
@@ -604,15 +642,18 @@ impl MutVisitor for Rewrite<'_, '_> {
             && let hir::PatKind::Binding(_, id, _, _) = l.pat.kind
         {
             let role = self.plan.roles.get(&id).copied();
-            let (ty, init) = match role {
-                Some(r @ (Role::Actions | Role::Attributes)) => {
+            let (ty, init) = match (role, self.plan.fixed_arguments.get(&id)) {
+                (Some(r @ (Role::Actions | Role::Attributes)), _) => {
                     (utils::ty!("Option<{}>", r.object()), expr!("None"))
                 }
-                Some(Role::Defaults) => (
+                (Some(Role::Defaults), _) => (
                     utils::ty!("::nix::sys::signal::SigSet"),
                     expr!("::nix::sys::signal::SigSet::empty()"),
                 ),
-                Some(Role::Empty) => (utils::ty!("[&::std::ffi::CStr; 0]"), expr!("[]")),
+                (_, Some(args)) => (
+                    utils::ty!("[&::std::ffi::CStr; {}]", args.len()),
+                    expr!("[{}]", args.join(", ")),
+                ),
                 _ => {
                     if self.plan.helpers.contains_key(&id.owner.def_id) {
                         self.search_local(local, id);

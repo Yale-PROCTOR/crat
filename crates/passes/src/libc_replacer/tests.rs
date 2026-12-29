@@ -3178,6 +3178,55 @@ unsafe fn launch(path: &[i8], fd: i32, signal: i32) -> i32 {
 }
 
 #[test]
+fn spawn_keeps_an_empty_first_argument_distinct_from_the_null_terminator() {
+    let code = r#"
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const (), attrs: *const (),
+        args: *const *mut i8, env: *const *mut i8) -> i32;
+}
+unsafe fn launch(path: &[i8]) -> i32 {
+    let mut pid = 0;
+    let mut empty: [i8; 1] = [b'\0' as i8];
+    let mut args: [*mut i8; 2] = [empty.as_mut_ptr(), 0 as *mut i8];
+    posix_spawn(&raw mut pid, path.as_ptr(), std::ptr::null(), std::ptr::null(), args.as_ptr(), environ)
+}
+"#;
+    let literal = code.replace(
+        "empty.as_mut_ptr()",
+        r#"b"\0" as *const u8 as *const i8 as *mut i8"#,
+    );
+    for (input, value) in [(code, "cast_slice(&empty)"), (&literal, r#"b"\x00""#)] {
+        run_test(
+            input,
+            &[
+                "[&::std::ffi::CStr; 1]",
+                value,
+                "::nix::spawn::posix_spawn(",
+            ],
+            &["args.as_ptr()", "empty.as_mut_ptr()"],
+        );
+    }
+    for unsupported in [
+        code.replace("posix_spawn(&raw", "empty[0] = 1; posix_spawn(&raw"),
+        format!(
+            r#"
+            trait Redirect {{ fn as_mut_ptr(&mut self) -> *mut i8; }}
+            impl Redirect for [i8; 1] {{
+                fn as_mut_ptr(&mut self) -> *mut i8 {{ std::ptr::null_mut() }}
+            }}
+            {code}
+        "#
+        ),
+        code.replace("args.as_ptr()", "args.as_ptr().add(1)"),
+        code.replace("0 as *mut i8", "empty.as_mut_ptr()"),
+        literal.replace(r#"b"\0""#, r#"b"x""#),
+    ] {
+        run_test(&unsupported, &["args.as_ptr()"], &["::nix::spawn::"]);
+    }
+}
+
+#[test]
 fn spawn_wait_preserves_status_and_leaves_unhandled_options_and_local_calls() {
     let result = run_test(
         r#"
@@ -3272,6 +3321,75 @@ unsafe fn render(dst: &mut [i8]) -> i32 {
             &unsupported,
             &["free(text.", "asprintf(&", "from_raw_parts("],
             &["::proctor_libc::fprintf", "p.push(0)"],
+        );
+    }
+}
+
+#[test]
+fn filtered_child_environment_borrows_the_snapshot_and_local_strings() {
+    let code = r#"
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn snprintf(out: *mut i8, n: usize, format: *const i8, ...) -> i32;
+    fn strncmp(a: *const i8, b: *const i8, length: usize) -> i32;
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const (), attrs: *const (),
+        argv: *const *mut i8, env: *const *mut i8) -> i32;
+}
+unsafe fn run(path: &[i8], key: &[i8], length: usize) -> i32 {
+    let args: [*mut i8; 1] = [std::ptr::null_mut()];
+    let mut pid = 0;
+    let mut value: [i8; 5] = [65, 61, -1, 0, 0];
+    let mut count = 0usize;
+    while !(*environ.offset(count as isize)).is_null() { count += 1; }
+    let mut env = std::vec::from_elem(std::ptr::null_mut(), count + 2);
+    let mut used = 0;
+    let mut i = 0;
+    while i < count {
+        if strncmp(*environ.offset(i as isize), key.as_ptr(), length) != 0 {
+            env[used] = *environ.offset(i as isize);
+            used += 1;
+        }
+        i += 1;
+    }
+    if length == 2 {
+        snprintf(value.as_mut_ptr(), 5, b"B=%d\0" as *const u8 as *const i8, 3);
+    }
+    env[used] = value.as_mut_ptr();
+    env[used + 1] = std::ptr::null_mut();
+    posix_spawn(&mut pid, path.as_ptr(), std::ptr::null(), std::ptr::null(), args.as_ptr(), env.as_ptr())
+}
+"#;
+    let heap = code.replace(
+        "let mut env = std::vec::from_elem(std::ptr::null_mut(), count + 2);",
+        "let mut env: Option<Box<[*mut i8]>> = None;
+        env = Some(std::iter::repeat_with(std::ptr::null_mut).take(count + 2).collect::<Vec<_>>().into_boxed_slice());
+        if env.is_none() { return -1; }",
+    ).replace("env[", "env.as_deref_mut().unwrap()[").replace("env.as_ptr()", "env.as_deref().unwrap().as_ptr()");
+    for input in [code, &heap] {
+        let result = run_test(
+            input,
+            &[
+                "proctor_libc::strncmp",
+                "as_bytes_with_nul()",
+                "as_c_str()",
+                "cast_slice(&value)",
+                "nix::spawn::posix_spawn(",
+                ".map_while(",
+            ],
+            &["environ.offset(", "value.as_mut_ptr()", "env.as_ptr()"],
+        );
+        assert_eq!(result.code.matches("vars_os()").count(), 1);
+    }
+    for unsupported in [
+        code.replace("used += 1;", "used += 1; let alias = env.as_ptr();"),
+        code.replace("i += 1;", "i += 1; let alias = environ;"),
+        code.replace("if length", "let alias = value.as_mut_ptr(); if length"),
+        code.replace("env[used + 1]", "value[0] = 0; env[used + 1]"),
+    ] {
+        run_test(
+            &unsupported,
+            &["environ.offset(", "value.as_mut_ptr()"],
+            &["vars_os()", "nix::spawn::posix_spawn("],
         );
     }
 }

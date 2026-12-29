@@ -43,6 +43,19 @@ fn pointer_source(mut e: &hir::Expr<'_>) -> HirId {
     }
 }
 
+fn inherited_entry(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(Res, HirId)> {
+    let E::Unary(hir::UnOp::Deref, ptr) = e.kind else { return None };
+    let E::MethodCall(m, env, [index], _) = ptr.kind else { return None };
+    let E::Path(hir::QPath::Resolved(_, path)) = env.kind else { return None };
+    let index = if let E::Cast(i, _) = index.kind {
+        i
+    } else {
+        index
+    };
+    (m.ident.as_str() == "offset" && spawn::inherited(tcx, env))
+        .then_some((path.res, local_id(index)?))
+}
+
 // Preserve the loop body and read a single snapshot on its first test.
 fn count_test(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
     let index = parent_expr(tcx, id)?;
@@ -51,18 +64,11 @@ fn count_test(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
     } else {
         index
     };
-    let E::MethodCall(m, env, [_], _) = access.kind else { return None };
     let deref = parent_expr(tcx, access.hir_id)?;
+    inherited_entry(tcx, deref)?;
     let test = parent_expr(tcx, deref.hir_id)?;
-    if spawn::inherited(tcx, env)
-        && m.ident.as_str() == "offset"
-        && matches!(deref.kind, E::Unary(hir::UnOp::Deref, _))
-        && matches!(test.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
-    {
-        Some(test.hir_id)
-    } else {
-        None
-    }
+    matches!(test.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+        .then_some(test.hir_id)
 }
 
 impl TransformVisitor<'_> {
@@ -77,7 +83,7 @@ impl TransformVisitor<'_> {
                     .is_some_and(|name| matches!(name.as_str(), "posix_spawn" | "posix_spawnp"))
             });
         let Some(site) = sites.next() else { return };
-        if sites.next().is_some() || !spawn::empty_spawn(tcx, site) {
+        if sites.next().is_some() {
             return;
         }
         let args = variadic::call_arguments(krate, &self.ast_to_hir);
@@ -105,15 +111,15 @@ impl TransformVisitor<'_> {
         let TyKind::Adt(adt, _) = tcx.typeck(table.owner).node_type(table).kind() else {
             return None;
         };
-        if !utils::ir::is_option(adt.did(), tcx)
-            || !matches!(stmt.init?.kind, E::Path(hir::QPath::Resolved(_, path)) if path.segments.last()?.ident.as_str() == "None")
-        {
+        let optional = utils::ir::is_option(adt.did(), tcx)
+            && matches!(stmt.init?.kind, E::Path(hir::QPath::Resolved(_, path)) if path.segments.last()?.ident.as_str() == "None");
+        if !optional && !tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()) {
             return None;
         }
         let mut plan = Plan::default();
         let mut allocation = None;
         let mut copy = None;
-        let mut end = None;
+        let mut stores = Vec::new();
         let mut checked = false;
         let mut updates = Vec::new();
         for &use_id in self.uses.locals.get(&table)? {
@@ -125,18 +131,24 @@ impl TransformVisitor<'_> {
             }
             let op = operation(tcx, use_id)?;
             match op.kind {
-                E::Assign(lhs, rhs, _) if lhs.hir_id == use_id && allocation.is_none() => {
+                E::Assign(lhs, rhs, _)
+                    if optional && lhs.hir_id == use_id && allocation.is_none() =>
+                {
                     let E::Call(_, [values]) = rhs.kind else { return None };
                     let E::MethodCall(m, _, [], _) = values.kind else { return None };
                     if m.ident.as_str() != "into_boxed_slice" {
                         return None;
                     }
-                    allocation = Some(op.hir_id);
+                    allocation = Some(rhs);
                 }
-                E::Assign(_, rhs, _) if end.is_none() && is_null_pointer(tcx, rhs) => {
-                    end = Some(op.hir_id)
+                E::Assign(lhs, rhs, _)
+                    if matches!(lhs.kind, E::Index(..)) && base(lhs) == Some(table) =>
+                {
+                    stores.push(rhs)
                 }
-                E::Call(_, _) if op.hir_id == site.hir_id => {}
+                E::Call(_, _)
+                    if op.hir_id == site.hir_id
+                        && tcx.hir_parent_iter(use_id).any(|(p, _)| p == env.hir_id) => {}
                 E::Call(_, [dst, source, length])
                     if copy.is_none()
                         && base(dst) == Some(table)
@@ -156,6 +168,16 @@ impl TransformVisitor<'_> {
                 _ => return None,
             }
         }
+        if optional && (!checked || allocation.is_none()) {
+            return None;
+        }
+        if copy.is_none() && updates.is_empty() {
+            return self.filtered_environment(env, table, allocation, &stores, args);
+        }
+        let [end] = stores.as_slice() else { return None };
+        if !is_null_pointer(tcx, end) || updates.is_empty() {
+            return None;
+        }
         let (copy, count) = copy?;
         let test = self
             .uses
@@ -167,9 +189,6 @@ impl TransformVisitor<'_> {
         let n = tcx.hir_name(count);
         let inherited = spawn::inherited_environment();
         let extra = updates.len();
-        if extra == 0 || !checked {
-            return None;
-        }
         plan.types
             .insert(table, utils::ty!("Option<Vec<::std::ffi::CString>>"));
         plan.edits.insert(
@@ -177,7 +196,7 @@ impl TransformVisitor<'_> {
             expr!("{n} == {name}.get_or_insert_with(|| {inherited}).len()"),
         );
         plan.edits.insert(
-            allocation?,
+            tcx.parent_hir_id(allocation?.hir_id),
             expr!("if {name}.as_mut().unwrap().try_reserve({extra}).is_err() {{ {name} = None; }}"),
         );
         plan.edits.insert(
@@ -186,8 +205,10 @@ impl TransformVisitor<'_> {
                 "{name}.as_mut().unwrap().resize_with({n} + {extra}, ::std::ffi::CString::default)"
             ),
         );
-        plan.edits
-            .insert(end?, expr!("{name}.as_mut().unwrap().truncate({n})"));
+        plan.edits.insert(
+            tcx.parent_hir_id(end.hir_id),
+            expr!("{name}.as_mut().unwrap().truncate({n})"),
+        );
         plan.edits
             .insert(env.hir_id, expr!("&{name}.as_ref().unwrap()[..]"));
         let mut helpers = FxHashSet::default();
@@ -211,6 +232,159 @@ impl TransformVisitor<'_> {
             plan.edits
                 .insert(entry.hir_id, expr!("bytemuck::cast_slice(&{name})"));
         }
+        Some(plan)
+    }
+
+    // Keep the original indexing and filter predicates. A null slot ends the
+    // table even if unused capacity or an empty C string follows it.
+    fn filtered_environment(
+        &mut self,
+        env: &hir::Expr<'_>,
+        table: HirId,
+        allocation: Option<&hir::Expr<'_>>,
+        stores: &[&hir::Expr<'_>],
+        args: &CallArgs<'_>,
+    ) -> Option<Plan> {
+        let tcx = self.tcx;
+        let mut plan = Plan::default();
+        let mut source = None;
+        let mut terminated = false;
+        for &value in stores {
+            let replacement = if is_null_pointer(tcx, value) {
+                terminated = true;
+                expr!("None")
+            } else if let Some((path, index)) = inherited_entry(tcx, value) {
+                if *source.get_or_insert(path) != path {
+                    return None;
+                }
+                let index = tcx.hir_name(index);
+                expr!("Some(___inherited[{index} as usize].as_c_str())")
+            } else {
+                let E::MethodCall(m, bytes, [], _) = value.kind else { return None };
+                let buffer = local_id(bytes)?;
+                let (last, previous) = self.uses.locals.get(&buffer)?.split_last()?;
+                if !matches!(m.ident.as_str(), "as_ptr" | "as_mut_ptr")
+                    || !matches!(tcx.typeck(buffer.owner).node_type(buffer).kind(),
+                        TyKind::Array(elem, _) if *elem == tcx.types.i8)
+                    || *last != bytes.hir_id
+                {
+                    return None;
+                }
+                for &id in previous {
+                    let call = operation(tcx, id)?;
+                    let E::Call(_, [dst, ..]) = call.kind else { return None };
+                    if base(dst) != Some(buffer)
+                        || !matches!(foreign_name(tcx, call)?.as_str(), "sprintf" | "snprintf")
+                    {
+                        return None;
+                    }
+                }
+                let buffer = tcx.hir_name(buffer);
+                expr!(
+                    "Some(::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice(&{buffer})).unwrap())"
+                )
+            };
+            plan.edits.insert(value.hir_id, replacement);
+        }
+        if !terminated {
+            return None;
+        }
+
+        let name = tcx.hir_name(table);
+        let table_view = if let Some(alloc) = allocation {
+            let [values] = *args.get(&alloc.hir_id)? else { return None };
+            let len = spawn::table_size(values)?;
+            plan.types
+                .insert(table, utils::ty!("Option<Vec<Option<&::std::ffi::CStr>>>"));
+            plan.edits.insert(
+                alloc.hir_id,
+                expr!(
+                    "{{
+                        let ___len = {len};
+                        let mut ___entries = Vec::new();
+                        if ___entries.try_reserve_exact(___len).is_err() {{ None }} else {{
+                            ___entries.resize(___len, None);
+                            Some(___entries)
+                        }}
+                    }}"
+                ),
+            );
+            format!("{name}.as_deref().unwrap()")
+        } else {
+            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(table) else { return None };
+            let E::Call(f, [init, _]) = stmt.init?.kind else { return None };
+            let TyKind::FnDef(def, _) = tcx.typeck(table.owner).expr_ty(f).kind() else {
+                return None;
+            };
+            if tcx.crate_name(def.krate).as_str() != "alloc"
+                || tcx.item_name(*def).as_str() != "from_elem"
+                || !is_null_pointer(tcx, init)
+            {
+                return None;
+            }
+            plan.types
+                .insert(table, utils::ty!("Vec<Option<&::std::ffi::CStr>>"));
+            plan.edits.insert(init.hir_id, expr!("None"));
+            name.to_string()
+        };
+        plan.edits.insert(env.hir_id, expr!(
+            "&{table_view}.iter().copied().map_while(::std::convert::identity).collect::<Vec<_>>()"
+        ));
+
+        // Both the count and the filtered copies must see the same entries.
+        // Leave key and length expressions to the ordinary string rewrite.
+        let mut entries = utils::ir::path_uses(tcx, source?)
+            .into_iter()
+            .filter(|id| id.owner == table.owner)
+            .map(|id| {
+                let entry = parent_expr(tcx, parent_expr(tcx, id)?.hir_id)?;
+                let (_, index) = inherited_entry(tcx, entry)?;
+                Some((entry.hir_id, tcx.hir_name(index)))
+            });
+        let (first, count) = entries.next()??;
+        let test = parent_expr(tcx, first)?;
+        if !matches!(test.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null") {
+            return None;
+        }
+        let count_loop = tcx.hir_parent_iter(first).find_map(|(id, node)| {
+            let hir::Node::Expr(e) = node else { return None };
+            let E::Loop(body, _, hir::LoopSource::While, _) = e.kind else { return None };
+            let E::If(cond, ..) = body.expr?.kind else { return None };
+            matches!(utils::hir::unwrap_drop_temps(cond).kind,
+                E::Unary(hir::UnOp::Not, t) if t.hir_id == test.hir_id)
+            .then_some(id)
+        })?;
+        let hir::Node::Stmt(stmt) = tcx.parent_hir_node(count_loop) else { return None };
+        let block = tcx.parent_hir_id(stmt.hir_id);
+        plan.edits
+            .insert(test.hir_id, expr!("{count} as usize == ___inherited.len()"));
+        let mut views = FxHashMap::default();
+        for entry in entries {
+            let (id, index) = entry?;
+            if !tcx.hir_parent_iter(id).any(|(p, _)| p == block) {
+                return None;
+            }
+            if plan.edits.contains_key(&id) {
+                continue;
+            }
+            let call = parent_expr(tcx, id)?;
+            let E::Call(_, [first, _, _]) = call.kind else { return None };
+            if first.hir_id != id || foreign_name(tcx, call)?.as_str() != "strncmp" {
+                return None;
+            }
+            let [_, key, _] = *args.get(&call.hir_id)? else { return None };
+            self.c_char_slice(key)?;
+            views.insert(id, format!(
+                "::bytemuck::cast_slice::<_, i8>(___inherited[{index} as usize].as_bytes_with_nul())"
+            ));
+        }
+        if views.is_empty() {
+            return None;
+        }
+        let inherited = spawn::inherited_environment();
+        self.before_statements
+            .insert(count_loop, utils::stmt!("let ___inherited = {inherited};"));
+        self.option_views.extend(views);
         Some(plan)
     }
 
