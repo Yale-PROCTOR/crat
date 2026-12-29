@@ -336,6 +336,7 @@ use utils::{
     ty,
 };
 
+mod atexit;
 mod bsearch;
 mod thread;
 
@@ -417,6 +418,11 @@ pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> St
     });
     let mut visitor = AstVisitor {
         executable,
+        atexit: if executable {
+            atexit::plan(tcx, &visitor.ctx)
+        } else {
+            None
+        },
         byte_params: byte_parameters(tcx, &visitor.ctx),
         searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
@@ -443,6 +449,9 @@ pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> St
     };
 
     visitor.visit_crate(&mut expanded_ast);
+    if let Some(plan) = visitor.atexit {
+        expanded_ast.items.extend(plan.helpers());
+    }
     replace_inline_extern_fns(&mut expanded_ast.items);
     pprust::crate_to_string_for_macros(&expanded_ast)
 }
@@ -579,6 +588,7 @@ fn byte_parameters(tcx: TyCtxt<'_>, ctx: &HirCtx) -> FxHashMap<HirId, &'static s
 
 struct AstVisitor<'tcx> {
     executable: bool,
+    atexit: Option<atexit::Plan>,
     byte_params: FxHashMap<HirId, &'static str>,
     c_locale_calls: FxHashMap<HirId, Symbol>,
     searches: FxHashMap<HirId, LocalDefId>,
@@ -922,6 +932,11 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         mut_visit::walk_expr(self, expr);
 
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id) {
+            if let Some(plan) = &self.atexit
+                && plan.rewrite(*id, expr)
+            {
+                return;
+            }
             if self.searches.contains_key(id) {
                 *expr = bsearch::rewrite_call(expr);
                 return;
@@ -1704,6 +1719,7 @@ struct HirCtx {
     changes_locale: bool,
     searches: Vec<HirId>,
     thread_creates: Vec<HirId>,
+    exit_uses: Vec<(HirId, atexit::Action)>,
     function_uses: FxHashMap<LocalDefId, Vec<HirId>>,
     call_to_args: FxHashMap<HirId, Vec<(Span, Vec<BoundOccurrence>)>>,
     call_to_nested_args: FxHashMap<HirId, Vec<ArgIdx>>,
@@ -1930,14 +1946,17 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                         self.ctx.changes_locale = true;
                     }
                 }
-                if let Res::Def(DefKind::Fn, def) = path.res
-                    && let Some(id) = def.as_local()
-                {
-                    self.ctx
-                        .function_uses
-                        .entry(id)
-                        .or_default()
-                        .push(expr.hir_id);
+                if let Res::Def(DefKind::Fn, def) = path.res {
+                    if let Some(id) = def.as_local() {
+                        self.ctx
+                            .function_uses
+                            .entry(id)
+                            .or_default()
+                            .push(expr.hir_id);
+                    }
+                    if let Some(action) = atexit::action(self.tcx, def) {
+                        self.ctx.exit_uses.push((expr.hir_id, action));
+                    }
                 }
                 if let Res::Local(hir_id) = path.res {
                     let typeck = self.tcx.typeck(expr.hir_id.owner.def_id);
