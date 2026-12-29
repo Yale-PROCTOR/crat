@@ -166,22 +166,27 @@ pub(super) fn command_view(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(LocalD
     (table == other && errno::eval_to_int(position, tcx)? == n).then_some((table, n))
 }
 
+fn core_receiver<'a>(
+    tcx: TyCtxt<'_>,
+    ptr: &'a hir::Expr<'a>,
+    names: &[&str],
+) -> Option<&'a hir::Expr<'a>> {
+    let E::MethodCall(_, receiver, [], _) = ptr.kind else { return None };
+    let method = tcx
+        .typeck(ptr.hir_id.owner)
+        .type_dependent_def_id(ptr.hir_id)?;
+    (tcx.crate_name(method.krate).as_str() == "core"
+        && names.contains(&tcx.item_name(method).as_str()))
+    .then_some(receiver)
+}
+
 // Borrow a whole local array only when neither it nor its contents can be
 // changed through another use between initialization and the spawn.
 fn borrowed_array<'tcx>(
     tcx: TyCtxt<'tcx>,
     ptr: &hir::Expr<'_>,
 ) -> Option<(HirId, &'tcx [hir::Expr<'tcx>])> {
-    let ptr = uncast(ptr);
-    let E::MethodCall(_, array, [], _) = ptr.kind else { return None };
-    let method = tcx
-        .typeck(ptr.hir_id.owner)
-        .type_dependent_def_id(ptr.hir_id)?;
-    if tcx.crate_name(method.krate).as_str() != "core"
-        || !matches!(tcx.item_name(method).as_str(), "as_ptr" | "as_mut_ptr")
-    {
-        return None;
-    }
+    let array = core_receiver(tcx, uncast(ptr), &["as_ptr", "as_mut_ptr"])?;
     let id = local_id(array)?;
     let uses = utils::ir::path_uses(tcx, Res::Local(id));
     let values = utils::hir::local_values(tcx, id, &uses)?;
@@ -190,16 +195,30 @@ fn borrowed_array<'tcx>(
     (value.reads == [array.hir_id]).then_some((id, items))
 }
 
-fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<String>> {
+enum Argument {
+    Bytes(String),
+    View(HirId),
+}
+
+fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<Argument>> {
     let E::Call(_, [_, path, _, _, argv, _]) = call.kind else { return None };
-    let E::MethodCall(m, path, [], _) = path.kind else { return None };
-    if foreign_name(tcx, call)?.as_str() != "posix_spawn"
-        || m.ident.as_str() != "as_ptr"
-        || !matches!(tcx.typeck(call.hir_id.owner).expr_ty(path).peel_refs().kind(),
-            TyKind::Slice(elem) | TyKind::Array(elem, _) if *elem == tcx.types.i8)
-    {
+    let types = tcx.typeck(call.hir_id.owner);
+    if foreign_name(tcx, call)?.as_str() != "posix_spawn" {
         return None;
     }
+    let program = if let E::Lit(lit) = uncast(path).kind {
+        let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+        std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
+        None
+    } else {
+        let path = core_receiver(tcx, path, &["as_ptr"])?;
+        if !matches!(types.expr_ty(path).peel_refs().kind(),
+            TyKind::Slice(elem) | TyKind::Array(elem, _) if *elem == tcx.types.i8)
+        {
+            return None;
+        }
+        Some(base(path)?)
+    };
     let (table, [args @ .., end]) = borrowed_array(tcx, argv)? else { return None };
     if !matches!(tcx.typeck(table.owner).node_type(table).kind(),
         TyKind::Array(elem, _) if matches!(elem.kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8))
@@ -207,11 +226,31 @@ fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<String>>
     {
         return None;
     }
-    // Only the final NULL slot disappears. An empty string still occupies
-    // one argument, even in the first position.
     let mut strings = Vec::new();
     for arg in args {
-        let bytes = if let E::Lit(lit) = uncast(arg).kind {
+        let src = uncast(arg);
+        let ptr = core_receiver(tcx, src, &["cast_mut"]).unwrap_or(src);
+        // The executable's shared slice already lives through the call.
+        // The argument can also borrow a suffix returned by a local helper.
+        if let Some(program) = program
+            && let Some(slice) = core_receiver(tcx, ptr, &["as_ptr"])
+            && matches!(types.node_type(program).kind(), TyKind::Ref(_, ty, Mutability::Not)
+                if matches!(ty.kind(), TyKind::Slice(b) if *b == tcx.types.i8))
+            && types.expr_ty(slice) == types.node_type(program)
+            && (local_id(slice) == Some(program)
+                || matches!(slice.kind, E::Call(_, [input])
+                    if local_callee(tcx, slice).is_some() && local_id(input) == Some(program)))
+        {
+            strings.push(Argument::View(slice.hir_id));
+            continue;
+        }
+        if table_id(src).is_some()
+            && matches!(types.expr_ty(src).kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8)
+        {
+            strings.push(Argument::View(src.hir_id));
+            continue;
+        }
+        let bytes = if let E::Lit(lit) = src.kind {
             let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
             let bytes = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?;
             format!(r#"b"{}""#, bytes.to_bytes_with_nul().escape_ascii())
@@ -226,9 +265,7 @@ fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<String>>
             }
             format!("::bytemuck::cast_slice(&{})", tcx.hir_name(id))
         };
-        strings.push(format!(
-            "::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()"
-        ));
+        strings.push(Argument::Bytes(bytes));
     }
     Some(strings)
 }
@@ -267,7 +304,9 @@ enum Command {
 pub(super) struct Plan {
     roles: FxHashMap<HirId, Role>,
     pub(super) slot_copies: FxHashMap<HirId, (String, String)>,
-    fixed_arguments: FxHashMap<HirId, Vec<String>>,
+    fixed_arguments: FxHashMap<HirId, Vec<Argument>>,
+    pub(super) option_arguments: FxHashSet<HirId>,
+    slice_arguments: FxHashSet<HirId>,
     helpers: FxHashMap<LocalDefId, Command>,
     sources: FxHashSet<HirId>,
     pub(super) table_args: FxHashMap<HirId, HirId>,
@@ -408,9 +447,17 @@ impl Plan {
                 }
                 plan.source(tcx, argv);
             } else if let Some(args) = fixed_arguments(tcx, call) {
-                base(path)?;
                 if !inherited(tcx, env) {
                     plan.sources.insert(env.hir_id);
+                }
+                for arg in &args {
+                    if let Argument::View(id) = arg {
+                        if tcx.typeck(id.owner).node_type(*id).is_raw_ptr() {
+                            plan.option_arguments.insert(*id);
+                        } else {
+                            plan.slice_arguments.insert(*id);
+                        }
+                    }
                 }
                 plan.fixed_arguments.insert(base(argv)?, args);
             } else {
@@ -569,11 +616,14 @@ struct Rewrite<'a, 'tcx> {
 
 impl Visitor<'_> for Rewrite<'_, '_> {
     fn visit_expr(&mut self, e: &Expr) {
-        if let Some(id) = self.map.local_map.get(&e.id)
-            && self.plan.sources.contains(id)
-            && !self.replacements.contains_key(id)
-        {
-            self.unresolved = true;
+        if let Some(id) = self.map.local_map.get(&e.id) {
+            if self.plan.sources.contains(id) && !self.replacements.contains_key(id) {
+                self.unresolved = true;
+            }
+            // Capture a borrowed slice expression after any parser edits.
+            if self.plan.slice_arguments.remove(id) {
+                self.views.insert(*id, text(e));
+            }
         }
         visit::walk_expr(self, e)
     }
@@ -581,6 +631,13 @@ impl Visitor<'_> for Rewrite<'_, '_> {
 
 impl TransformVisitor<'_> {
     pub(super) fn recover_spawn(&mut self, krate: &mut Crate, exports: &[String], plan: Plan) {
+        if plan
+            .option_arguments
+            .iter()
+            .any(|id| !self.option_views.contains_key(id))
+        {
+            return;
+        }
         self.collect_child_environments(krate, exports);
         let mut rewrite = Rewrite {
             tcx: self.tcx,
@@ -593,7 +650,7 @@ impl TransformVisitor<'_> {
         // A source must either already be a borrowed argument slice (getopt)
         // or have an owned table replacement pending in the libc visitor.
         Visitor::visit_crate(&mut rewrite, krate);
-        if rewrite.unresolved {
+        if rewrite.unresolved || !rewrite.plan.slice_arguments.is_empty() {
             return;
         }
         self.bytemuck = true;
@@ -649,7 +706,7 @@ fn text(e: &Expr) -> String {
 fn receiver(e: &Expr) -> &Expr {
     let e = utils::ast::unwrap_cast_and_paren(e);
     if let ExprKind::MethodCall(c) = &e.kind
-        && matches!(c.seg.ident.as_str(), "as_ptr" | "as_mut")
+        && matches!(c.seg.ident.as_str(), "as_ptr" | "as_mut_ptr" | "as_mut")
     {
         &c.receiver
     } else {
@@ -739,7 +796,8 @@ impl Rewrite<'_, '_> {
         {
             text(self.replacements.get(&argv.hir_id)?)
         } else if let Some(id) = base(argv)
-            && self.plan.fixed_arguments.contains_key(&id)
+            && let Some(args) = self.plan.fixed_arguments.get(&id)
+            && args.iter().all(|arg| matches!(arg, Argument::Bytes(_)))
         {
             format!("&{}", self.tcx.hir_name(id))
         } else {
@@ -879,10 +937,29 @@ impl MutVisitor for Rewrite<'_, '_> {
                     utils::ty!("::nix::sys::signal::SigSet"),
                     expr!("::nix::sys::signal::SigSet::empty()"),
                 ),
-                (_, Some(args)) => (
-                    utils::ty!("[&::std::ffi::CStr; {}]", args.len()),
-                    expr!("[{}]", args.join(", ")),
-                ),
+                (_, Some(args)) => {
+                    // A missing option ends the vector. An empty argument still
+                    // has its NUL byte. Borrow these views at initialization
+                    // and convert only the populated prefix when launching.
+                    let fixed = args.iter().all(|arg| matches!(arg, Argument::Bytes(_)));
+                    let ty = if fixed { "&::std::ffi::CStr" } else { "&[u8]" };
+                    let mut values = Vec::new();
+                    for arg in args {
+                        values.push(match arg {
+                            Argument::Bytes(bytes) if fixed => {
+                                format!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()")
+                            }
+                            Argument::Bytes(bytes) => bytes.clone(),
+                            Argument::View(id) => {
+                                format!("::bytemuck::cast_slice({})", self.views[id])
+                            }
+                        });
+                    }
+                    (
+                        utils::ty!("[{ty}; {}]", args.len()),
+                        expr!("[{}]", values.join(", ")),
+                    )
+                }
                 _ => {
                     if self.plan.helpers.contains_key(&id.owner.def_id) {
                         self.search_local(local, id);

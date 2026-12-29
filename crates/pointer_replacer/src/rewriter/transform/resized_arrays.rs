@@ -88,22 +88,23 @@ struct Collector<'tcx> {
     copies: FxHashMap<LocalDefId, Vec<HirId>>,
 }
 
-pub(super) fn array_pointer<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+pub(super) fn array_pointer<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>, raw_fields: bool) -> bool {
     let ty::RawPtr(elem, Mutability::Mut) = *ty.kind() else { return false };
     if elem.is_numeric() {
         return true;
     }
     // Growth initializes new records and moves old ones without dropping any
-    // fields. Limit it to concrete, copyable records of numeric scalars.
+    // fields. Limit it to concrete, copyable records of plain scalars.
     let ty::Adt(adt, args) = elem.kind() else { return false };
     adt.did().is_local()
         && adt.is_struct()
         && args.is_empty()
         && adt.repr().pack.is_none()
         && !adt.non_enum_variant().fields.is_empty()
-        && adt
-            .all_fields()
-            .all(|field| field.ty(tcx, args).is_numeric())
+        && adt.all_fields().all(|field| {
+            let ty = field.ty(tcx, args);
+            ty.is_numeric() || (raw_fields && ty.is_raw_ptr())
+        })
         && tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), elem)
 }
 
@@ -255,16 +256,33 @@ pub(super) fn allocation(tcx: TyCtxt<'_>, rhs: &hir::Expr<'_>) -> bool {
     hir_is_supported_boxed_slice_allocator_root(tcx, rhs) && hir_called_local_fn(tcx, rhs).is_none()
 }
 
-fn array_allocation(tcx: TyCtxt<'_>, rhs: &hir::Expr<'_>, forwarded: &mut Vec<HirId>) -> bool {
+pub(super) fn array_allocation(
+    tcx: TyCtxt<'_>,
+    rhs: &hir::Expr<'_>,
+    forwarded: &mut Vec<HirId>,
+) -> bool {
     let call = hir_unwrap_casts(rhs);
     if let Some(did) = hir_called_local_fn(tcx, call)
-        && matches!(tcx.typeck(call.hir_id.owner).expr_ty(call).kind(), ty::RawPtr(elem, _) if ty_is_byte_sized_raw_inner(*elem))
+        && let ty::RawPtr(elem, _) = tcx.typeck(call.hir_id.owner).expr_ty(call).kind()
+        && (ty_is_byte_sized_raw_inner(*elem)
+            || matches!(call.kind, hir::ExprKind::Call(_, [_, width]) if element_width(tcx, width, *elem)))
         && utils::hir::forwarding_allocator(tcx, did)
     {
         forwarded.push(call.hir_id);
         return true;
     }
     allocation(tcx, rhs)
+}
+
+fn element_width<'tcx>(tcx: TyCtxt<'tcx>, width: &hir::Expr<'_>, elem: ty::Ty<'tcx>) -> bool {
+    let typeck = tcx.typeck(width.hir_id.owner);
+    let width = match width.kind {
+        hir::ExprKind::Cast(src, _) if typeck.expr_ty(width) == tcx.types.isize => src,
+        _ => width,
+    };
+    let hir::ExprKind::Call(f, []) = width.kind else { return false };
+    let ty::FnDef(did, args) = typeck.expr_ty(f).kind() else { return false };
+    tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *did) && args.type_at(0) == elem
 }
 
 // C2Rust's append idiom casts the result of the entire conditional.
@@ -296,14 +314,10 @@ pub(super) fn reallocation(
             || hir_called_local_fn(tcx, call)
                 .is_some_and(|did| utils::hir::forwarding_reallocator(tcx, did)))
         && same_place(lhs, ptr)
-        && let hir::ExprKind::Call(f, []) = size.kind
     {
         let typeck = tcx.typeck(lhs.hir_id.owner);
-        let ty::FnDef(did, args) = typeck.expr_ty(f).kind() else { return None };
         let ty::RawPtr(elem, _) = typeck.expr_ty(lhs).kind() else { return None };
-        return (tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *did)
-            && args.type_at(0) == *elem)
-            .then_some(call.hir_id);
+        return element_width(tcx, size, *elem).then_some(call.hir_id);
     }
     let hir::ExprKind::Call(_, [ptr, bytes]) = call.kind else { return None };
     (hir_call_matches_foreign_name(tcx, call, "realloc")
@@ -968,7 +982,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             _ => return false,
         };
         hir_local_struct_did_from_ty(*element).is_some()
-            && array_pointer(tcx, ty)
+            && array_pointer(tcx, ty, false)
             && allocation(tcx, init)
             && self.effective_ptr_kind(id) == Some(PtrKind::Raw(true))
             && array.uses.iter().any(|&id| {

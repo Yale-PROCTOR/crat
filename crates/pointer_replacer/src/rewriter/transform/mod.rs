@@ -1168,18 +1168,22 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     }
                 }
             }
-            ExprKind::Tup(elems) => {
-                let Some(tuple) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
-                let hir::ExprKind::Tup(fields) = tuple.kind else { return };
-                let typeck = self.tcx.typeck(tuple.hir_id.owner);
-                let owner = tuple.hir_id.owner.def_id;
+            ExprKind::Tup(elems) | ExprKind::Array(elems) => {
+                let Some(aggregate) = self.ast_to_hir.get_expr(expr_id, self.tcx) else { return };
+                let (hir::ExprKind::Tup(fields) | hir::ExprKind::Array(fields)) = aggregate.kind
+                else {
+                    return;
+                };
+                let id = aggregate.hir_id;
+                let typeck = self.tcx.typeck(id.owner);
+                let owner = id.owner.def_id;
                 let returned =
                     matches!(
-                        parent_expr(self.tcx, tuple.hir_id).map(|e| e.kind),
+                        parent_expr(self.tcx, id).map(|e| e.kind),
                         Some(hir::ExprKind::Ret(_))
                     ) || (matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
-                        && last_fn_expr(self.tcx, owner).is_some_and(|e| e.hir_id == tuple.hir_id));
-                // Tuple types stay unchanged, even when an element's source is promoted.
+                        && last_fn_expr(self.tcx, owner).is_some_and(|e| e.hir_id == id));
+                // Tuple and array types stay unchanged, even when an element's source is promoted.
                 for (elem, field) in elems.iter_mut().zip(fields) {
                     if let ty::RawPtr(inner, m) = typeck.expr_ty_adjusted(field).kind() {
                         let raw = PtrKind::Raw(m.is_mut());
@@ -2131,16 +2135,30 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         };
                         return;
                     }
-                    // For SliceCursor with offset projections, try to emit base[offset] directly
+                    // Keep a projected field as a place. Borrowing the suffix
+                    // here would preclude later mutable uses of that field.
                     let inner = unwrap_addr_of_deref(unwrap_cast_and_paren(e));
                     let hir_inner = hir_unwrap_addr_of_deref(hir_unwrap_cast(hir_e));
-                    let pe = self.ptr_expr(inner, hir_inner);
-                    if let Some(pe) = pe
-                        && matches!(self.ptr_source_kind(&pe), Some(PtrKind::SliceCursor(_)))
-                        && let Some(offset) = combined_cursor_offset(&pe)
+                    if let Some(pe) = self.ptr_expr(inner, hir_inner)
                         && !pe.addr_of
                         && !pe.as_ptr
                         && !pe.cast_int
+                        && let Some(offset) = match (self.ptr_source_kind(&pe), pe.projs.as_slice())
+                        {
+                            (Some(PtrKind::SliceCursor(_)), _) => combined_cursor_offset(&pe),
+                            (Some(PtrKind::Slice(_)), [PtrExprProj::Offset(index)])
+                                if matches!(pe.base_kind, PtrExprBaseKind::Path(Res::Local(_)))
+                                    && self.tcx.typeck(hir_e.hir_id.owner).expr_ty(hir_e)
+                                        == pe.base_ty
+                                    && matches!(
+                                        parent_expr(self.tcx, hir_expr.hir_id).map(|e| e.kind),
+                                        Some(hir::ExprKind::Field(..))
+                                    ) =>
+                            {
+                                Some(utils::expr!("({}) as usize", pprust::expr_to_string(index)))
+                            }
+                            _ => None,
+                        }
                     {
                         let base_str = pprust::expr_to_string(pe.base);
                         let offset_str = pprust::expr_to_string(&offset);
@@ -3106,6 +3124,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_buffer_loans();
         visitor.infer_string_comparisons();
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
+        visitor.infer_search_suffixes();
         visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
         visitor.preserve_forwarded_pointers(rust_program, &config.c_exposed_fns);
         visitor.record_field_decisions();
@@ -6146,7 +6165,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             && let ty::RawPtr(target, _) = lhs_ty.kind()
             && inner == target
             && (!m || mutability.is_mut())
-            && matches!(source.kind, hir::ExprKind::Path(..))
+            && (matches!(source.kind, hir::ExprKind::Path(..))
+                || matches!(source.kind, hir::ExprKind::AddrOf(_, _, value)
+                    if !value.is_syntactic_place_expr()))
         {
             *ptr = if matches!(kind, PtrKind::OptRef(_)) {
                 utils::expr!("Some({})", pprust::expr_to_string(e))
@@ -7971,25 +7992,45 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         lhs_inner_ty: ty::Ty<'tcx>,
     ) -> Option<PtrKind> {
         let product;
-        let alloc_root =
-            if hir_expr.is_some_and(|e| self.fresh_buffers.allocations.contains_key(&e.hir_id)) {
-                let ExprKind::Call(_, args) = &expr.kind else { return None };
-                let bytes = match &args[..] {
-                    [bytes] => &**bytes,
-                    [count, size] => {
-                        product = utils::expr!(
-                            "usize::checked_mul({}, {}).unwrap()",
-                            pprust::expr_to_string(count),
-                            pprust::expr_to_string(size)
-                        );
-                        &product
-                    }
-                    _ => return None,
-                };
-                AllocatorRoot::Malloc { bytes }
-            } else {
-                self.allocator_root(expr)?
+        let alloc_root = if hir_expr
+            .is_some_and(|e| self.fresh_buffers.allocations.contains_key(&e.hir_id))
+        {
+            let ExprKind::Call(_, args) = &expr.kind else { return None };
+            let bytes = match &args[..] {
+                [bytes] => &**bytes,
+                [count, size] => {
+                    // The original checked wrapper runs its allocation error
+                    // handler even when the product exceeds Rust's layout limit.
+                    let failure = hir_expr
+                        .and_then(|call| {
+                            let did = hir_called_local_fn(self.tcx, call)?;
+                            let handler = utils::hir::allocator_failure(self.tcx, did)?;
+                            (handler.is_local()
+                                && self.tcx.visibility(handler).is_accessible_from(
+                                    call.hir_id.owner.def_id.to_def_id(),
+                                    self.tcx,
+                                ))
+                            .then(|| {
+                                format!(
+                                    "unwrap_or_else(|| {{ crate::{}(); unreachable!() }})",
+                                    self.tcx.def_path_str(handler)
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| "unwrap()".to_owned());
+                    product = utils::expr!(
+                        "usize::checked_mul(({}) as usize, ({}) as usize).filter(|&n| n <= isize::MAX as usize).{failure}",
+                        pprust::expr_to_string(count),
+                        pprust::expr_to_string(size)
+                    );
+                    &product
+                }
+                _ => return None,
             };
+            AllocatorRoot::Malloc { bytes }
+        } else {
+            self.allocator_root(expr)?
+        };
         let ty = self.ty_name(lhs_inner_ty);
         let default_expr = self.default_value_expr(lhs_inner_ty);
         let default_expr_str = pprust::expr_to_string(&default_expr);

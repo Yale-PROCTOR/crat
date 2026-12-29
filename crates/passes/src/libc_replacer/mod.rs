@@ -298,8 +298,11 @@ impl MutVisitor for TransformVisitor<'_> {
             *expr = replacement;
             return;
         }
-        if let Some(cursor) = self.memchr_cursor(expr) {
-            *expr = cursor;
+        if let Some(search) = self
+            .memchr_cursor(expr)
+            .or_else(|| self.memchr_distance(expr))
+        {
+            *expr = search;
             return;
         }
         if let Some(suffix) = self.string_search_suffix(expr) {

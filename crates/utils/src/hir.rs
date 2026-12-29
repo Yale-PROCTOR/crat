@@ -124,7 +124,11 @@ pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
 }
 
 fn return_parts<'a>(body: &'a Body<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
-    let ExprKind::Block(block, _) = body.value.kind else { return None };
+    block_result(body.value)
+}
+
+fn block_result<'a>(expr: &'a Expr<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
+    let ExprKind::Block(block, _) = expr.kind else { return None };
     let (stmts, tail) = if let Some(tail) = block.expr {
         (block.stmts, tail)
     } else {
@@ -174,7 +178,7 @@ fn called_function(e: &Expr<'_>) -> Option<DefId> {
     Some(did)
 }
 
-fn failure_exits(tcx: TyCtxt<'_>, failure: &Block<'_>) -> bool {
+fn failure_handler(tcx: TyCtxt<'_>, failure: &Block<'_>) -> Option<DefId> {
     let exit = match (failure.stmts, failure.expr) {
         (
             [
@@ -186,26 +190,25 @@ fn failure_exits(tcx: TyCtxt<'_>, failure: &Block<'_>) -> bool {
             None,
         ) => *e,
         ([], Some(e)) => e,
-        _ => return false,
+        _ => return None,
     };
-    let ExprKind::Call(_, []) = exit.kind else { return false };
-    let Some(did) = called_function(exit) else { return false };
+    let ExprKind::Call(_, []) = exit.kind else { return None };
+    let did = called_function(exit)?;
     if tcx.typeck(exit.hir_id.owner).expr_ty(exit).is_never() {
-        return true;
+        return Some(did);
     }
     // C helpers sometimes discard the never type of a terminating call.
-    let Some(id) = did.as_local() else { return false };
-    if tcx.hir_maybe_body_owned_by(id).is_none() {
-        return false;
-    }
+    let id = did.as_local()?;
+    tcx.hir_maybe_body_owned_by(id)?;
     let mir = tcx.mir_drops_elaborated_and_const_checked(id);
-    !mir.is_stolen()
+    (!mir.is_stolen()
         && !mir.borrow().basic_blocks.iter().any(|b| {
             matches!(
                 b.terminator().kind,
                 rustc_middle::mir::TerminatorKind::Return
             )
-        })
+        }))
+    .then_some(did)
 }
 
 // Points-to analysis only needs fresh storage. Replacing the allocation also
@@ -234,7 +237,10 @@ pub fn returns_fresh_allocation(tcx: TyCtxt<'_>, mut did: LocalDefId) -> bool {
         }
         let call = if let Some(([stmt], ptr, test, failure)) = allocation_check(body) {
             let StmtKind::Let(local) = stmt.kind else { return false };
-            if local.pat.hir_id != ptr || !tests_null(test, ptr) || !failure_exits(tcx, failure) {
+            if local.pat.hir_id != ptr
+                || !tests_null(test, ptr)
+                || failure_handler(tcx, failure).is_none()
+            {
                 return false;
             }
             let Some(init) = local.init else { return false };
@@ -254,97 +260,215 @@ pub fn returns_fresh_allocation(tcx: TyCtxt<'_>, mut did: LocalDefId) -> bool {
 
 // Only calls that cannot reuse an existing allocation are fresh.
 pub fn forwarding_allocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    allocator_failure(tcx, did).is_some()
+}
+
+pub fn allocator_failure(tcx: TyCtxt<'_>, did: LocalDefId) -> Option<DefId> {
     checked_forwarder(tcx, did, false)
 }
 
 pub fn forwarding_reallocator(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
-    checked_forwarder(tcx, did, true)
+    checked_forwarder(tcx, did, true).is_some()
 }
 
 // A wrapper can pass malloc's result through a null check, or call a
 // checked reallocarray with a null base or the caller's original pointer.
-fn checked_forwarder(tcx: TyCtxt<'_>, did: LocalDefId, resize: bool) -> bool {
+fn checked_forwarder(tcx: TyCtxt<'_>, did: LocalDefId, resize: bool) -> Option<DefId> {
     use ExprKind as E;
-    let Some(body) = tcx.hir_maybe_body_owned_by(did) else { return false };
-    let Some(([], call)) = return_parts(body) else { return false };
-    let E::Call(_, args) = call.kind else { return false };
+    let body = tcx.hir_maybe_body_owned_by(did)?;
+    let Some(([], call)) = return_parts(body) else { return None };
+    let E::Call(_, args) = call.kind else { return None };
     let types = tcx.typeck(did);
     let (base_param, sizes) = match body.params {
         [base, _, _] if resize && types.node_type(base.pat.hir_id).is_raw_ptr() => {
             (Some(base.pat.hir_id), &body.params[1..])
         }
         params if !resize => (None, params),
-        _ => return false,
+        _ => return None,
     };
     if !types.expr_ty(call).is_raw_ptr()
-        || !sizes
-            .iter()
-            .all(|p| types.node_type(p.pat.hir_id).is_usize())
+        || !sizes.iter().all(|p| {
+            let ty = types.node_type(p.pat.hir_id);
+            ty.is_usize() || (!resize && sizes.len() == 2 && ty == tcx.types.isize)
+        })
     {
-        return false;
+        return None;
     }
-    let Some(check) =
-        called_function(call).and_then(|f| tcx.hir_maybe_body_owned_by(f.as_local()?))
-    else {
-        return false;
+    let callee = |call| tcx.hir_maybe_body_owned_by(called_function(call)?.as_local()?);
+    let check = callee(call)?;
+    let checked_result = |body: &Body<'_>| {
+        let [p] = body.params else { return None };
+        let Some(([], ptr, test, fail)) = allocation_check(body) else { return None };
+        (p.pat.hir_id == ptr && tests_null(test, ptr)).then_some(())?;
+        failure_handler(tcx, fail)
     };
-    let Some((init, ptr, mut cond, failure)) = allocation_check(check) else { return false };
-    let foreign = |e| called_function(e).and_then(|f| foreign_c_symbol(tcx, f));
-    match (sizes, args, check.params, init) {
-        ([size], [alloc], [p], []) if p.pat.hir_id == ptr => {
-            let alloc = pointer_cast_source(tcx, alloc);
-            let E::Call(_, [bytes]) = alloc.kind else { return false };
-            if foreign(alloc).is_none_or(|name| name.as_str() != "malloc")
-                || local_id(bytes) != Some(size.pat.hir_id)
-            {
-                return false;
-            }
+    if let ([size], [alloc]) = (sizes, args) {
+        let alloc = pointer_cast_source(tcx, alloc);
+        let E::Call(_, [bytes]) = alloc.kind else { return None };
+        if local_id(bytes) != Some(size.pat.hir_id)
+            || foreign_c_symbol(tcx, called_function(alloc)?)?.as_str() != "malloc"
+        {
+            return None;
         }
-        ([n, size], [base, count, bytes], [p, a, b], [first]) => {
-            let StmtKind::Let(local) = first.kind else { return false };
-            let Some(alloc) = local.init else { return false };
-            let alloc = pointer_cast_source(tcx, alloc);
-            let E::Call(_, [old, x, y]) = alloc.kind else { return false };
-            let valid_base = match base_param {
-                Some(id) => local_id(base) == Some(id),
-                None => is_null_pointer(tcx, pointer_cast_source(tcx, base)),
-            };
-            if !valid_base
-                || local_id(count) != Some(n.pat.hir_id)
-                || local_id(bytes) != Some(size.pat.hir_id)
-                || local.pat.hir_id != ptr
-                || foreign(alloc).is_none_or(|name| name.as_str() != "reallocarray")
-                || local_id(pointer_cast_source(tcx, old)) != Some(p.pat.hir_id)
-                || local_id(x) != Some(a.pat.hir_id)
-                || local_id(y) != Some(b.pat.hir_id)
-            {
-                return false;
-            }
-            // A zero-sized resize of existing storage may return null.
-            if let E::Binary(op, test, gate) = cond.kind
-                && op.node == BinOpKind::And
-            {
-                let E::Binary(or, empty, nonempty) = gate.kind else { return false };
-                let E::Binary(and, count, size) = nonempty.kind else { return false };
-                let nonzero = |e: &Expr<'_>, id| {
-                    matches!(e.kind, E::Binary(op, value, zero)
-                        if op.node == BinOpKind::Ne && local_id(value) == Some(id)
-                            && is_null_pointer(tcx, zero))
-                };
-                if or.node != BinOpKind::Or
-                    || !tests_null(empty, p.pat.hir_id)
-                    || and.node != BinOpKind::And
-                    || !nonzero(count, a.pat.hir_id)
-                    || !nonzero(size, b.pat.hir_id)
-                {
-                    return false;
-                }
-                cond = test;
-            }
-        }
-        _ => return false,
+        return checked_result(check);
     }
-    tests_null(cond, ptr) && failure_exits(tcx, failure)
+    let ([n, size], [base, count, bytes], [p, a, b]) = (sizes, args, check.params) else {
+        return None;
+    };
+    let valid_base = match base_param {
+        Some(id) => local_id(base) == Some(id),
+        None => is_null_pointer(tcx, pointer_cast_source(tcx, base)),
+    };
+    if !valid_base
+        || local_id(count) != Some(n.pat.hir_id)
+        || local_id(bytes) != Some(size.pat.hir_id)
+    {
+        return None;
+    }
+    // The null check can be factored out, as for malloc above.
+    if !resize && let Some(([], guard)) = return_parts(check) {
+        let E::Call(_, [alloc]) = guard.kind else { return None };
+        forwards_array(tcx, check.params, alloc)?;
+        return checked_result(callee(guard)?);
+    }
+    let Some(([first], ptr, mut cond, failure)) = allocation_check(check) else { return None };
+    let StmtKind::Let(local) = first.kind else { return None };
+    let alloc = local.init?;
+    if local.pat.hir_id != ptr || forwards_array(tcx, check.params, alloc).is_none() {
+        return None;
+    }
+    // A zero-sized resize of existing storage may return null.
+    if let E::Binary(op, test, gate) = cond.kind
+        && op.node == BinOpKind::And
+    {
+        let E::Binary(or, empty, nonempty) = gate.kind else { return None };
+        let E::Binary(and, count, size) = nonempty.kind else { return None };
+        let nonzero = |e: &Expr<'_>, id| {
+            matches!(e.kind, E::Binary(op, value, zero)
+                if op.node == BinOpKind::Ne && local_id(value) == Some(id)
+                    && is_null_pointer(tcx, zero))
+        };
+        if or.node != BinOpKind::Or
+            || !tests_null(empty, p.pat.hir_id)
+            || and.node != BinOpKind::And
+            || !nonzero(count, a.pat.hir_id)
+            || !nonzero(size, b.pat.hir_id)
+        {
+            return None;
+        }
+        cond = test;
+    }
+    tests_null(cond, ptr).then_some(())?;
+    failure_handler(tcx, failure)
+}
+
+// Preserve count and width through an optional integer conversion helper.
+// Only the empty case may substitute a one-byte allocation.
+fn forwards_array<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut params: &'tcx [Param<'tcx>],
+    alloc: &'tcx Expr<'tcx>,
+) -> Option<()> {
+    use ExprKind as E;
+    let mut call = pointer_cast_source(tcx, alloc);
+    let mut conversions = &[][..];
+    if let Some(helper) = called_function(call)?
+        .as_local()
+        .and_then(|id| tcx.hir_maybe_body_owned_by(id))
+    {
+        let E::Call(_, args) = call.kind else { return None };
+        if !args
+            .iter()
+            .map(local_id)
+            .eq(params.iter().map(|p| Some(p.pat.hir_id)))
+        {
+            return None;
+        }
+        params = helper.params;
+        (conversions, call) = return_parts(helper)?;
+        if conversions.is_empty()
+            && let E::If(test, pass, _) = call.kind
+        {
+            // A comparison against the maximum of the unsigned cast type
+            // is always true. constant_integer sign-extends all-one bits.
+            let fits = |e: &Expr<'_>| {
+                let E::Binary(op, value, max) = e.kind else { return false };
+                let E::Cast(src, _) = value.kind else { return false };
+                let E::Path(QPath::Resolved(_, path)) = max.kind else { return false };
+                op.node == BinOpKind::Le
+                    && local_id(src).is_some()
+                    && matches!(
+                        tcx.typeck(e.hir_id.owner).expr_ty(max).kind(),
+                        TyKind::Uint(_)
+                    )
+                    && constant_integer(tcx, path.res) == Some(-1)
+            };
+            let E::Binary(and, a, b) = unwrap_drop_temps(test).kind else { return None };
+            if and.node != BinOpKind::And || !fits(a) || !fits(b) {
+                return None;
+            }
+            (conversions, call) = block_result(pass)?;
+        }
+        if let Some(result) = local_id(call) {
+            let (last, rest) = conversions.split_last()?;
+            let StmtKind::Semi(assign) = last.kind else { return None };
+            let E::Assign(dst, src, _) = assign.kind else { return None };
+            if local_id(dst)? != result {
+                return None;
+            }
+            conversions = rest;
+            call = src;
+        }
+        call = pointer_cast_source(tcx, call);
+    }
+    let [p, n, size] = params else { return None };
+    let E::Call(_, [old, count, bytes]) = call.kind else { return None };
+    if foreign_c_symbol(tcx, called_function(call)?)?.as_str() != "reallocarray"
+        || local_id(pointer_cast_source(tcx, old))? != p.pat.hir_id
+    {
+        return None;
+    }
+    let types = tcx.typeck(call.hir_id.owner);
+    let origin = |e: &Expr<'_>| match e.kind {
+        E::Cast(value, _) if types.expr_ty(e).is_usize() => local_id(value),
+        _ => local_id(e),
+    };
+    let mut dimensions = [origin(count)?, origin(bytes)?];
+    for stmt in conversions.iter().rev() {
+        if let StmtKind::Let(local) = stmt.kind {
+            let i = dimensions.iter().position(|&id| id == local.pat.hir_id)?;
+            dimensions[i] = origin(local.init?)?;
+            continue;
+        }
+        let StmtKind::Expr(guard) = stmt.kind else { return None };
+        let E::If(empty, one, None) = guard.kind else { return None };
+        let E::Binary(or, a, b) = unwrap_drop_temps(empty).kind else { return None };
+        let zero = |e: &Expr<'_>, id| {
+            matches!(e.kind, E::Binary(op, v, z)
+            if op.node == BinOpKind::Eq && local_id(v) == Some(id) && is_null_pointer(tcx, z))
+        };
+        if or.node != BinOpKind::Or || !zero(a, n.pat.hir_id) || !zero(b, size.pat.hir_id) {
+            return None;
+        }
+        let E::Block(one, _) = one.kind else { return None };
+        let mut ones = FxHashSet::default();
+        for stmt in one.stmts {
+            let StmtKind::Semi(set) = stmt.kind else { return None };
+            let E::Assign(dst, src, _) = set.kind else { return None };
+            let dst = local_id(dst)?;
+            if !dimensions.contains(&dst)
+                || !(matches!(src.kind, E::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 1))
+                    || local_id(src).is_some_and(|id| ones.contains(&id)))
+            {
+                return None;
+            }
+            ones.insert(dst);
+        }
+        if one.expr.is_some() || ones.len() != 2 {
+            return None;
+        }
+    }
+    (dimensions == [n.pat.hir_id, size.pat.hir_id]).then_some(())
 }
 
 /// Recover the original option behind a nullable pointer reborrow.

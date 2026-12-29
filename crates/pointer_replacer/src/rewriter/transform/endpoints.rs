@@ -63,6 +63,136 @@ pub(super) fn distance_only(tcx: TyCtxt<'_>, id: HirId, init: &hir::Expr<'_>) ->
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    pub(super) fn infer_search_suffixes(&mut self) {
+        let mut promotions = vec![];
+        for &result in self.ptr_kinds.keys() {
+            if let Some(mut aliases) = self.search_suffixes(result) {
+                aliases.remove(&result);
+                promotions.push((result, PtrKind::SliceCursor(false)));
+                promotions.extend(aliases.into_iter().map(|id| (id, PtrKind::Slice(false))));
+            }
+        }
+        for (id, kind) in promotions {
+            self.set_ownership_binding(id, kind, DecisionReason::ArrayBorrowPromotedShared);
+        }
+    }
+
+    // A search result can advance and then become the next input. Trace
+    // its sources (including any fallback) back to a single borrowed buffer.
+    fn search_suffixes(&self, result: HirId) -> Option<FxHashSet<HirId>> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let hir::Node::LetStmt(binding) = tcx.parent_hir_node(result) else { return None };
+        let call = hir_unwrap_casts(binding.init?);
+        let E::Call(_, [input, _, _]) = call.kind else { return None };
+        if utils::hir::foreign_name(tcx, call)?.as_str() != "memchr" {
+            return None;
+        }
+        let types = tcx.typeck(result.owner);
+        let ty = types.node_type(result);
+        if !matches!(ty.kind(), ty::RawPtr(t, _) if ty_is_byte_sized_raw_inner(*t))
+            || !matches!(types.expr_ty(call).kind(), ty::RawPtr(t, _) if t.is_c_void(tcx))
+        {
+            return None;
+        }
+        let block = |id| {
+            tcx.hir_parent_iter(id)
+                .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))
+        };
+        let mut pending = vec![result];
+        let mut aliases = FxHashSet::default();
+        let mut sources = FxHashSet::default();
+        let mut reads = vec![];
+        let mut root = None;
+        let mut start = input.span.lo();
+        let mut end = input.span.hi();
+        while let Some(id) = pending.pop() {
+            if !aliases.insert(id) {
+                continue;
+            }
+            let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
+            if byte_slice_arrays::captured(tcx, id) {
+                return None;
+            }
+            let init = if id == result {
+                hir_unwrap_casts(input)
+            } else {
+                local.init?
+            };
+            let mut values = vec![init];
+            start = start.min(local.span.lo());
+            let scope = block(id)?;
+            // Include the whole block since a loop may read the alias again.
+            end = end.max(tcx.hir_span(scope).hi());
+            for path in path_uses(tcx, Res::Local(id)) {
+                match parent_expr(tcx, path).map(|e| e.kind) {
+                    Some(E::Assign(lhs, rhs, _)) if lhs.hir_id == path => values.push(rhs),
+                    // A match is nonempty, but advancing it may reach the end.
+                    Some(E::MethodCall(m, _, [], _))
+                        if m.ident.as_str() == "is_null"
+                            && id == result
+                            && values.len() == 1
+                            && block(path) == Some(scope) => {}
+                    _ => reads.push(path),
+                }
+            }
+            if id == result && values.len() == 1 {
+                return None;
+            }
+            for mut value in values {
+                if let E::MethodCall(m, p, [n], _) = value.kind
+                    && matches!(m.ident.as_str(), "offset" | "add")
+                    && !hir_expr_is_syntactically_negative(tcx, n)
+                {
+                    value = p;
+                }
+                let src = utils::hir::local_id(value)?;
+                if types.node_type(src) != ty {
+                    return None;
+                }
+                sources.insert(value.hir_id);
+                if src != result
+                    && matches!(
+                        self.effective_ptr_kind(src),
+                        Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
+                    )
+                {
+                    if root.replace(src).is_some_and(|prev| prev != src) {
+                        return None;
+                    }
+                } else {
+                    pending.push(src);
+                }
+            }
+        }
+        let root = root?;
+        if byte_slice_arrays::captured(tcx, root) {
+            return None;
+        }
+        reads.extend(
+            path_uses(tcx, Res::Local(root))
+                .into_iter()
+                .filter(|&p| (start..end).contains(&tcx.hir_span(p).lo())),
+        );
+        for path in reads {
+            if sources.contains(&path) || self.shared_call_arg(path) {
+                continue;
+            }
+            match parent_expr(tcx, path)?.kind {
+                E::Binary(op, a, b)
+                    if op.node.is_comparison()
+                        && [a, b].iter().all(|e| {
+                            utils::hir::local_id(e).is_some_and(|id| {
+                                id != result && (aliases.contains(&id) || id == root)
+                            })
+                        }) => {}
+                E::MethodCall(m, _, [_], _) if m.ident.as_str() == "offset_from" => {}
+                _ => return None,
+            }
+        }
+        Some(aliases)
+    }
+
     pub(super) fn infer_comparison_endpoints(
         &mut self,
         program: &RustProgram<'tcx>,

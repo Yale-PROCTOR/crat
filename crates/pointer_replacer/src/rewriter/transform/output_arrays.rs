@@ -13,6 +13,8 @@ struct Component {
     slots: FxHashSet<HirId>,
     locals: FxHashSet<HirId>,
     assignments: Vec<HirId>,
+    views: Vec<(HirId, bool)>,
+    forwarded: Vec<HirId>,
     reallocs: FxHashSet<HirId>,
     allocated: bool,
     nullable: bool,
@@ -40,7 +42,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 else {
                     continue;
                 };
-                if !resized_arrays::array_pointer(tcx, inner)
+                let raw_fields = inner
+                    .builtin_deref(true)
+                    .and_then(hir_local_struct_did_from_ty)
+                    .is_some_and(|did| !self.struct_has_field_rewrite_candidate(did));
+                if !resized_arrays::array_pointer(tcx, inner, raw_fields)
                     || self.output_arrays.parameters.contains_key(&id)
                 {
                     continue;
@@ -62,10 +68,25 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.resized_arrays
                     .assignments
                     .extend(group.assignments.into_iter().map(|id| (id, kind)));
+                self.fresh_buffers
+                    .allocations
+                    .extend(group.forwarded.into_iter().map(|id| (id, kind)));
                 for local in group.locals {
                     self.output_arrays.locals.insert(local);
                     self.raw_bridge_bindings.remove(&local);
                     self.set_ownership_binding(local, kind, DecisionReason::OwningArrayBoxedSlice);
+                }
+                for (local, write) in group.views {
+                    self.raw_bridge_bindings.remove(&local);
+                    self.set_ownership_binding(
+                        local,
+                        PtrKind::Slice(write),
+                        if write {
+                            DecisionReason::ArrayBorrowPromotedMut
+                        } else {
+                            DecisionReason::ArrayBorrowPromotedShared
+                        },
+                    );
                 }
             }
         }
@@ -121,6 +142,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     hir::ExprKind::AddrOf(_, Mutability::Mut, _) if !slot => (parent.hir_id, true),
                     _ => (path, slot),
                 };
+                // A local copy of *slot can borrow the buffer until the next
+                // access to its owner, just like the result of a getter.
+                if slot
+                    && !address
+                    && let Some((write, Some(local))) = self.view_use(value, Some(id))
+                {
+                    group.views.push((local, write));
+                    continue;
+                }
                 let mut use_expr = parent_expr(tcx, value)?;
                 while matches!(use_expr.kind, hir::ExprKind::Cast(..)) {
                     value = use_expr.hir_id;
@@ -166,7 +196,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         if let Some(call) = resized_arrays::reallocation(tcx, lhs, rhs) {
                             group.reallocs.insert(call);
                             group.allocated |= slot;
-                        } else if resized_arrays::allocation(tcx, rhs) {
+                        } else if resized_arrays::array_allocation(tcx, rhs, &mut group.forwarded) {
                             group.allocated |= slot;
                         } else if !hir_is_null_like_ptr_arg(tcx, rhs) {
                             if slot {

@@ -211,6 +211,19 @@ impl Sites<'_> {
                     plan.views.insert(id, name.clone());
                     plan.edits.insert(id, expr!("{name}.as_ptr()"));
                 }
+                E::Array(_)
+                    if self
+                        .spawns
+                        .is_some_and(|p| p.option_arguments.contains(&id)) =>
+                {
+                    // Keep a valid pointer if a different launch operand
+                    // prevents converting the entire argument vector.
+                    plan.views.insert(id, name.clone());
+                    plan.edits.insert(
+                        id,
+                        expr!("(match {name} {{ [] => ::std::ptr::null(), s => s.as_ptr() }})"),
+                    );
+                }
                 _ => return None,
             }
         }

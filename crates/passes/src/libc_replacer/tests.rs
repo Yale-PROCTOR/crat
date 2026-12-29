@@ -1214,6 +1214,28 @@ pub unsafe fn foo(mut input: &[i8], mut consumed: i32, mut n: i32) -> i32 {
 }
 
 #[test]
+fn distance_to_search_result_uses_the_common_buffer_end() {
+    let out = run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" {
+    fn rawmemchr(s: *const c_void, byte: i32) -> *mut c_void;
+    fn memchr(s: *const c_void, byte: i32, n: usize) -> *mut c_void;
+}
+unsafe fn position(s: &[i8], other: &[i8], i: usize, n: usize) {
+    let _a = (rawmemchr(s[i..].as_ptr() as *const _, 10) as *mut i8).offset_from(s.as_ptr());
+    let _b = (memchr(s.as_ptr() as *const _, 10, n) as *mut i8).offset_from(s[i..].as_ptr());
+    let _c = (rawmemchr(s.as_ptr() as *const _, 10) as *mut i8).offset_from(other.as_ptr());
+    let _d = (rawmemchr(s.as_ptr() as *const _, 10) as *mut i32).offset_from(s.as_ptr() as *const i32);
+}
+"#,
+        &["___tail", ".len() as isize", "___bytes[..(n) as"],
+        &["rawmemchr(s.", "memchr(s."],
+    );
+    assert_eq!(out.code.matches(".offset_from(").count(), 2, "{}", out.code);
+}
+
+#[test]
 fn reverse_and_sentinel_searches_use_existing_byte_views() {
     run_test(
         r#"
@@ -1247,13 +1269,15 @@ unsafe fn find(s: &[i8], dst: &mut [u8], n: usize, raw: *const c_void) {
 
 #[test]
 fn bounded_search_cursor_keeps_the_rest_of_the_slice() {
-    run_test(
-        r#"
+    let code = r#"
 mod slice_cursor {
     pub struct SliceCursor<'a, T>(&'a [T]);
     impl<'a, T> SliceCursor<'a, T> {
         pub fn new(s: &'a [T]) -> Self { Self(s) }
         pub fn empty() -> Self { Self(&[]) }
+        pub fn as_slice(&self) -> &'a [T] { self.0 }
+        pub fn as_ptr(&self) -> *const T { self.0.as_ptr() }
+        pub fn offset_by(self, n: isize) -> Self { Self(&self.0[n as usize..]) }
         pub unsafe fn from_raw_parts(p: *const T, n: usize) -> Self { Self(std::slice::from_raw_parts(p, n)) }
     }
 }
@@ -1268,13 +1292,27 @@ unsafe fn search(s: &[i8], n: usize) -> slice_cursor::SliceCursor<'_, i8> {
         }
     }
 }
-"#,
+"#;
+    run_test(
+        code,
         &[
             "__bytes[..n]",
             ".position(",
             "SliceCursor::new(&__bytes[i..])",
         ],
         &["memchr(s.as_ptr()", "from_raw_parts(found"],
+    );
+    run_test(
+        &code.replace(
+            "memchr(s.as_ptr()",
+            "memchr(slice_cursor::SliceCursor::new(s).offset_by(1).as_ptr()",
+        ),
+        &[
+            ".as_slice()",
+            "__bytes[..n]",
+            "SliceCursor::new(&__bytes[i..])",
+        ],
+        &["from_raw_parts(found"],
     );
 }
 
@@ -3879,6 +3917,75 @@ unsafe fn launch(path: &[i8]) -> i32 {
         literal.replace(r#"b"\0""#, r#"b"x""#),
     ] {
         run_test(&unsupported, &["args.as_ptr()"], &["::nix::spawn::"]);
+    }
+}
+
+#[test]
+fn spawn_borrows_a_slice_result_and_a_saved_option_in_a_local_vector() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn posix_spawn(pid: *mut i32, path: *const i8, actions: *const (), attr: *const (),
+        args: *const *mut i8, env: *const *mut i8) -> i32;
+}
+static mut VALUE: *const i8 = std::ptr::null();
+fn suffix(path: &[i8]) -> &[i8] { &path[1..] }
+unsafe fn launch(path: &[i8]) -> i32 {
+    let mut pid = 0;
+    let args = [suffix(path).as_ptr().cast_mut(), b"\0" as *const u8 as *mut i8,
+        VALUE as *mut i8, 0 as *mut i8];
+    let code = posix_spawn(&mut pid, path.as_ptr(), std::ptr::null(), std::ptr::null(), args.as_ptr(), environ);
+    if code == 0 { return pid; }
+    let alt = [b"alt\0" as *const u8 as *mut i8, 0 as *mut i8];
+    posix_spawn(&mut pid, b"/alt\0" as *const u8 as *const i8,
+        std::ptr::null(), std::ptr::null(), alt.as_ptr(), environ)
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    while getopt(n, args.as_ptr(), b"v:\0" as *const u8 as *const i8) != -1 {
+        VALUE = optarg;
+    }
+    if VALUE.is_null() { return 1; }
+    launch(&[47, 65, 0])
+}
+"#,
+    );
+    let result = run_test(
+        &code,
+        &[
+            "static mut VALUE: &'static [i8]",
+            "VALUE.is_empty()",
+            "cast_slice(suffix(path))",
+            "cast_slice(VALUE)",
+            "take_while(",
+            r#"b"\x00""#,
+        ],
+        &["args.as_ptr()", "alt.as_ptr()", "cast_mut()", "from_ptr("],
+    );
+    assert_eq!(result.code.matches("::nix::spawn::posix_spawn(").count(), 2);
+    let other = code
+        .replace(
+            "static mut VALUE:",
+            "static mut OTHER: *const i8 = std::ptr::null(); static mut VALUE:",
+        )
+        .replace("VALUE as *mut i8,", "VALUE as *mut i8, OTHER as *mut i8,");
+    run_test(
+        &other,
+        &["match VALUE", "s => s.as_ptr()", "args.as_ptr()"],
+        &["::nix::spawn::"],
+    );
+    for unsupported in [
+        code.replace("VALUE = optarg;", "VALUE = optarg; let _ = &raw mut VALUE;"),
+        code.replace("args.as_ptr(), environ", "args.as_ptr().add(1), environ"),
+        code.replace("suffix(path).as_ptr()", "suffix(path).as_ptr().add(1)"),
+        code.replace("suffix(path).as_ptr()", "suffix(&path[..1]).as_ptr()"),
+        code.replace(r#"b"/alt\0""#, r#"b"/alt""#),
+    ] {
+        run_test(
+            &unsupported,
+            &["args.as_ptr()", "alt.as_ptr()"],
+            &["::nix::spawn::"],
+        );
     }
 }
 

@@ -323,12 +323,12 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let E::Cast(ptr, _) = cast.kind else { return None };
         let types = self.tcx.typeck(id.owner);
         let ty::Adt(adt, params) = types.expr_ty(result).kind() else { return None };
-        let (slice, element) = utils::ir::array_of_as_ptr(input, &self.ast_to_hir, self.tcx)?;
+        let view = self.array_of_ptr_or_offset(input, false)?;
         let method = |expr, name: &str| matches!(*types.expr_ty(expr).kind(), ty::FnDef(def, _) if self.tcx.item_name(def).as_str() == name);
         if !adt.did().is_local()
             || self.tcx.def_path_str(adt.did()) != "slice_cursor::SliceCursor"
-            || params.types().next()? != element
-            || !(element == self.tcx.types.i8 || element == self.tcx.types.u8)
+            || params.types().next()? != view.ty
+            || !is_i8_or_u8(view.ty, self.tcx)
             || !yes.stmts.is_empty()
             || !no.stmts.is_empty()
             || test.ident.as_str() != "is_null"
@@ -340,7 +340,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         {
             return None;
         }
-        let slice = pprust::expr_to_string(slice);
+        let slice = view.slice(false);
         let needle = pprust::expr_to_string(needle);
         let len = pprust::expr_to_string(len);
         Some(utils::expr!(
@@ -350,6 +350,61 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             __bytes[..{len}].iter().position(|&b| b as u8 == __byte)
                 .map_or_else(crate::slice_cursor::SliceCursor::empty,
                     |i| crate::slice_cursor::SliceCursor::new(&__bytes[i..]))
+        }}"
+        ))
+    }
+
+    // Subtracting the search result directly requires a match. Find its
+    // index within the searched suffix, retaining the untruncated length
+    // for comparison with the other suffix of the same buffer.
+    pub(super) fn memchr_distance(&self, expr: &Expr) -> Option<Expr> {
+        let ExprKind::MethodCall(step) = &expr.kind else { return None };
+        if step.seg.ident.as_str() != "offset_from" {
+            return None;
+        }
+        let [base] = &step.args[..] else { return None };
+        let search = unwrap_cast_and_paren(&step.receiver);
+        let ExprKind::Call(_, args) = &search.kind else { return None };
+        let [input, needle, rest @ ..] = &args[..] else { return None };
+        let call = self.ast_to_hir.get_expr(search.id, self.tcx)?;
+        let name = utils::hir::foreign_name(self.tcx, call)?;
+        let (find, range) = match (name.as_str(), rest) {
+            ("rawmemchr", []) => ("position", String::new()),
+            ("memchr" | "memrchr", [n]) => (
+                if name.as_str() == "memchr" {
+                    "position"
+                } else {
+                    "rposition"
+                },
+                format!("[..({}) as usize]", pprust::expr_to_string(n)),
+            ),
+            _ => return None,
+        };
+        let method = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
+        let hir::ExprKind::MethodCall(_, ptr, _, _) = method.kind else { return None };
+        let ty::RawPtr(elem, _) = self.tcx.typeck(method.hir_id.owner).expr_ty(ptr).kind() else {
+            return None;
+        };
+        let start = self.array_of_ptr_or_offset(input, false)?;
+        let origin = self.array_of_ptr_or_offset(base, false)?;
+        if !is_i8_or_u8(*elem, self.tcx)
+            || !is_i8_or_u8(start.ty, self.tcx)
+            || start.ty != origin.ty
+            || self.copy_place(start.copy_range()?.base)?
+                != self.copy_place(origin.copy_range()?.base)?
+        {
+            return None;
+        }
+        let input = start.slice(false);
+        let base = origin.slice(false);
+        let needle = pprust::expr_to_string(needle);
+        Some(utils::expr!(
+            "{{
+            let ___bytes = {input};
+            let ___needle = ({needle}) as u8;
+            let ___pos = ___bytes{range}.iter().{find}(|&b| b as u8 == ___needle).unwrap();
+            let ___tail = ___bytes.len() - ___pos;
+            ({base}).len() as isize - ___tail as isize
         }}"
         ))
     }

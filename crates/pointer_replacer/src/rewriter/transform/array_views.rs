@@ -894,7 +894,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
     // Follow at most one local binding. Reject returns, stores, unknown
     // calls, and reuses of the owner while a saved view is live.
-    fn view_use(&self, mut id: HirId, owner: Option<HirId>) -> Option<(bool, Option<HirId>)> {
+    pub(super) fn view_use(
+        &self,
+        mut id: HirId,
+        owner: Option<HirId>,
+    ) -> Option<(bool, Option<HirId>)> {
         let tcx = self.tcx;
         let getter = id;
         let start = tcx.hir_span(id).hi();
@@ -963,6 +967,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     }
                     let write = match name.as_str() {
                         "strlen" | "strcmp" | "strncmp" | "memcmp" | "printf" => false,
+                        "fwrite" | "fwrite_unlocked" if i == 0 => false,
                         "strstr" => {
                             let hir::Node::LetStmt(local) = tcx.parent_hir_node(e.hir_id) else {
                                 return None;

@@ -1197,6 +1197,25 @@ unsafe fn caller(group: *mut Group) {
 }
 
 #[test]
+fn promoted_parameters_keep_borrows_of_temporaries() {
+    run_test(
+        r#"
+struct Record { value: i32 }
+unsafe fn increment(p: *mut Record) { (*p).value += 1; }
+unsafe fn read(p: *const Record) -> i32 {
+    if p.is_null() { 0 } else { (*p).value }
+}
+pub unsafe fn run() -> i32 {
+    increment(&mut { let r = Record { value: 1 }; r });
+    read(&{ let r = Record { value: 2 }; r }) + read(0 as *const Record)
+}
+"#,
+        &["increment(&mut {", "read(Some(&{", "read(None)"],
+        &[".as_mut()", ".as_ref()", "*mut Record", "*const Record"],
+    );
+}
+
+#[test]
 fn borrowed_scalar_literals_provide_one_element_slices() {
     run_test(
         r#"
@@ -2524,6 +2543,24 @@ fn pointer_method_cast_uses_the_promoted_offset_receiver() {
         "#,
         &["bytes: &[i8]", ".as_ptr()", ".cast()"],
         &["bytes.offset(", "bytes.add("],
+    );
+}
+
+#[test]
+fn raw_pointer_array_stores_a_promoted_slice_result() {
+    run_test(
+        r#"
+        extern "C" { fn consume(table: *const *mut i8); }
+        unsafe fn suffix(base: *const i8) -> *mut i8 {
+            base.offset(1) as *mut i8
+        }
+        pub unsafe fn run(base: *const i8) {
+            let table: [*mut i8; 2] = [suffix(base), 0 as *mut i8];
+            consume(table.as_ptr());
+        }
+        "#,
+        &["-> &'a [i8]", "table: [*mut i8; 2]", ".as_ptr().cast_mut()"],
+        &[],
     );
 }
 
@@ -8573,6 +8610,50 @@ pub unsafe fn find(h: &[i8], n: &[i8]) -> isize {
 "#,
         &["sub.is_null()", ".addr().wrapping_sub("],
         &["from_raw_parts", "offset_from("],
+    );
+}
+
+#[test]
+fn advancing_a_search_result_borrows_the_input_and_its_endpoint() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" {
+    fn read(fd: i32, p: *mut c_void, n: usize) -> isize;
+    fn memchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void;
+}
+pub unsafe fn scan(buf: *mut i8, n: usize) -> isize {
+    let size = read(0, buf as *mut c_void, n);
+    let mut p = buf;
+    let end = buf.offset(size);
+    let mut total = 0;
+    while p != end {
+        let mut hit = memchr(p as *const c_void, 1, end.offset_from(p) as usize) as *mut i8;
+        if !hit.is_null() {
+            hit = hit.offset(1);
+        } else {
+            hit = end;
+        }
+        total += hit.offset_from(p);
+        p = hit;
+    }
+    total
+}
+"#;
+    run_test(
+        code,
+        &[
+            "p: &[i8]",
+            "end: &[i8]",
+            "hit.is_empty()",
+            ".addr().wrapping_sub(",
+        ],
+        &["offset_from(", ".offset("],
+    );
+    // A new read conflicts with the live suffix.
+    run_test(
+        &code.replace("p = hit;", "read(0, buf as *mut c_void, n); p = hit;"),
+        &["(buf).as_mut_ptr()"],
+        &["hit: crate::slice_cursor::SliceCursor"],
     );
 }
 
@@ -19228,6 +19309,28 @@ unsafe fn run(a:*mut State,b:*mut State,i:usize){
 }
 
 #[test]
+fn copy_a_pointer_field_before_borrowing_an_indexed_sibling() {
+    let code = r#"
+struct Entry { name: *mut i8, id: i32 }
+unsafe fn read(s: *const i8, id: *mut i32) {
+    *id = *s as i32;
+}
+unsafe fn record(t: *mut Entry, other: *mut Entry, i: isize) {
+    read((*t.offset(i)).name, &mut (*t.offset(i)).id);
+}
+"#;
+    let (split, changed) = rewrite_epoch_split_with_config(code, &Config::default());
+    assert!(changed && split.contains("read(__crat_field_0,"), "{split}");
+    for independent in [
+        code.replace("&mut (*t.offset", "&mut (*other.offset"),
+        code.replace("offset(i)).name", "offset(index())).name") + "fn index() -> isize { 0 }",
+    ] {
+        let (split, _) = rewrite_epoch_split_with_config(&independent, &Config::default());
+        assert!(!split.contains("__crat_field_"), "{split}");
+    }
+}
+
+#[test]
 fn indexed_record_reads_preserve_scalar_argument_order_before_a_mutable_borrow() {
     let code = r#"
 struct Entry { score: i32 }
@@ -20330,6 +20433,86 @@ unsafe fn example() -> u16 {
             "panic!",
         ],
     );
+}
+
+#[test]
+fn array_output_lends_records_to_a_local_slice() {
+    let code = [
+        "#![feature(derive_clone_copy)]\n",
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+unsafe extern "C" {
+    fn fetch() -> *mut c_void;
+    fn inspect(row: Row);
+}
+const LIMIT: u64 = u64::MAX;
+unsafe fn convert<T>(mut p: *mut T, n: isize, width: isize) -> *mut T {
+    if n as u64 <= LIMIT && width as u64 <= LIMIT {
+        let mut bytes = width as usize;
+        let mut count = n as usize;
+        if n == 0 || width == 0 { count = 1; bytes = count; }
+        p = reallocarray(p as *mut c_void, count, bytes) as *mut T;
+        return p;
+    } else { return 0 as *mut T; };
+}
+unsafe fn checked<T>(p: *mut T, n: isize, width: isize) -> *mut T {
+    require(convert(p, n, width))
+}
+unsafe fn allocate<T>(n: isize, width: isize) -> *mut T {
+    checked(EMPTY as *mut T, n, width)
+}
+#[derive(Copy, Clone)]
+struct Row { data: *mut c_void, value: i32 }
+unsafe fn update(rows: *mut Row, index: isize) {
+    (*rows.offset(index)).value += 1;
+    inspect(*rows.offset(index));
+}
+unsafe fn init(slot: *mut *mut Row, n: usize) {
+    let mut rows = 0 as *mut Row;
+    if n != 0 {
+        *slot = allocate::<Row>(n as isize, core::mem::size_of::<Row>() as isize);
+        rows = *slot;
+        (*rows.add(0)).data = fetch();
+    }
+    if n != 0 { update(rows, 0); }
+}
+unsafe fn example(n: usize) {
+    let mut table = 0 as *mut Row;
+    init(&mut table, n);
+}
+"#,
+    ]
+    .concat();
+    let direct = code.replace(
+        "convert(p, n, width)",
+        "reallocarray(p as *mut c_void, n as usize, width as usize) as *mut T",
+    );
+    for source in [&code, &direct] {
+        run_test(
+            source,
+            &[
+                "table: Box<[crate::Row]>",
+                "rows: &mut [crate::Row]",
+                "((rows)[(0) as usize]).data",
+                "usize::checked_mul((n as isize) as usize,",
+                "isize::MAX",
+                "crate::fail();",
+            ],
+            &["from_raw_parts", ".add(", "allocate::<Row>"],
+        );
+    }
+    for rejected in [
+        code.replace("rows = *slot;", "rows = *slot; *slot = 0 as *mut Row;"),
+        code.replace(
+            "let mut count = n as usize;",
+            "let mut count = n as usize + 1;",
+        ),
+        code.replace("n == 0 ||", "n == 1 ||"),
+        code.replace("LIMIT: u64 = u64::MAX", "LIMIT: u64 = 32"),
+        code.replace("size_of::<Row>()", "size_of::<u8>()"),
+    ] {
+        run_test(&rejected, &["allocate::<Row>"], &["Box<[crate::Row]>"]);
+    }
 }
 
 #[test]

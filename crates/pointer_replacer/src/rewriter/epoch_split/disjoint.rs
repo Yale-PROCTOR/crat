@@ -30,7 +30,7 @@ pub(super) struct Splits {
 
 #[derive(Default)]
 pub(super) struct Partition {
-    scalars: Vec<rustc_span::Symbol>,
+    scalars: Vec<(usize, rustc_span::Symbol)>,
     statements: String,
     args: Vec<(usize, Expr)>,
 }
@@ -38,7 +38,8 @@ pub(super) struct Partition {
 impl Partition {
     pub(super) fn apply(mut self, expr: &mut Expr) {
         let ExprKind::Call(_, args) = &mut expr.kind else { return };
-        for (arg, name) in args.iter_mut().skip(1).zip(self.scalars) {
+        for (i, name) in self.scalars {
+            let arg = &mut args[i];
             let value = pprust::expr_to_string(arg);
             write!(self.statements, "let {name} = {value};").unwrap();
             **arg = utils::expr!("{name}");
@@ -323,30 +324,62 @@ fn scalar_base<'tcx>(tcx: TyCtxt<'tcx>, mut value: &'tcx hir::Expr<'tcx>) -> &'t
     }
 }
 
-// Copy the scalar arguments through the last field read in their original
-// order. Only the plain owner local moves past them.
+// Copy reads before the call takes a mutable borrow. A pointer field
+// passed by value can be copied before taking the address of a sibling.
+// For an owner argument followed by integer reads, only the plain owner
+// local moves past them.
 fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
+    let typeck = tcx.typeck(did);
+    let [first, rest @ ..] = tcx.hir_body_owned_by(did).params else { return None };
+    let ty::RawPtr(elem, mode) = typeck.node_type(first.pat.hir_id).kind() else { return None };
+    let mut params = rest.iter().map(|p| typeck.node_type(p.pat.hir_id));
+    let eligible = if mode.is_mut() {
+        elem.is_adt() && params.all(|t| t.is_integral())
+    } else {
+        params.any(|t| matches!(t.kind(), ty::RawPtr(_, Mutability::Mut)))
+    };
+    if rest.is_empty() || !eligible {
+        return None;
+    }
     let mut plan = Splits::default();
     for call in callers(tcx, did, config)? {
         let E::Call(_, [ptr, values @ ..]) = call.kind else { continue };
-        let Some(owner) = binding(ptr) else { continue };
-        if !tcx.typeck(call.hir_id.owner).node_type(owner).is_raw_ptr() {
+        let types = tcx.typeck(call.hir_id.owner);
+        let Some(owner) = binding(scalar_base(tcx, ptr)) else { continue };
+        if !types.node_type(owner).is_raw_ptr() {
             continue;
         }
-        let mut count = 0;
-        for (i, value) in values.iter().enumerate() {
-            let base = scalar_base(tcx, value);
-            if binding(base) == Some(owner) {
-                count = i + 1;
-            } else if binding(base).is_none() && position(tcx, base).is_none() {
-                break;
+        let range = if !mode.is_mut() {
+            let E::Field(_, name) = ptr.kind else { continue };
+            if !types.expr_ty(ptr).is_raw_ptr()
+                || !values.iter().any(|arg| {
+                    matches!(arg.kind, E::AddrOf(_, Mutability::Mut, field)
+                    if matches!(field.kind, E::Field(_, other) if other.name != name.name)
+                    && binding(scalar_base(tcx, field)) == Some(owner))
+                })
+            {
+                continue;
             }
-        }
-        if count > 0 {
+            0..1
+        } else if binding(ptr).is_some() {
+            let mut end = 1;
+            for (i, value) in values.iter().enumerate() {
+                let base = scalar_base(tcx, value);
+                if binding(base) == Some(owner) {
+                    end = i + 2;
+                } else if binding(base).is_none() && position(tcx, base).is_none() {
+                    break;
+                }
+            }
+            1..end
+        } else {
+            continue;
+        };
+        if !range.is_empty() {
             let mut names = existing_names(tcx, tcx.hir_body_owned_by(call.hir_id.owner.def_id));
             names.insert(tcx.item_name(did.to_def_id()).to_string());
-            let scalars = (0..count)
-                .map(|_| fresh_name("__crat_field", &mut names))
+            let scalars = range
+                .map(|i| (i, fresh_name("__crat_field", &mut names)))
                 .collect();
             plan.calls.insert(
                 call.hir_id,
@@ -363,15 +396,10 @@ fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Spl
 fn plan_helper(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
     let mut pointers = Vec::new();
     let typeck = tcx.typeck(did);
-    if let [owner, values @ ..] = tcx.hir_body_owned_by(did).params
-        && let ty::RawPtr(elem, Mutability::Mut) = typeck.node_type(owner.pat.hir_id).kind()
-        && elem.is_adt()
-        && !values.is_empty()
-        && values
-            .iter()
-            .all(|p| typeck.node_type(p.pat.hir_id).is_integral())
+    if let Some(plan) = scalar_reads(tcx, did, config)
+        && !plan.calls.is_empty()
     {
-        return scalar_reads(tcx, did, config);
+        return Some(plan);
     }
     for (i, p) in tcx.hir_body_owned_by(did).params.iter().enumerate() {
         match typeck.node_type(p.pat.hir_id).kind() {
