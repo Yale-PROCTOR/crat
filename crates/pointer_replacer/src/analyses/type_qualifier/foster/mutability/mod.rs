@@ -264,6 +264,7 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for MutabilityAnalysis<
             }
             _ => {
                 let _ = place_vars::<MutCtxt>(lhs, local_decls, locals, struct_fields, database);
+                self.ctxt.constrain_struct_inputs(rhs, *database);
             }
         }
     }

@@ -187,7 +187,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                     .map(|len| pprust::expr_to_string(&len))
             }
         {
-            let dst = pprust::expr_to_string(dst);
+            let dst = ptr1
+                .slice_expr
+                .clone()
+                .unwrap_or_else(|| pprust::expr_to_string(dst));
             return Some(utils::expr!(
                 "{{
                 let (___dst, ___src, ___len) = ({to}, {from}, ({count}) as usize);
@@ -661,11 +664,26 @@ impl ArrayPtr<'_, '_> {
     // pointer arithmetic emitted by pointer. Only repeatable places can
     // identify a common allocation without evaluating a receiver twice.
     fn copy_range(&self) -> Option<(&Expr, String)> {
-        if self.slice_expr.is_some() {
-            return None;
-        }
         let mut base = utils::ast::unwrap_paren(self.array);
         let mut offset = self.offset;
+        // A fresh cursor over the remaining slice starts at zero. Only
+        // interpret offset_by as a slice index in that case. In general
+        // a cursor can also move backwards before its current position.
+        if self.slice_expr.is_some()
+            && let ExprKind::MethodCall(step) = &base.kind
+            && step.seg.ident.as_str() == "offset_by"
+            && let [index] = &step.args[..]
+            && let ExprKind::Call(ctor, args) = &utils::ast::unwrap_paren(&step.receiver).kind
+            && let ExprKind::Path(_, path) = &ctor.kind
+            && path.segments.last()?.ident.as_str() == "new"
+            && let [slice] = &args[..]
+            && let ExprKind::MethodCall(view) = &utils::ast::unwrap_paren(slice).kind
+            && view.seg.ident.as_str() == "as_slice"
+            && view.args.is_empty()
+        {
+            base = utils::ast::unwrap_paren(&view.receiver);
+            offset = Some(index);
+        }
         loop {
             match &base.kind {
                 ExprKind::AddrOf(BorrowKind::Ref, _, value) => {

@@ -591,6 +591,52 @@ pub unsafe fn update(mut dst: SliceCursorMut<'_, u32>, src: SliceCursor<'_, u32>
 }
 
 #[test]
+fn memory_calls_keep_the_cursor_base_across_an_errno_check() {
+    let input = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn __errno_location() -> *mut i32;
+    fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+}
+struct SliceCursorMut<'a, T>(&'a mut [T]);
+impl<T> SliceCursorMut<'_, T> {
+    fn as_mut_ptr(&mut self) -> *mut T { self.0.as_mut_ptr() }
+    fn as_slice(&self) -> &[T] { self.0 }
+    fn as_slice_mut(&mut self) -> &mut [T] { self.0 }
+}
+struct SliceCursor<'a, T>(&'a [T]);
+impl<'a, T> SliceCursor<'a, T> {
+    fn new(s: &'a [T]) -> Self { Self(s) }
+    fn offset_by(self, n: isize) -> Self { Self(&self.0[n as usize..]) }
+    fn as_ptr(&self) -> *const T { self.0.as_ptr() }
+    fn as_slice(&self) -> &[T] { self.0 }
+}
+unsafe fn update(mut buf: SliceCursorMut<'_, i8>, src: &[i8], skip: isize, n: usize) {
+    if *__errno_location() != 0 { return; }
+    memmove(buf.as_mut_ptr() as *mut _,
+        SliceCursor::new(buf.as_slice()).offset_by(skip).as_ptr() as *const _, n);
+    memcpy(buf.as_mut_ptr() as *mut _, src.as_ptr() as *const _, n);
+}
+"#;
+    run_test(
+        input,
+        &[
+            "as_slice_mut()",
+            "copy_within",
+            "copy_from_slice",
+            "Errno::last_raw()",
+        ],
+        &[".to_vec()", "memmove(buf.", "memcpy(buf."],
+    );
+    run_test(
+        &input.replace("new(buf.as_slice())", "new(src)"),
+        &["copy_from_slice"],
+        &["copy_within"],
+    );
+}
+
+#[test]
 fn memory_calls_recover_cast_pointer_methods_on_byte_slices() {
     run_test(
         r#"
@@ -3069,6 +3115,46 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
             &["scan(TEXT)"],
         );
     }
+}
+
+#[test]
+fn getopt_tracks_literal_defaults_and_operands_across_foreign_reads() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    fn consume(p: *const i8);
+    fn strcmp(a: *const i8, b: *const i8) -> i32;
+}
+static mut NAME: *const i8 = 0 as *const i8;
+unsafe fn check() -> i32 {
+    consume(NAME);
+    strcmp(NAME, b"-\0" as *const u8 as *const i8)
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    while getopt(n, args.as_ptr(), b"x\0" as *const u8 as *const i8) != -1 {}
+    NAME = b"other\0" as *const u8 as *const i8;
+    if optind < n { NAME = args[optind as usize]; }
+    check()
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "static mut NAME: &'static [i8]",
+            "NAME = ::bytemuck::cast_slice",
+            "consume(NAME.as_ptr())",
+            "::proctor_libc::strcmp(",
+        ],
+        &["from_raw_parts"],
+    );
+    run_test(
+        &code
+            .replace("consume(p: *const", "consume(p: *mut")
+            .replace("consume(NAME)", "consume(NAME as *mut i8)"),
+        &["static mut NAME: *const i8"],
+        &["static mut NAME: &'static [i8]"],
+    );
 }
 
 #[test]

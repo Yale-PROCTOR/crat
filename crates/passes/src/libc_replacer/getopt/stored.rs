@@ -134,13 +134,8 @@ impl Sites<'_> {
                         expr!("(match {name} {{ [] => ::std::ptr::null(), s => s.as_ptr() }})"),
                     );
                 }
-                E::Call(_, args)
-                    if is_cstr_from_ptr(tcx, usage)
-                        || foreign_name(tcx, usage).is_some_and(|s| match (s.as_str(), args) {
-                            ("error", _) => true,
-                            ("stat" | "lstat", [path, _]) => peel(path).hir_id == id,
-                            _ => false,
-                        }) =>
+                E::Call(_, _)
+                    if is_cstr_from_ptr(tcx, usage) || read_only_string_arg(tcx, usage, id) =>
                 {
                     plan.views.insert(id, name.clone());
                     plan.edits.insert(id, expr!("{name}.as_ptr()"));
@@ -167,6 +162,9 @@ impl Sites<'_> {
             return Some(expr!("({view}).to_vec().leak()"));
         }
         match value.kind {
+            E::Lit(lit) if matches!(&lit.node, LitKind::ByteStr(bytes, _) if bytes.contains(&0)) => {
+                Some(expr!("::bytemuck::cast_slice({})", self.text(value)?))
+            }
             E::MethodCall(m, array, [], _) if m.ident.as_str() == "as_ptr" => {
                 let def = global(array)?;
                 if tcx.is_foreign_item(def.to_def_id())
@@ -311,6 +309,25 @@ impl Sites<'_> {
         found.then_some(())?;
         plan.stored.returns.insert(f);
         Some(())
+    }
+}
+
+// Keep the slice for a fixed const char* input, even when the call
+// itself must still use the C ABI. GNU error also takes variadic strings.
+fn read_only_string_arg(tcx: TyCtxt<'_>, call: &hir::Expr<'_>, id: HirId) -> bool {
+    let Some(name) = foreign_name(tcx, call) else { return false };
+    let E::Call(callee, args) = call.kind else { return false };
+    let Some(index) = args.iter().position(|arg| peel(arg).hir_id == id) else { return false };
+    let sig = tcx
+        .typeck(call.hir_id.owner)
+        .expr_ty(callee)
+        .fn_sig(tcx)
+        .skip_binder();
+    match sig.inputs().get(index) {
+        Some(ty) => {
+            matches!(ty.kind(), TyKind::RawPtr(elem, Mutability::Not) if *elem == tcx.types.i8)
+        }
+        None => name.as_str() == "error",
     }
 }
 

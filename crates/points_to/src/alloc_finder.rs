@@ -27,7 +27,7 @@ pub(super) fn find_alloc_funcs(
             continue;
         };
         if !ty.is_c_void(tcx) {
-            if utils::hir::forwarding_allocator(tcx, local_def_id) {
+            if utils::hir::returns_fresh_allocation(tcx, local_def_id) {
                 typed.push(local_def_id);
             }
             continue;

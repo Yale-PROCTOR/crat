@@ -1,4 +1,4 @@
-fn run_test(
+pub(super) fn run_test(
     code: &str,
     includes: &[&str],
     excludes: &[&str],
@@ -297,6 +297,63 @@ unsafe fn copy(file: &std::fs::File, n: usize) -> isize {
 }
 
 #[test]
+fn fstat_reuses_a_local_for_direct_metadata_outputs() {
+    let code = r#"
+#[derive(Default)]
+struct Info { st_dev: u64, st_blksize: u64, st_size: u64, other: u64 }
+extern "C" {
+    fn fstat(fd: i32, info: *mut Info) -> i32;
+    fn lstat(path: *const i8, info: *mut Info) -> i32;
+    fn stat(path: *const i8, data: *mut u64) -> i32;
+}
+fn block(info: &Info) -> u64 { info.st_blksize }
+unsafe fn inspect(path: *const i8) -> u64 {
+    let mut info = Info::default();
+    fstat(1, &raw mut (info));
+    let size = block(Some(&info).unwrap());
+    fstat(0, &mut info as *mut Info);
+    size + info.st_dev
+}
+"#;
+    let result = run_test(code, &[], &["fstat(1,", "fstat(0,", "info.st_size ="]);
+    for pattern in [
+        "::nix::sys::stat::fstat(",
+        "info.st_dev =",
+        "info.st_blksize =",
+    ] {
+        assert_eq!(result.code.matches(pattern).count(), 2, "{}", result.code);
+    }
+    run_test(
+        &code.replace("fstat(0,", "lstat(path,"),
+        &["info.st_dev =", "info.st_blksize =", "lstat(path,"],
+        &["fstat(1,"],
+    );
+    for input in [
+        code.replace("info.st_blksize", "info.other"),
+        code.replace("let size", "let _alias = &mut info; let size"),
+        code.replace("fn fstat", "#[link_name = \"other\"] fn fstat"),
+        code.replace(
+            "let size",
+            "stat(path, &raw mut info as *mut u64); let size",
+        ),
+        code.replace(
+            "let size",
+            "fn stat(_: i32, _: &mut Info) {} stat(0, &mut info); let size",
+        ),
+        code.replace(
+            "let size",
+            "lstat(&raw mut info as *const i8, &mut Info::default()); let size",
+        ),
+    ] {
+        run_test(
+            &input,
+            &["fstat(1,", "fstat(0,"],
+            &["::nix::sys::stat::fstat("],
+        );
+    }
+}
+
+#[test]
 fn fstat_tracks_metadata_copied_into_a_record() {
     let code = r#"
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -317,11 +374,12 @@ unsafe fn inspect(fd: BorrowedFd<'_>) -> u64 {
         &["stat.st_dev =", "stat.st_ino ="],
         &["fd.as_raw_fd()"],
     );
-    run_test(
-        &code.replace("files.input.st_ino", "files.input.other"),
-        &["fstat(fd.as_raw_fd()"],
-        &["stat.st_dev ="],
-    );
+    for input in [
+        code.replace("files.input.st_ino", "files.input.other"),
+        code.replace("let dev", "let _alias = &raw mut stat; let dev"),
+    ] {
+        run_test(&input, &["fstat(fd.as_raw_fd()"], &["stat.st_dev ="]);
+    }
 }
 
 #[test]

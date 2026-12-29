@@ -178,6 +178,14 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             return;
         }
+        if let ItemKind::Static(s) = &mut item.kind
+            && let Some(&did) = self.ast_to_hir.global_map.get(&item.id)
+            && let Some(ty) = self
+                .file_types
+                .remove(&self.tcx.local_def_id_to_hir_id(did))
+        {
+            s.ty = P(ty);
+        }
         if let ItemKind::Static(s) = &item.kind
             && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
             && self.global_streams.contains(did)
@@ -332,7 +340,7 @@ impl<'tcx> TransformVisitor<'tcx> {
 struct Calls<'ast> {
     args: FxHashMap<HirId, &'ast [P<Expr>]>,
     transfers: FxHashSet<HirId>,
-    fields: FxHashMap<HirId, &'ast Expr>,
+    places: FxHashMap<HirId, &'ast Expr>,
     views: FxHashMap<HirId, &'ast Expr>,
 }
 
@@ -344,10 +352,11 @@ struct CallVisitor<'a, 'ast, 'tcx> {
 
 impl<'ast> Visitor<'ast> for CallVisitor<'_, 'ast, '_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if matches!(expr.kind, ExprKind::Field(..))
+        if (matches!(expr.kind, ExprKind::Field(..))
+            || utils::ir::bytes::expr_is_static_path(expr, self.map, self.tcx))
             && let Some(&id) = self.map.local_map.get(&expr.id)
         {
-            self.calls.fields.insert(id, expr);
+            self.calls.places.insert(id, expr);
         }
         if let ExprKind::Call(_, args) = &expr.kind
             && let Some(&id) = self.map.local_map.get(&expr.id)

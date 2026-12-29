@@ -332,10 +332,7 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                     self.string_literals.insert(lhs.local, byte_str);
                 }
             }
-            _ => {
-                // no need. [`place_vars`] is a pure function
-                // let _ = place_vars(lhs, local_decls, locals, struct_fields);
-            }
+            _ => self.ctxt.constrain_struct_inputs(rhs, database),
         }
     }
 

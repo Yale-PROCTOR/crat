@@ -1,5 +1,14 @@
 use super::*;
 
+fn standard_descriptor(fd: i32) -> Option<String> {
+    match fd {
+        0 => Some("&::std::io::stdin()".to_owned()),
+        1 => Some("&::std::io::stdout()".to_owned()),
+        2 => Some("&::std::io::stderr()".to_owned()),
+        _ => None,
+    }
+}
+
 impl TransformVisitor<'_> {
     // Borrow the original owner without taking ownership of a raw descriptor.
     pub(super) fn descriptor_borrow(&self, fd: &Expr, expected: &str) -> Option<String> {
@@ -30,20 +39,98 @@ impl TransformVisitor<'_> {
         {
             return Some(pprust::expr_to_string(stream));
         }
-        match self.ast_to_hir.constant_int(fd, self.tcx) {
-            Some(0) => Some("&::std::io::stdin()".to_owned()),
-            Some(1) => Some("&::std::io::stdout()".to_owned()),
-            Some(2) => Some("&::std::io::stderr()".to_owned()),
-            _ => [
-                "std::fs::File",
-                "std::os::fd::BorrowedFd",
-                "std::process::ChildStdin",
-                "std::process::ChildStdout",
-                "std::process::ChildStderr",
-            ]
-            .into_iter()
-            .find_map(|ty| self.descriptor_borrow(fd, ty)),
+        if let Some(n) = self.ast_to_hir.constant_int(fd, self.tcx) {
+            return standard_descriptor(n);
         }
+        [
+            "std::fs::File",
+            "std::os::fd::BorrowedFd",
+            "std::process::ChildStdin",
+            "std::process::ChildStdout",
+            "std::process::ChildStderr",
+        ]
+        .into_iter()
+        .find_map(|ty| self.descriptor_borrow(fd, ty))
+    }
+
+    // C2Rust marks even read-only parameters mut. Require this to be the
+    // only use and every direct caller to supply the same constant.
+    fn forwarded_constant<T: Eq>(
+        &self,
+        param: &hir::Expr<'_>,
+        evaluate: impl std::ops::Fn(&hir::Expr<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let tcx = self.tcx;
+        let binding = local_id(param)?;
+        let owner = binding.owner.def_id;
+        if tcx.def_kind(owner) != DefKind::Fn
+            || tcx.visibility(owner).is_public()
+            || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
+            || self.uses.locals.get(&binding)? != &[param.hir_id]
+        {
+            return None;
+        }
+        let index = tcx
+            .hir_body_owned_by(owner)
+            .params
+            .iter()
+            .position(|p| p.pat.hir_id == binding)?;
+        let mut value = None;
+        for id in direct_calls(tcx, owner, None)? {
+            let hir::ExprKind::Call(_, args) = tcx.hir_expect_expr(id).kind else { return None };
+            let current = evaluate(args.get(index)?)?;
+            if value.as_ref().is_some_and(|v| v != &current) {
+                return None;
+            }
+            value = Some(current);
+        }
+        value
+    }
+
+    fn control_integer(&self, arg: &Expr) -> Option<i32> {
+        // A signedness cast preserves all 32 bits on either side of the call.
+        fn source<'a>(tcx: TyCtxt<'_>, mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
+            let types = tcx.typeck(e.hir_id.owner);
+            loop {
+                let ty = types.expr_ty(e);
+                if ty != tcx.types.i32 && ty != tcx.types.u32 {
+                    return None;
+                }
+                let hir::ExprKind::Cast(inner, _) = e.kind else { return Some(e) };
+                e = inner;
+            }
+        }
+
+        let tcx = self.tcx;
+        let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, tcx)?;
+        if let Some(value) = utils::hir::eval_to_int(expr, tcx) {
+            return Some(value);
+        }
+        self.forwarded_constant(source(tcx, expr)?, |arg| {
+            utils::hir::eval_to_int(source(tcx, arg)?, tcx)
+        })
+    }
+
+    fn implicit_offset(&self, arg: &Expr) -> bool {
+        let tcx = self.tcx;
+        if self.ast_to_hir.is_null(arg, tcx) {
+            return true;
+        }
+        let Some(expr) = self.ast_to_hir.get_expr(unwrap_paren(arg).id, tcx) else { return false };
+        let Some(param) = utils::hir::optional_reborrow(tcx, expr) else { return false };
+        let ty = tcx.typeck(param.hir_id.owner).expr_ty(param);
+        if !utils::ir::callbacks::option_arg(tcx, ty)
+            .is_some_and(|inner| matches!(inner.kind(), TyKind::Ref(_, _, Mutability::Mut)))
+        {
+            return false;
+        }
+        self.forwarded_constant(param, |arg| {
+            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = arg.kind else { return None };
+            let Res::Def(DefKind::Ctor(..), ctor) = path.res else { return None };
+            tcx.is_lang_item(tcx.parent(ctor), hir::LangItem::OptionNone)
+                .then_some(())
+        })
+        .is_some()
     }
 
     pub(super) fn io_bytes(&mut self, buf: &Expr, mutable: bool) -> Option<String> {
@@ -172,11 +259,13 @@ impl TransformVisitor<'_> {
                 ));
             }
             ("copy_file_range", [off_in, dst, off_out, len, flags])
-                if self.ast_to_hir.is_null(off_in, self.tcx)
-                    && self.ast_to_hir.is_null(off_out, self.tcx)
-                    && self.ast_to_hir.constant_int(flags, self.tcx) == Some(0) =>
+                if self.implicit_offset(off_in)
+                    && self.implicit_offset(off_out)
+                    && self.control_integer(flags) == Some(0) =>
             {
-                let dst = self.descriptor(dst)?;
+                let dst = self
+                    .descriptor(dst)
+                    .or_else(|| standard_descriptor(self.control_integer(dst)?))?;
                 let len = pprust::expr_to_string(len);
                 self.rustix_features.insert("fs");
                 self.nix = true;
@@ -255,7 +344,7 @@ impl TransformVisitor<'_> {
                 )
             }
             ("posix_fadvise", [offset, len, advice]) => {
-                let advice = match self.ast_to_hir.constant_int(advice, self.tcx)? {
+                let advice = match self.control_integer(advice)? {
                     0 => "NORMAL",
                     1 => "RANDOM",
                     2 => "SEQUENTIAL",
@@ -372,5 +461,81 @@ impl TransformVisitor<'_> {
                     Err(_) => -1i32,
                 }}"#
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::run_test;
+
+    #[test]
+    fn range_copy_accepts_forwarded_implicit_offsets_and_standard_output() {
+        let code = r#"
+extern "C" {
+    fn copy_file_range(src: i32, p: *mut i64, dst: i32, q: *mut i64, n: usize, flags: u32) -> i64;
+}
+pub(crate) unsafe fn transfer(fd: i32, mut p: Option<&mut i64>, mut dst: i32,
+                              mut q: Option<&mut i64>, len: usize, mut flags: u32) -> i64 {
+    copy_file_range(fd, p.as_deref_mut().map_or(std::ptr::null_mut(), |r| r), dst,
+                    q.as_deref_mut().map_or(std::ptr::null_mut(), |r| r), len, flags)
+}
+const OUTPUT: i32 = 1;
+unsafe fn run(size: usize) -> i64 { transfer(0, None, OUTPUT, None, size, 0) }
+"#;
+        run_test(
+            code,
+            &[
+                "::rustix::fs::copy_file_range(",
+                "::std::io::stdout()",
+                "len)",
+                "Errno::set_raw(",
+            ],
+            &[".as_deref_mut()"],
+        );
+        for unsupported in [
+            code.replace("0, None", "0, Some(&mut 7)"),
+            code.replace("OUTPUT, None", "OUTPUT, Some(&mut 9)"),
+            code.replace("size, 0)", "size, 1)"),
+            code.replace("OUTPUT: i32 = 1", "OUTPUT: i32 = 42"),
+            code.replace("    copy_file_range(fd", "    dst = 2; copy_file_range(fd"),
+        ] {
+            run_test(&unsupported, &["copy_file_range(fd,"], &["::rustix"]);
+        }
+    }
+
+    #[test]
+    fn advice_requires_a_constant_at_every_private_direct_call() {
+        let code = r#"
+extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+unsafe fn hint(fd: i32, len: i64, mut kind: u32) -> i32 {
+    posix_fadvise(fd, 0, len, kind as i32)
+}
+const PREFETCH: u32 = 3;
+unsafe fn run(n: i64) { hint(0, n, PREFETCH); hint(0, n + 1, 3); }
+"#;
+        run_test(
+            code,
+            &["::nix::fcntl::posix_fadvise(", "POSIX_FADV_WILLNEED"],
+            &["kind as i32"],
+        );
+        for unsupported in [
+            code.replace("n + 1, 3", "n + 1, 2"),
+            code.replace("n + 1, 3", "n + 1, n as u32"),
+            code.replace("n + 1, 3", "n + 1, 4294967299u64 as f64 as u32"),
+            code.replace("unsafe fn hint", "pub unsafe fn hint"),
+            code.replace("unsafe fn hint", "#[no_mangle] unsafe fn hint"),
+            code.replace("    posix_fadvise(fd", "    kind = 1; posix_fadvise(fd"),
+            code.replace(
+                "    posix_fadvise(fd",
+                "    let mut set = || kind = 1; set(); posix_fadvise(fd",
+            ),
+            format!("{code} fn escape() {{ let _f = hint; }}"),
+        ] {
+            run_test(
+                &unsupported,
+                &["posix_fadvise(fd,"],
+                &["::nix::fcntl::posix_fadvise("],
+            );
+        }
     }
 }

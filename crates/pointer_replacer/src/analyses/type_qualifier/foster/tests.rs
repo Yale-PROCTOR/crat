@@ -146,6 +146,30 @@ pub unsafe fn arguments(left: *mut i32, right: *mut i32) { accept(left, right); 
 }
 
 #[test]
+fn struct_literal_propagates_each_pointer_fields_requirements_to_its_source() {
+    utils::compilation::run_compiler_on_str(
+        r#"
+pub struct Pair { left: *mut i32, tag: i32, right: *mut i32 }
+pub unsafe fn write(first: *mut i32, second: *mut i32) {
+    let pair = Pair { right: second, tag: 1, left: first };
+    *pair.right.offset(1) = *pair.left;
+}
+"#,
+        |tcx| {
+            let program = crate::rewriter::collect_input(tcx);
+            let id = program.functions[0];
+            let mutable = mutability_analysis(&program);
+            let fatness = fatness_analysis(&program);
+            assert!(mutable.function_body_fact(id, 1, 0).unwrap().is_immutable());
+            assert!(fatness.function_body_fact(id, 1, 0).unwrap().is_ptr());
+            assert!(mutable.function_body_fact(id, 2, 0).unwrap().is_mutable());
+            assert!(fatness.function_body_fact(id, 2, 0).unwrap().is_arr());
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn slice_rest_patterns_keep_mutability_and_array_requirements() {
     utils::compilation::run_compiler_on_str(
         r#"

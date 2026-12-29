@@ -7,9 +7,9 @@ use rustc_hir::{
 use rustc_middle::ty::{TyCtxt, TyKind};
 
 use crate::{
-    ast::unwrap_paren,
+    ast::unwrap_cast_and_paren,
     expr,
-    hir::{Uses, local_id, parent_expr},
+    hir::{Uses, foreign_c_symbol, local_id, parent_expr},
     ir::AstToHir,
 };
 
@@ -28,42 +28,27 @@ impl Metadata<'_, '_> {
         HirId,
         std::collections::BTreeSet<(&'static str, &'static str)>,
     )> {
-        let dst = self.ast_to_hir.get_expr(unwrap_paren(dst).id, self.tcx)?;
+        let dst = self
+            .ast_to_hir
+            .get_expr(unwrap_cast_and_paren(dst).id, self.tcx)?;
         let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
         let binding = local_id(record)?;
         let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
         let mut fields = std::collections::BTreeSet::new();
-        let uses = self.uses.locals.get(&binding)?;
-        if uses
-            .iter()
-            .any(|&id| matches!(self.tcx.parent_hir_node(id), hir::Node::ExprField(_)))
-        {
-            // Once copied into a larger struct, the local's uses no longer
-            // identify every read. Check projections of the entire record type.
-            let ty = self.tcx.typeck(binding.owner).expr_ty(record);
-            let TyKind::Adt(adt, _) = ty.kind() else { return None };
-            if !adt.is_struct() || !adt.did().is_local() {
-                return None;
-            }
-            for &field in &self.uses.fields {
-                if let hir::ExprKind::Field(base, _) = field.kind
-                    && self
-                        .tcx
-                        .typeck(base.hir_id.owner)
-                        .expr_ty_adjusted(base)
-                        .peel_refs()
-                        == ty
-                {
-                    fields.insert(metadata_field(field)?);
+        let mut copied = false;
+        for &id in self.uses.locals.get(&binding)? {
+            let parent = match self.tcx.parent_hir_node(id) {
+                hir::Node::ExprField(_) => {
+                    copied = true;
+                    continue;
                 }
-            }
-            return (!fields.is_empty()).then_some((binding, fields));
-        }
-        for &id in uses {
-            if id == record.hir_id {
+                hir::Node::Expr(e) => e,
+                _ => return None,
+            };
+            if let hir::ExprKind::AddrOf(_, Mutability::Mut, _) = parent.kind {
+                check_metadata_output(self.tcx, parent)?;
                 continue;
             }
-            let parent = parent_expr(self.tcx, id)?;
             if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) = parent.kind {
                 let mut arg = parent;
                 let mut call = parent_expr(self.tcx, arg.hir_id)?;
@@ -105,6 +90,28 @@ impl Metadata<'_, '_> {
                 fields.insert(metadata_field(parent)?);
             }
         }
+        if copied {
+            // Once copied into a larger struct, the local's uses no longer
+            // identify every read. Check projections of the entire record type.
+            let ty = self.tcx.typeck(binding.owner).expr_ty(record);
+            let TyKind::Adt(adt, _) = ty.kind() else { return None };
+            if !adt.is_struct() || !adt.did().is_local() {
+                return None;
+            }
+            for &field in &self.uses.fields {
+                if let hir::ExprKind::Field(base, _) = field.kind
+                    && self
+                        .tcx
+                        .typeck(base.hir_id.owner)
+                        .expr_ty_adjusted(base)
+                        .peel_refs()
+                        == ty
+                {
+                    fields.insert(metadata_field(field)?);
+                }
+            }
+            return (!fields.is_empty()).then_some((binding, fields));
+        }
         Some((binding, fields))
     }
 
@@ -136,6 +143,29 @@ impl Metadata<'_, '_> {
             Some(expr!("{source}.map_or(-1, |___metadata| {{ {stores} 0 }})"))
         }
     }
+}
+
+fn check_metadata_output<'tcx>(tcx: TyCtxt<'tcx>, mut arg: &'tcx hir::Expr<'tcx>) -> Option<()> {
+    let typeck = tcx.typeck(arg.hir_id.owner);
+    let record = typeck.expr_ty(arg).builtin_deref(true)?;
+    let mut call = parent_expr(tcx, arg.hir_id)?;
+    while matches!(call.kind, hir::ExprKind::Cast(..)) && typeck.expr_ty(call).is_raw_ptr() {
+        arg = call;
+        call = parent_expr(tcx, arg.hir_id)?;
+    }
+    let hir::ExprKind::Call(func, [_, dst]) = call.kind else { return None };
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
+    let Res::Def(DefKind::Fn, def) = path.res else { return None };
+    let TyKind::RawPtr(ty, Mutability::Mut) = typeck.expr_ty_adjusted(dst).kind() else {
+        return None;
+    };
+    (arg.hir_id == dst.hir_id
+        && *ty == record
+        && matches!(
+            foreign_c_symbol(tcx, def)?.as_str(),
+            "stat" | "lstat" | "fstat"
+        ))
+    .then_some(())
 }
 
 fn metadata_field(e: &hir::Expr<'_>) -> Option<(&'static str, &'static str)> {

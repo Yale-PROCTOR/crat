@@ -3,7 +3,10 @@
 pub use constraint_system::{BooleanLattice, Var};
 use rustc_hir::LangItem;
 use rustc_index::IndexVec;
-use rustc_middle::ty::{Ty, TyCtxt};
+use rustc_middle::{
+    mir::{AggregateKind, HasLocalDecls, Rvalue},
+    ty::{Ty, TyCtxt},
+};
 use rustc_span::{
     def_id::{DefId, LocalDefId},
     sym,
@@ -221,4 +224,30 @@ pub struct InferCtxt<'infer, 'tcx, D> {
     pub fn_locals: &'infer FnLocals,
     pub struct_fields: &'infer StructFields,
     pub tcx: TyCtxt<'tcx>,
+}
+
+impl<'tcx, D: HasLocalDecls<'tcx>> InferCtxt<'_, 'tcx, D> {
+    fn constrain_struct_inputs(
+        &self,
+        rhs: &Rvalue<'tcx>,
+        database: &mut impl constraint_system::ConstraintSystem,
+    ) {
+        let Rvalue::Aggregate(box AggregateKind::Adt(did, ..), operands) = rhs else {
+            return;
+        };
+        if !did.is_local() || !self.tcx.adt_def(*did).is_struct() {
+            return;
+        }
+        // A pointer supplied directly to a struct literal has the same
+        // requirements as the source of a subsequent field assignment.
+        for (index, operand) in operands.iter_enumerated() {
+            if let Some(local) = operand.place().and_then(|place| place.as_local())
+                && self.local_decls.local_decls()[local].ty.is_raw_ptr()
+                && let Some(mut field) = self.struct_fields.field(*did, index.index())
+                && let Some(head) = field.next()
+            {
+                database.guard(head, self.locals[local.index()]);
+            }
+        }
+    }
 }

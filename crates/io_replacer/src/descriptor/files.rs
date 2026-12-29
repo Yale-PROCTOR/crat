@@ -34,7 +34,7 @@ enum Handle {
     File,
     // The owner can be a named file or a standard stream. The outer option
     // distinguishes a failed open from a successful choice of either one.
-    Mixed(&'static str),
+    Mixed { standard: &'static str, lazy: bool },
     Pair,
     Borrow,
 }
@@ -43,7 +43,15 @@ impl Handle {
     fn ty(self) -> Ty {
         match self {
             Self::File => utils::ty!("Option<::std::fs::File>"),
-            Self::Mixed(standard) => {
+            Self::Mixed {
+                standard,
+                lazy: true,
+            } => {
+                utils::ty!(
+                    "Option<Result<::std::fs::File, ::std::sync::LazyLock<::std::io::{standard}>>>"
+                )
+            }
+            Self::Mixed { standard, .. } => {
                 utils::ty!("Option<Result<::std::fs::File, ::std::io::{standard}>>")
             }
             Self::Pair => utils::ty!("[Option<::std::os::fd::OwnedFd>;2]"),
@@ -56,12 +64,15 @@ impl Handle {
             Self::File | Self::Pair => {
                 format!("::std::os::fd::AsFd::as_fd({name}.as_ref().unwrap())")
             }
-            Self::Mixed(_) => format!(
-                "match {name}.as_ref().unwrap() {{
-                    Ok(f) => ::std::os::fd::AsFd::as_fd(f),
-                    Err(s) => ::std::os::fd::AsFd::as_fd(s)
-                }}"
-            ),
+            Self::Mixed { lazy, .. } => {
+                let stream = if lazy { "&**s" } else { "s" };
+                format!(
+                    "match {name}.as_ref().unwrap() {{
+                        Ok(f) => ::std::os::fd::AsFd::as_fd(f),
+                        Err(s) => ::std::os::fd::AsFd::as_fd({stream})
+                    }}"
+                )
+            }
             Self::Borrow => name.to_owned(),
         }
     }
@@ -195,11 +206,31 @@ impl TransformVisitor<'_> {
             if plan.handles.contains_key(&binding) {
                 continue;
             }
-            if let hir::Node::Field(field) = tcx.hir_node(binding) {
-                if tcx.type_of(field.def_id).instantiate_identity() != tcx.types.i32 {
-                    return None;
+            let slot = match tcx.hir_node(binding) {
+                hir::Node::Field(field) => {
+                    if tcx.type_of(field.def_id).instantiate_identity() != tcx.types.i32 {
+                        return None;
+                    }
+                    Some(fields::record(tcx, field)?)
                 }
-                let (init, uses) = fields::record(tcx, field)?;
+                hir::Node::Item(item)
+                    if matches!(item.kind, hir::ItemKind::Static(Mutability::Mut, ..)) =>
+                {
+                    let id = item.owner_id.def_id;
+                    let init = tcx.hir_body_owned_by(id).value;
+                    if tcx.visibility(id).is_public()
+                        || tcx.codegen_fn_attrs(id).contains_extern_indicator()
+                        || tcx.type_of(id).instantiate_identity() != tcx.types.i32
+                        || utils::hir::eval_to_int(init, tcx) != Some(0)
+                    {
+                        return None;
+                    }
+                    let target = Res::Def(tcx.def_kind(id), id.to_def_id());
+                    Some((init, utils::ir::path_uses(tcx, target)))
+                }
+                _ => None,
+            };
+            if let Some((init, uses)) = slot {
                 let kind = self.owner(Some(init), &uses, calls, plan)?;
                 plan.handles.insert(binding, kind);
                 for id in uses {
@@ -368,6 +399,9 @@ impl TransformVisitor<'_> {
                 sources.push(rhs);
             }
         }
+        // Standard streams need a const initializer in a static slot.
+        let lazy =
+            init.is_some_and(|e| matches!(tcx.parent_hir_node(e.hir_id), hir::Node::Item(_)));
         if let Some(init) = init {
             if sources.is_empty() && !matches!(init.kind, E::Call(..) | E::Cast(..)) {
                 self.check_alias(init, uses)?;
@@ -380,7 +414,8 @@ impl TransformVisitor<'_> {
                 tcx.hir_parent_iter(id)
                     .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))
             };
-            let placeholder = matches!(init.kind,E::Lit(_) if utils::hir::eval_to_int(init,tcx)==Some(0))
+            let placeholder = !lazy
+                && matches!(init.kind,E::Lit(_) if utils::hir::eval_to_int(init,tcx)==Some(0))
                 && (matches!(tcx.parent_hir_node(init.hir_id), hir::Node::ExprField(_))
                     || sources
                         .first()
@@ -402,13 +437,17 @@ impl TransformVisitor<'_> {
             if foreign_name(tcx, value).is_some_and(|n| n.as_str() == "open") {
                 opens.push((e.hir_id, *calls.args.get(&value.hir_id)?));
             } else if let Some(standard) = utils::hir::eval_to_int(e, tcx).and_then(standard) {
-                if matches!(kind,Handle::Mixed(other) if other!=standard) {
+                if matches!(kind,Handle::Mixed { standard: other, .. } if other!=standard) {
                     return None;
                 }
-                kind = Handle::Mixed(standard);
+                kind = Handle::Mixed { standard, lazy };
                 let function = standard.to_lowercase();
-                plan.edits
-                    .insert(e.hir_id, expr!("Some(Err(::std::io::{function}()))"));
+                let stream = if lazy {
+                    expr!("Some(Err(::std::sync::LazyLock::new(::std::io::{function})))")
+                } else {
+                    expr!("Some(Err(::std::io::{function}()))")
+                };
+                plan.edits.insert(e.hir_id, stream);
             } else if negative_one(e) {
                 plan.edits.insert(e.hir_id, expr!("None"));
             } else {
@@ -454,7 +493,7 @@ impl TransformVisitor<'_> {
                 _ => return None,
             };
             let flags = pprust::expr_to_string(flags);
-            let mixed = if matches!(kind, Handle::Mixed(_)) {
+            let mixed = if matches!(kind, Handle::Mixed { .. }) {
                 ".map(Ok)"
             } else {
                 ""
@@ -506,7 +545,7 @@ impl TransformVisitor<'_> {
         }
         let parent = parent_expr(tcx, value)?;
         if matches!(parent.kind,E::Assign(dst,_,_) if dst.hir_id==value)
-            && matches!(kind, Handle::File | Handle::Mixed(_))
+            && matches!(kind, Handle::File | Handle::Mixed { .. })
         {
             return Some(());
         }
@@ -571,19 +610,20 @@ impl TransformVisitor<'_> {
                         || matches!(kind, Handle::Pair)
                         || (mutable && invalidated_after_close(tcx, call_id, id))) =>
             {
-                if !matches!(kind, Handle::Mixed(_))
+                if !matches!(kind, Handle::Mixed { .. })
                     && matches!(tcx.parent_hir_node(call_id),hir::Node::Stmt(stmt) if matches!(stmt.kind,hir::StmtKind::Semi(_)))
                 {
                     expr!("drop({take})")
                 } else {
                     self.nix = true;
-                    let close = if matches!(kind, Handle::Mixed(_)) {
-                        "match file {
+                    let close = if let Handle::Mixed { lazy, .. } = kind {
+                        let stream = if lazy { "&*stream" } else { "&stream" };
+                        format!("match file {{
                             Ok(file)=>::nix::unistd::close(file),
-                            Err(stream)=>::nix::unistd::close(::std::os::fd::AsRawFd::as_raw_fd(&stream)),
-                        }"
+                            Err(stream)=>::nix::unistd::close(::std::os::fd::AsRawFd::as_raw_fd({stream})),
+                        }}")
                     } else {
-                        "::nix::unistd::close(file)"
+                        "::nix::unistd::close(file)".to_owned()
                     };
                     expr!(
                         "{take}.map_or_else(|| {{ ::nix::errno::Errno::EBADF.set(); -1i32 }},
@@ -619,8 +659,8 @@ impl TransformVisitor<'_> {
                 } else {
                     self.descriptor_operation(&file, name_op, rest, ty, false)?
                 };
-                if matches!(kind, Handle::File | Handle::Mixed(_))
-                    && !calls.fields.contains_key(&id)
+                if matches!(kind, Handle::File | Handle::Mixed { .. })
+                    && !matches!(tcx.hir_expect_expr(id).kind, E::Field(..))
                 {
                     self.nix = true;
                     let invalid = match name_op {
@@ -680,4 +720,66 @@ pub(super) fn replace_transfer(expr: &mut Expr, replacement: &Expr) {
         }
     }
     Replace(replacement).visit_expr(expr);
+}
+
+#[test]
+fn private_static_borrows_standard_input_or_an_open_file() {
+    use super::tests::run_test;
+
+    let code = r#"
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+static mut SOURCE: i32 = 0;
+unsafe fn pull(fd: i32, buf: &mut [u8]) -> isize {
+    read(fd, buf.as_mut_ptr(), buf.len())
+}
+mod reader {
+    pub unsafe fn next(buf: &mut [u8]) -> isize {
+        super::pull(super::SOURCE, buf)
+    }
+}
+unsafe fn run(path: &[i8], buf: &mut [u8]) -> isize {
+    if path.is_empty() { return reader::next(buf); }
+    SOURCE = open(path.as_ptr(), 0);
+    if SOURCE < 0 { return -1; }
+    let count = reader::next(buf);
+    let result = close(SOURCE);
+    SOURCE = 0;
+    if result < 0 { return -1; }
+    count
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "super::SOURCE.as_ref().unwrap()",
+            "::std::os::fd::BorrowedFd",
+            "::nix::unistd::read",
+            "SOURCE.is_none()",
+            "SOURCE.take()",
+            "::nix::unistd::close(file)",
+        ],
+        &["close(SOURCE)", "from_raw_fd"],
+    );
+    assert_eq!(
+        result
+            .code
+            .matches("LazyLock::new(::std::io::stdin)")
+            .count(),
+        2
+    );
+    for unsupported in [
+        code.replace("static mut", "pub static mut"),
+        code.replace("static mut", "#[no_mangle] static mut"),
+        format!("{code} unsafe fn expose() -> *mut i32 {{ &raw mut SOURCE }}"),
+    ] {
+        run_test(
+            &unsupported,
+            &["SOURCE: i32", "close(SOURCE)"],
+            &["BorrowedFd", "::nix::"],
+        );
+    }
 }

@@ -245,7 +245,8 @@ impl MutVisitor for TransformVisitor<'_> {
         if let ItemKind::Fn(f) = &mut item.kind
             && let Some(body) = &f.body
         {
-            self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
+            self.current_fn_has_raw_deref =
+                fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx, &self.errno_calls);
             if !self.environment_types.is_empty()
                 && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
             {
@@ -670,9 +671,15 @@ fn is_cstr_from_ptr(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
             if tcx.is_lang_item(adt.did(), hir::LangItem::CStr)))
 }
 
-fn fn_body_has_raw_deref(body: &Block, ast_to_hir: &utils::ir::AstToHir, tcx: TyCtxt<'_>) -> bool {
+fn fn_body_has_raw_deref(
+    body: &Block,
+    ast_to_hir: &utils::ir::AstToHir,
+    tcx: TyCtxt<'_>,
+    errno: &errno::ErrnoCalls,
+) -> bool {
     struct Finder<'a, 'tcx> {
         ast_to_hir: &'a utils::ir::AstToHir,
+        errno: &'a errno::ErrnoCalls,
         tcx: TyCtxt<'tcx>,
         found: bool,
     }
@@ -680,6 +687,15 @@ fn fn_body_has_raw_deref(body: &Block, ast_to_hir: &utils::ir::AstToHir, tcx: Ty
     impl<'ast> Visitor<'ast> for Finder<'_, '_> {
         fn visit_expr(&mut self, expr: &'ast Expr) {
             if self.found {
+                return;
+            }
+            // Reading errno becomes a value, independent of any buffer.
+            if self
+                .ast_to_hir
+                .local_map
+                .get(&expr.id)
+                .is_some_and(|id| self.errno.reads.contains(id))
+            {
                 return;
             }
             if let ExprKind::Unary(UnOp::Deref, inner) = &expr.kind
@@ -697,6 +713,7 @@ fn fn_body_has_raw_deref(body: &Block, ast_to_hir: &utils::ir::AstToHir, tcx: Ty
 
     let mut finder = Finder {
         ast_to_hir,
+        errno,
         tcx,
         found: false,
     };

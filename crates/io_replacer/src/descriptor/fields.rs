@@ -5,6 +5,11 @@ use rustc_hir::{ExprKind as E, intravisit};
 use super::*;
 
 pub(super) fn binding(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<HirId> {
+    if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
+        && let Res::Def(DefKind::Static { .. }, id) = path.res
+    {
+        return Some(tcx.local_def_id_to_hir_id(id.as_local()?));
+    }
     if let E::Field(base, _) = e.kind {
         let types = tcx.typeck(e.hir_id.owner);
         let TyKind::Adt(adt, _) = types.expr_ty(base).kind() else { return None };
@@ -23,7 +28,7 @@ pub(super) fn place(tcx: TyCtxt<'_>, e: &hir::Expr<'_>, calls: &Calls<'_>) -> Op
     if let Some(id) = local_id(e) {
         return Some(tcx.hir_name(id).to_string());
     }
-    Some(pprust::expr_to_string(calls.fields.get(&e.hir_id)?))
+    Some(pprust::expr_to_string(calls.places.get(&e.hir_id)?))
 }
 
 struct Record<'tcx> {

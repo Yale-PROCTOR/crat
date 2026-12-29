@@ -2920,6 +2920,26 @@ pub unsafe extern "C" fn foo(mut p: *const libc::c_int) -> libc::c_int {
 }
 
 #[test]
+fn overlap_safe_move_reborrows_one_buffer_in_both_arguments() {
+    let (code, _) = rewrite_with_config(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void; }
+unsafe fn compact(mut data: *mut i8, n: usize) {
+    memmove(data as *mut c_void, data.offset(1) as *const c_void, n);
+    *data.offset(n as isize) = 0;
+}
+"#,
+        &Config {
+            force_ownership_analysis_failure: true,
+            ..Config::default()
+        },
+    );
+    ::utils::compilation::run_compiler_on_str(&code, ::utils::type_check).expect(&code);
+    assert!(code.contains("data: &mut [i8]"), "{code}");
+}
+
+#[test]
 fn test_rewriter_output_unchanged_when_ownership_analysis_fails() {
     let code = r#"
 use ::libc;
@@ -3132,6 +3152,14 @@ pub unsafe fn invoke() {
     run_test(
         input,
         &["message: *const i8", "error(0, 0, message, 7)"],
+        &[".as_ref()"],
+    );
+    run_test(
+        &format!(
+            r#"{input}
+pub unsafe fn fixed() {{ report(b"%d\0" as *const u8 as *const i8); }}"#
+        ),
+        &["message: *const i8"],
         &[".as_ref()"],
     );
     run_test(
@@ -7282,6 +7310,64 @@ pub unsafe fn touch(buf: [i32; 4]) -> i32 {
             "*h.p.offset",
             ".offset_by((-1) as isize)",
         ],
+    );
+}
+
+#[test]
+fn mutable_cursor_field_reborrows_for_read_and_memory_calls() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void; }
+pub struct Window { pub bytes: *mut u8, pub count: usize }
+unsafe fn read(p: *const u8) -> u8 { *p.offset(1) }
+unsafe fn shift(w: *mut Window, offset: isize) -> u8 {
+    let byte = read((*w).bytes.offset(offset));
+    (*w).count -= 1;
+    memmove((*w).bytes as *mut c_void, (*w).bytes.offset(offset) as *const c_void, (*w).count);
+    byte + read((*w).bytes)
+}
+pub unsafe fn update(mut input: *mut u8, offset: isize) -> u8 {
+    let mut w = Window { count: 2, bytes: input };
+    *w.bytes.offset(offset) = 1;
+    shift(&mut w, offset)
+}
+"#,
+        &[
+            "pub bytes: crate::slice_cursor::SliceCursorMut",
+            "input: &",
+            "mut [u8]",
+        ],
+        &[
+            "pub bytes: *mut u8",
+            "input: *mut u8",
+            "from_raw_parts_mut(input",
+        ],
+    );
+}
+
+#[test]
+fn mutable_cursor_field_stays_raw_for_unknown_call() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" {
+    #[link_name = "retain"]
+    fn memset(p: *mut c_void, value: i32, size: usize) -> *mut c_void;
+}
+pub struct Window { pub bytes: *mut u8, pub count: usize }
+unsafe fn save(w: *mut Window, offset: isize) {
+    (*w).count += 1;
+    memset((*w).bytes.offset(offset) as *mut c_void, 0, 1);
+}
+pub unsafe fn update(mut input: *mut u8, offset: isize) {
+    let mut w = Window { bytes: input, count: 0 };
+    *w.bytes.offset(offset) = 1;
+    save(&mut w, offset)
+}
+"#,
+        &["pub bytes: *mut u8", "input: *mut u8"],
+        &["SliceCursorMut"],
     );
 }
 

@@ -191,6 +191,7 @@ fn find_relationships<'tcx>(body: &Body<'tcx>, tcx: TyCtxt<'tcx>) -> Relationshi
     struct CopyVisitor<'tcx> {
         tcx: TyCtxt<'tcx>,
         rels: Relationships,
+        pointer_casts: FxHashMap<Local, Local>,
     }
 
     impl<'tcx> Visitor<'tcx> for CopyVisitor<'tcx> {
@@ -205,6 +206,12 @@ fn find_relationships<'tcx>(body: &Body<'tcx>, tcx: TyCtxt<'tcx>) -> Relationshi
                 && let Some(src_local) = src_place.as_local()
             {
                 self.rels.copies.push((dest_local, src_local));
+            }
+            if let Some(dest) = place.as_local()
+                && let Rvalue::Cast(rustc_middle::mir::CastKind::PtrToPtr, arg, _) = rvalue
+                && let Some(src) = arg.place().and_then(|p| p.as_local())
+            {
+                self.pointer_casts.insert(dest, src);
             }
 
             if let Rvalue::BinaryOp(_, box (l, r)) = rvalue {
@@ -226,13 +233,26 @@ fn find_relationships<'tcx>(body: &Body<'tcx>, tcx: TyCtxt<'tcx>) -> Relationshi
             terminator: &rustc_middle::mir::Terminator<'tcx>,
             _location: Location,
         ) {
-            if let Some(mir_call) = terminator.as_call(self.tcx)
-                && let CallKind::RustLib(def_id) = &mir_call.func
+            let Some(mir_call) = terminator.as_call(self.tcx) else { return };
+            if let CallKind::RustLib(def_id) = &mir_call.func
                 && super::borrow::is_borrowing_method(*def_id, self.tcx)
                 && let Operand::Copy(place) | Operand::Move(place) = &mir_call.args[0].node
                 && let Some(local) = place.as_local()
             {
                 self.rels.args.insert(local);
+            }
+            // memmove permits both raw arguments to reference one buffer.
+            // A conflict between argument temporaries, including the copy
+            // preceding a void-pointer cast, need not demote the buffer.
+            if let CallKind::LibC(name) = mir_call.func
+                && name.as_str() == "memmove"
+            {
+                for arg in mir_call.args.iter().take(2) {
+                    if let Some(local) = arg.node.place().and_then(|p| p.as_local()) {
+                        self.rels.args.insert(local);
+                        self.rels.args.extend(self.pointer_casts.get(&local));
+                    }
+                }
             }
         }
     }
@@ -240,6 +260,7 @@ fn find_relationships<'tcx>(body: &Body<'tcx>, tcx: TyCtxt<'tcx>) -> Relationshi
     let mut visitor = CopyVisitor {
         tcx,
         rels: Relationships::default(),
+        pointer_casts: FxHashMap::default(),
     };
     visitor.visit_body(body);
     visitor.rels

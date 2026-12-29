@@ -5229,12 +5229,22 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         {
             return false;
         }
-        let callers = path_uses(tcx, Res::Def(DefKind::Fn, id.owner.to_def_id()));
-        !callers.is_empty() && callers.into_iter().all(|site| {
+        // Other calls can supply a literal directly, for instance when
+        // only some of a diagnostic helper's messages need translation.
+        let mut foreign = false;
+        for site in path_uses(tcx, Res::Def(DefKind::Fn, id.owner.to_def_id())) {
             let Some(call) = parent_expr(tcx, site) else { return false };
-            matches!(call.kind, hir::ExprKind::Call(callee, args) if callee.hir_id == site
-                && args.get(index).is_some_and(|arg| utils::hir::foreign_name(tcx, hir_unwrap_casts(arg)).is_some()))
-        })
+            let hir::ExprKind::Call(callee, args) = call.kind else { return false };
+            let Some(arg) = args.get(index).filter(|_| callee.hir_id == site) else { return false };
+            let arg = hir_unwrap_casts(arg);
+            if utils::hir::foreign_name(tcx, arg).is_some() {
+                foreign = true;
+            } else if !matches!(arg.kind, hir::ExprKind::Lit(lit) if matches!(lit.node, LitKind::ByteStr(..)))
+            {
+                return false;
+            }
+        }
+        foreign
     }
 
     fn forwarded_raw_use(&self, id: HirId) -> Option<DecisionReason> {
@@ -14597,12 +14607,11 @@ fn hir_is_borrow_only_foreign_buffer_arg(
     expr: &hir::Expr<'_>,
     arg_index: usize,
 ) -> bool {
-    if hir_called_local_fn(tcx, expr).is_some() {
-        return false;
-    }
-    let Some(name) = hir_call_name(expr) else {
+    let hir::ExprKind::Call(callee, _) = hir_unwrap_casts(expr).kind else { return false };
+    let ty::FnDef(did, _) = tcx.typeck(callee.hir_id.owner).expr_ty(callee).kind() else {
         return false;
     };
+    let Some(name) = utils::hir::foreign_c_symbol(tcx, *did) else { return false };
     match name.as_str() {
         "memcpy" | "memmove" => arg_index < 2,
         "memchr" | "memrchr" | "rawmemchr" => arg_index == 0,
@@ -17583,6 +17592,7 @@ fn collect_field_conflict_demotion_reasons(
         ptr_kinds: &'a FxHashMap<HirId, PtrKind>,
         promoted_fields: &'a FxHashSet<StructFieldSlot>,
         mutable_fields: &'a FxHashSet<StructFieldSlot>,
+        analysis: &'a Analysis,
         allocator_locals: FxHashSet<HirId>,
         active_borrows: FxHashMap<HirId, FxHashMap<StructFieldSlot, bool>>,
         ignored_borrow_exprs: FxHashSet<HirId>,
@@ -17732,10 +17742,12 @@ fn collect_field_conflict_demotion_reasons(
         fn record_moved_mutable_fields_from_raw_pointee_arg(
             &mut self,
             expr: &'tcx hir::Expr<'tcx>,
+            reborrow: Option<HirId>,
         ) {
             struct RawPointeeFieldMoveVisitor<'a, 'tcx> {
                 tcx: TyCtxt<'tcx>,
                 typeck: &'tcx rustc_middle::ty::TypeckResults<'tcx>,
+                reborrow: Option<HirId>,
                 promoted_fields: &'a FxHashSet<StructFieldSlot>,
                 mutable_fields: &'a FxHashSet<StructFieldSlot>,
                 fields: FxHashSet<StructFieldSlot>,
@@ -17779,6 +17791,7 @@ fn collect_field_conflict_demotion_reasons(
                         && self.mutable_fields.contains(&field)
                         && let hir::ExprKind::Field(base, _) = expr.kind
                         && self.expr_contains_raw_deref(base)
+                        && self.reborrow != Some(expr.hir_id)
                     {
                         self.fields.insert(field);
                     }
@@ -17789,6 +17802,7 @@ fn collect_field_conflict_demotion_reasons(
             let mut visitor = RawPointeeFieldMoveVisitor {
                 tcx: self.tcx,
                 typeck: self.typeck,
+                reborrow,
                 promoted_fields: self.promoted_fields,
                 mutable_fields: self.mutable_fields,
                 fields: FxHashSet::default(),
@@ -17952,6 +17966,38 @@ fn collect_field_conflict_demotion_reasons(
             self.record_promoted_fields_in_expr(init, ConflictDemotionReason::RawBindingFromField);
         }
 
+        // Taking a slice or a temporary buffer pointer through an exclusive
+        // reference borrows the field. Still check other fields in the offset.
+        fn reborrowed_field(
+            &self,
+            call: &'tcx hir::Expr<'tcx>,
+            index: usize,
+            arg: &'tcx hir::Expr<'tcx>,
+        ) -> Option<HirId> {
+            let mut field = hir_unwrap_casts(arg);
+            if let hir::ExprKind::MethodCall(m, receiver, [_], _) = field.kind
+                && matches!(m.ident.as_str(), "offset" | "add")
+            {
+                field = receiver;
+            }
+            let hir::ExprKind::Field(base, _) = field.kind else { return None };
+            let hir::ExprKind::Unary(UnOp::Deref, ptr) = base.kind else { return None };
+            if self.ptr_kinds.get(&utils::hir::local_id(ptr)?) != Some(&PtrKind::Ref(true))
+                || !analysis_field_is_array_like(
+                    self.analysis,
+                    hir_struct_field_slot(self.tcx, field)?,
+                )
+            {
+                return None;
+            }
+            let input = hir_called_local_fn(self.tcx, call)
+                .and_then(|did| self.sig_decs.data.get(&did))
+                .and_then(|sig| sig.input_decs.get(index));
+            (input == Some(&Some(PtrKind::Slice(false)))
+                || hir_is_borrow_only_foreign_buffer_arg(self.tcx, call, index))
+            .then_some(field.hir_id)
+        }
+
         fn record_raw_field_call(&mut self, expr: &'tcx hir::Expr<'tcx>) {
             let hir::ExprKind::Call(_, args) = hir_unwrap_casts(expr).kind else {
                 return;
@@ -17966,8 +18012,9 @@ fn collect_field_conflict_demotion_reasons(
             {
                 self.record_conflict(field, ConflictDemotionReason::RawStorageAllocator);
             }
-            for arg in args.iter() {
-                self.record_moved_mutable_fields_from_raw_pointee_arg(arg);
+            for (index, arg) in args.iter().enumerate() {
+                let reborrow = self.reborrowed_field(expr, index, arg);
+                self.record_moved_mutable_fields_from_raw_pointee_arg(arg, reborrow);
             }
         }
 
@@ -18060,6 +18107,7 @@ fn collect_field_conflict_demotion_reasons(
             ptr_kinds,
             promoted_fields: &promoted_fields,
             mutable_fields: &analysis.borrow_promotion_result.mutable_fields,
+            analysis,
             allocator_locals: FxHashSet::default(),
             active_borrows: FxHashMap::default(),
             ignored_borrow_exprs: FxHashSet::default(),

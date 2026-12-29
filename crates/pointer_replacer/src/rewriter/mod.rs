@@ -938,6 +938,53 @@ unsafe fn caller() {
     }
 
     #[test]
+    fn aligned_allocations_have_distinct_sites_unless_a_wrapper_can_reuse_storage() {
+        let aliases = parameter_aliases(
+            r#"
+use core::ffi::c_void;
+extern "C" {
+    #[link_name = "aligned_alloc"]
+    fn reserve(align: usize, size: usize) -> *mut c_void;
+    fn abort() -> !;
+}
+unsafe fn allocate<T>(align: isize, mut size: isize) -> *mut T {
+    if size < 0 { size = -1; }
+    reserve(align as usize, size as usize) as *mut T
+}
+unsafe fn checked<T>(align: isize, size: isize) -> *mut T {
+    let result: *mut T = allocate(align, size);
+    if result.is_null() { abort(); }
+    result
+}
+static mut BYTE: u8 = 0;
+unsafe fn cached(size: usize) -> *mut u8 {
+    if size == 1 { return &raw mut BYTE; }
+    reserve(8, size) as *mut u8
+}
+unsafe fn distinct(dst: *mut u8, src: *const u8) {}
+unsafe fn reused(dst: *mut u8, src: *const u8) {}
+unsafe fn uncertain(dst: *mut u8, src: *const u8) {}
+unsafe fn caller(n: usize) {
+    let left = checked::<u8>(8, 64);
+    let right = checked::<u8>(8, 64);
+    distinct(left, right);
+    reused(left, left);
+    uncertain(cached(n), cached(n));
+}
+"#,
+        );
+        assert_eq!(
+            aliases,
+            [
+                ("reused".to_owned(), 1, 2),
+                ("reused".to_owned(), 2, 1),
+                ("uncertain".to_owned(), 1, 2),
+                ("uncertain".to_owned(), 2, 1),
+            ]
+        );
+    }
+
+    #[test]
     fn variadic_calls_without_optional_arguments_have_no_synthetic_aliases() {
         assert!(
             parameter_aliases(

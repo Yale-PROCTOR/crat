@@ -1,5 +1,5 @@
 use rustc_ast::LitKind;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
     def::{DefKind, Res},
     *,
@@ -206,6 +206,50 @@ fn failure_exits(tcx: TyCtxt<'_>, failure: &Block<'_>) -> bool {
                 rustc_middle::mir::TerminatorKind::Return
             )
         })
+}
+
+// Points-to analysis only needs fresh storage. Replacing the allocation also
+// needs its size and layout, so keep that stronger test in forwarding_allocator.
+pub fn returns_fresh_allocation(tcx: TyCtxt<'_>, mut did: LocalDefId) -> bool {
+    let mut seen = FxHashSet::default();
+    while seen.insert(did) {
+        if forwarding_allocator(tcx, did) {
+            return true;
+        }
+        let Some(body) = tcx.hir_maybe_body_owned_by(did) else { return false };
+        let Some((_, result)) = return_parts(body) else { return false };
+        let sig = tcx.fn_sig(did).instantiate_identity().skip_binder();
+        if !sig.inputs().iter().all(|ty| ty.is_integral())
+            || !sig.output().is_raw_ptr()
+            || tcx
+                .hir_owner_nodes(result.hir_id.owner)
+                .nodes
+                .iter()
+                .any(|node| {
+                    matches!(node.node, Node::Expr(e) if matches!(e.kind,
+                    ExprKind::Ret(Some(value)) if value.hir_id != result.hir_id))
+                })
+        {
+            return false;
+        }
+        let call = if let Some(([stmt], ptr, test, failure)) = allocation_check(body) {
+            let StmtKind::Let(local) = stmt.kind else { return false };
+            if local.pat.hir_id != ptr || !tests_null(test, ptr) || !failure_exits(tcx, failure) {
+                return false;
+            }
+            let Some(init) = local.init else { return false };
+            init
+        } else {
+            result
+        };
+        let Some(callee) = called_function(pointer_cast_source(tcx, call)) else { return false };
+        if let Some(symbol) = foreign_c_symbol(tcx, callee) {
+            return matches!(symbol.as_str(), "malloc" | "calloc" | "aligned_alloc");
+        }
+        let Some(local) = callee.as_local() else { return false };
+        did = local;
+    }
+    false
 }
 
 // A typed wrapper can pass malloc's result through a null check, or call a
