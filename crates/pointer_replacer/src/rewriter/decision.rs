@@ -112,11 +112,26 @@ struct OpaquePointerFields<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
     fields: &'a StructFields,
+    addressed: &'a mut FxHashSet<StructFieldSlot>,
     found: bool,
 }
 
 impl<'tcx> visit::Visitor<'tcx> for OpaquePointerFields<'_, 'tcx> {
-    fn visit_place(&mut self, place: &Place<'tcx>, _: visit::PlaceContext, _: Location) {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: visit::PlaceContext, _: Location) {
+        // An alias to the pointer slot still reads and writes the original
+        // pointer type, even when the containing struct can be borrowed.
+        if (context.is_address_of() || context.is_borrow())
+            && let Some((base, PlaceElem::Field(index, ty))) = place.as_ref().last_projection()
+            && ty.is_raw_ptr()
+            && let ty::Adt(adt, _) = base.ty(self.body, self.tcx).ty.kind()
+            && adt.is_struct()
+            && let Some(struct_did) = adt.did().as_local()
+        {
+            self.addressed.insert(StructFieldSlot {
+                struct_did,
+                field_index: index.index(),
+            });
+        }
         if !self.found {
             let mut opaque = false;
             self.found = place.iter_projections().any(|(base, elem)| {
@@ -173,6 +188,7 @@ pub(super) fn opaque_pointer_accesses(
             tcx,
             body: &body,
             fields,
+            addressed: &mut accesses.fields,
             found: false,
         };
         visit::Visitor::visit_body(&mut visitor, &body);

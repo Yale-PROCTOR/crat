@@ -11,6 +11,10 @@ use rustc_span::Symbol;
 use utils::{
     ast::unwrap_cast_and_paren,
     expr,
+    file::{
+        fprintf::{Conversion, Width, try_parse_specs},
+        scan::literal_format,
+    },
     hir::{
         eval_to_int, foreign_name, is_lhs, is_null_pointer, local_id, local_values, parent_expr,
     },
@@ -41,6 +45,7 @@ struct Array {
 #[derive(Clone, Copy, PartialEq)]
 enum Operation {
     Allocate,
+    AssignBytes,
     Resize,
     Release,
     IsEmpty,
@@ -50,6 +55,7 @@ enum Operation {
     ReadIndex,
     Get,
     Zero,
+    CopyBytes,
     Compare,
     ReadStdin(Symbol),
     ReadFile(Symbol),
@@ -58,6 +64,7 @@ enum Operation {
     Prefix,
     Cursor,
     Distance,
+    Address,
     StorePointer,
 }
 
@@ -243,9 +250,19 @@ fn replaces_selection(tcx: TyCtxt<'_>, operations: &FxHashMap<HirId, Operation>)
             Operation::SaveIndex { last } => {
                 selections.push((id.owner, tcx.hir_span(id).hi()..tcx.hir_span(last).hi()))
             }
-            Operation::Allocate | Operation::Resize | Operation::Release => changes.push(id),
+            Operation::Allocate
+            | Operation::AssignBytes
+            | Operation::Resize
+            | Operation::Release => changes.push(id),
             _ => {}
         }
+    }
+    // A pointer table could keep a literal's address after the owned copy
+    // has been replaced and dropped.
+    if operations.values().any(|op| *op == Operation::AssignBytes)
+        && operations.values().any(|op| *op == Operation::StorePointer)
+    {
+        return true;
     }
     if selections.is_empty() {
         return false;
@@ -273,6 +290,83 @@ fn stores_in_pointer_table(tcx: TyCtxt<'_>, lhs: &Expr<'_>) -> bool {
         && tcx.typeck(lhs.hir_id.owner).expr_ty(lhs).is_raw_ptr()
         && utils::hir::local_id(table)
             .is_some_and(|id| matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_)))
+}
+
+// Native printf still consumes a string within the call. Check the actual
+// slot, since width and precision arguments also occupy variadic slots.
+fn printf_conversion<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    call: &'tcx Expr<'tcx>,
+    arg: HirId,
+) -> Option<Conversion> {
+    let E::Call(callee, [fmt, args @ ..]) = call.kind else { return None };
+    let ty::FnDef(def, _) = *tcx.typeck(call.hir_id.owner).expr_ty(callee).kind() else {
+        return None;
+    };
+    if foreign_name(tcx, call)?.as_str() != "printf"
+        || tcx.codegen_fn_attrs(def).link_name.is_some()
+    {
+        return None;
+    }
+    let sig = tcx.fn_sig(def).instantiate_identity().skip_binder();
+    if !sig.c_variadic || sig.inputs().len() != 1 {
+        return None;
+    }
+    let bytes = literal_format(tcx, uncast(fmt))?;
+    let specs = try_parse_specs(std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())?;
+    let mut args = args.iter();
+    for spec in specs {
+        if spec.conversion == Conversion::Percent {
+            continue;
+        }
+        let skip = usize::from(spec.width == Some(Width::Asterisk))
+            + usize::from(spec.precision == Some(Width::Asterisk));
+        if args.nth(skip)?.hir_id == arg {
+            return spec.length.is_none().then_some(spec.conversion);
+        }
+    }
+    None
+}
+
+// An integer address can be turned back into an alias. Only keep the
+// assignment when all other uses of that local compare or print its value.
+fn displayed_address(tcx: TyCtxt<'_>, lhs: &Expr<'_>, pointer: &Expr<'_>) -> bool {
+    let Some(id) = local_id(lhs) else { return false };
+    let types = tcx.typeck(id.owner);
+    if !types.node_type(id).is_integral()
+        || types
+            .closure_min_captures
+            .items()
+            .any(|(_, vars)| vars.contains_key(&id))
+    {
+        return false;
+    }
+    let E::MethodCall(_, _, [offset], _) = pointer.kind else { return false };
+    path_uses(tcx, Res::Local(id)).into_iter().all(|path| {
+        if path == lhs.hir_id || path == uncast(offset).hir_id {
+            return true;
+        }
+        let value = enclosing_casts(tcx, tcx.hir_expect_expr(path));
+        if !types.expr_ty(value).is_integral() {
+            return false;
+        }
+        let Some(parent) = parent_expr(tcx, value.hir_id) else { return false };
+        match parent.kind {
+            E::Binary(op, a, b) => {
+                op.node.is_comparison()
+                    && types.expr_ty(a).is_integral()
+                    && types.expr_ty(b).is_integral()
+            }
+            E::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) => {
+                parent_expr(tcx, parent.hir_id).is_some_and(|e| core_call(tcx, e, "new_display"))
+            }
+            E::Call(..) => matches!(
+                printf_conversion(tcx, parent, value.hir_id),
+                Some(Conversion::Int | Conversion::Unsigned)
+            ),
+            _ => false,
+        }
+    })
 }
 
 impl Array {
@@ -492,8 +586,15 @@ impl Array {
         use Operation::*;
         let root = utils::hir::lhs_base(base).hir_id;
         let owner = root.owner.def_id;
+        let types = tcx.typeck(owner);
         let same_array = |arg| {
-            let arg = offset_base(uncast(arg));
+            let mut arg = uncast(arg);
+            if let E::AddrOf(_, _, place) = arg.kind
+                && let E::Unary(UnOp::Deref, pointer) = place.kind
+            {
+                arg = pointer;
+            }
+            let arg = offset_base(arg);
             get_static_from_hir_expr(utils::hir::lhs_base(arg)) == Some(id)
                 && match (self.field, arg.kind) {
                     (Some((_, f)), E::Field(_, name)) => f == name.name,
@@ -507,11 +608,22 @@ impl Array {
         {
             e = parent;
         }
+        // C2Rust spells &a[i] as a reborrow of the offset pointer. Follow
+        // it only when it goes back to a raw pointer, leaving references
+        // to the existing borrow and escape checks.
+        if let Some(place) = parent_expr(tcx, e.hir_id)
+            && matches!(place.kind, E::Unary(UnOp::Deref, _))
+            && let Some(addr) = parent_expr(tcx, place.hir_id)
+            && matches!(addr.kind, E::AddrOf(..))
+            && types.expr_ty(enclosing_casts(tcx, addr)).is_raw_ptr()
+        {
+            e = addr;
+        }
         let e = enclosing_casts(tcx, e);
         // Dropping a cast between pointer types is only harmless when the
         // slice elements still have the same type and offset units.
         let same_element = matches!(
-            (tcx.typeck(owner).expr_ty(base).kind(), tcx.typeck(owner).expr_ty(e).kind()),
+            (types.expr_ty(base).kind(), types.expr_ty(e).kind()),
             (ty::RawPtr(a, _), ty::RawPtr(b, _)) if a == b
         );
         if same_element && saved_index(tcx, base, e, operations).is_some() {
@@ -589,6 +701,15 @@ impl Array {
                 }
                 _ => return false,
             },
+            E::Assign(lhs, rhs, _)
+                if lhs.hir_id == base.hir_id
+                    && self.bytes
+                    && matches!(uncast(rhs).kind, E::Lit(lit)
+                        if matches!(&lit.node, ast::LitKind::ByteStr(bytes, _) if !bytes.is_empty())) =>
+            {
+                writes.insert(root);
+                AssignBytes
+            }
             E::Assign(lhs, rhs, _) if lhs.hir_id == base.hir_id => {
                 let call = uncast(rhs);
                 let E::Call(_, args) = call.kind else { return false };
@@ -602,6 +723,14 @@ impl Array {
                     }
                     _ => return false,
                 }
+            }
+            E::Assign(lhs, rhs, _)
+                if rhs.hir_id == e.hir_id
+                    && types.expr_ty(e).is_integral()
+                    && displayed_address(tcx, lhs, uncast(e)) =>
+            {
+                target = uncast(e).hir_id;
+                Address
             }
             // A local table of raw pointers can keep using the allocation
             // address. The boxed slice stays owned by the thread local.
@@ -634,8 +763,39 @@ impl Array {
                         writes.insert(root);
                         Zero
                     }
+                    (Some("memcpy"), [dst, src, _])
+                        if dst.hir_id == e.hir_id
+                            && self.bytes
+                            && matches!(tcx.parent_hir_node(parent.hir_id), hir::Node::Stmt(_)) =>
+                    {
+                        let src = uncast(src);
+                        if let E::MethodCall(method, array, [], _) = src.kind
+                            && method.ident.as_str() == "as_ptr"
+                            && let ty::Array(elem, _) = types.expr_ty(array).kind()
+                            && let ty::RawPtr(dest, _) = types.expr_ty(base).kind()
+                            && elem == dest
+                            && let Some(def) = types.type_dependent_def_id(src.hir_id)
+                            && tcx.crate_name(def.krate).as_str() == "core"
+                        {
+                            writes.insert(root);
+                            CopyBytes
+                        } else {
+                            return false;
+                        }
+                    }
                     (Some("memcmp"), [a, b, _]) if self.bytes && same_array(a) && same_array(b) => {
                         Compare
+                    }
+                    (Some("memcmp"), [src, _, _]) | (Some("memcmp" | "memcpy"), [_, src, _])
+                        if src.hir_id == e.hir_id
+                            && self.bytes
+                            && matches!(
+                                types.expr_ty_adjusted(src).kind(),
+                                ty::RawPtr(_, Mutability::Not)
+                            ) =>
+                    {
+                        target = uncast(e).hir_id;
+                        Address
                     }
                     (Some("read"), [fd, dst, _]) if dst.hir_id == e.hir_id && self.bytes => {
                         writes.insert(root);
@@ -643,6 +803,15 @@ impl Array {
                             return false;
                         }
                         read_operation(tcx, parent, fd)
+                    }
+                    (Some("printf"), _)
+                        if self.bytes
+                            && same_element
+                            && printf_conversion(tcx, parent, e.hir_id)
+                                == Some(Conversion::Str) =>
+                    {
+                        target = e.hir_id;
+                        Address
                     }
                     (None, [p, _]) if p.hir_id == e.hir_id && same_element => {
                         let Some(stored) = stored_cursor(tcx, parent) else { return false };
@@ -661,8 +830,19 @@ impl Array {
     }
 }
 
-fn array_index(expr: &ast::Expr) -> (String, String) {
+fn array_pointer(expr: &ast::Expr) -> &ast::Expr {
     let e = unwrap_cast_and_paren(expr);
+    if let A::AddrOf(_, _, place) = &e.kind
+        && let A::Unary(UnOp::Deref, pointer) = &unwrap_cast_and_paren(place).kind
+    {
+        unwrap_cast_and_paren(pointer)
+    } else {
+        e
+    }
+}
+
+fn array_index(expr: &ast::Expr) -> (String, String) {
+    let e = array_pointer(expr);
     if let A::MethodCall(call) = &e.kind
         && matches!(call.seg.ident.as_str(), "offset" | "add")
     {
@@ -699,13 +879,7 @@ impl Arrays {
             return;
         }
         self.operations.remove(&id);
-        let mut pointer = unwrap_cast_and_paren(e);
-        if let A::AddrOf(_, _, place) = &pointer.kind {
-            let A::Unary(UnOp::Deref, p) = &unwrap_cast_and_paren(place).kind else {
-                unreachable!()
-            };
-            pointer = unwrap_cast_and_paren(p);
-        }
+        let pointer = array_pointer(e);
         e.kind = if let A::MethodCall(call) = &pointer.kind {
             A::Cast(call.args[0].clone(), P(utils::ty!("usize")))
         } else {
@@ -730,6 +904,15 @@ impl Arrays {
         let array = &self.owners[&owner];
         let zero = &array.zero;
         *e = match (&e.kind, op) {
+            (A::Assign(lhs, rhs, _), AssignBytes) => {
+                self.bytemuck = true;
+                expr!(
+                    "{} = Box::from(bytemuck::cast_slice::<_, {}>({}))",
+                    print(lhs),
+                    array.element,
+                    print(unwrap_cast_and_paren(rhs))
+                )
+            }
             (A::Assign(lhs, rhs, _), Allocate | Resize) => {
                 let A::Call(_, args) = &unwrap_cast_and_paren(rhs).kind else { unreachable!() };
                 let mut size = format!("({}) as usize", print(args.last().unwrap()));
@@ -767,6 +950,20 @@ impl Arrays {
                 let n = format!("({}) as usize", print(&args[2]));
                 self.bytemuck = true;
                 expr!("bytemuck::cast_slice_mut::<_, u8>(&mut {s})[..{n}].fill(0)")
+            }
+            (A::Call(_, args), CopyBytes) => {
+                let A::MethodCall(call) = &unwrap_cast_and_paren(&args[1]).kind else {
+                    unreachable!()
+                };
+                let dst = suffix(&args[0]);
+                let src = print(&call.receiver);
+                let n = print(&args[2]);
+                expr!(
+                    "{{
+                    let (__dst, __src, __n) = (&mut {dst}, &({src}), ({n}) as usize);
+                    __dst[..__n].copy_from_slice(&__src[..__n])
+                }}"
+                )
             }
             (A::Call(_, args), Compare) => {
                 self.bytemuck = true;
@@ -817,6 +1014,7 @@ impl Arrays {
                 print(&call.receiver),
                 suffix(&call.args[0])
             ),
+            (_, Address) => expr!("{}.as_ptr()", suffix(e)),
             (_, StorePointer) => expr!("({}).as_mut_ptr()", print(e)),
             _ => unreachable!(),
         };

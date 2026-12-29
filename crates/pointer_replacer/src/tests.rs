@@ -5827,6 +5827,128 @@ unsafe fn clear(b: *mut Bytes, mut end: usize) {{
 }
 
 #[test]
+fn static_buffer_can_drop_unused_copy_before_its_raw_field_is_promoted() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+}
+#[derive(Clone, Copy)]
+struct Buffer { capacity: usize, len: usize, data: *mut i8 }
+static mut INPUT: Buffer = Buffer { capacity: 0, len: 0, data: 0 as *mut i8 };
+unsafe fn grow(n: usize) {
+    INPUT.capacity = n;
+    INPUT.data = malloc(n) as *mut i8;
+    *INPUT.data.offset(INPUT.len as isize) = 1;
+    INPUT.capacity *= 2;
+    INPUT.data = realloc(INPUT.data as *mut _, INPUT.capacity) as *mut i8;
+}
+"#,
+        &["static mut INPUT: Buffer", "data: *mut i8"],
+        &["Copy for Buffer", "Clone for Buffer"],
+    );
+}
+
+#[test]
+fn resizable_records_with_raw_fields_do_not_require_unused_copy_impls() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+}
+#[derive(Clone, Copy)]
+struct Row { bytes: *mut u8, len: usize }
+#[derive(Clone, Copy)]
+struct Table { rows: *mut Row }
+unsafe fn grow(n: usize) {
+    let mut table = Table { rows: 0 as *mut Row };
+    table.rows = realloc(table.rows as *mut _, n * core::mem::size_of::<Row>()) as *mut Row;
+    (*table.rows.offset(0)).bytes = malloc(n);
+}
+"#,
+        &[
+            "bytes: *mut u8",
+            "rows: Option<Box<[Row]>>",
+            ".resize_with(",
+        ],
+        &[
+            "Copy for Row",
+            "Clone for Row",
+            "Copy for Table",
+            "Clone for Table",
+        ],
+    );
+}
+
+#[test]
+fn repeated_record_cannot_carry_an_exclusive_borrow() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+#[derive(Clone, Copy)]
+struct Slot { value: *mut i32 }
+unsafe fn update(mut n: i32, len: usize) {
+    let slot = Slot { value: &raw mut n };
+    *slot.value = 7;
+    let mut slots = ::std::vec::from_elem(slot, len);
+    *slots[0].value = 8;
+}
+"#,
+        &[
+            "value: *mut i32",
+            "impl ::core::marker::Copy for Slot",
+            "impl ::core::clone::Clone for Slot",
+        ],
+        &["value: Option<&"],
+    );
+}
+
+#[test]
+fn resizable_record_array_with_an_owned_field_initializes_each_element() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(n: usize) -> *mut i32;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+}
+#[derive(Clone, Copy)]
+struct Row { value: *mut i32 }
+#[derive(Clone, Copy)]
+struct Batch { rows: [Row; 2] }
+struct Table { rows: *mut Row }
+unsafe fn stash(row: *mut Row) {
+    (*row).value = malloc(core::mem::size_of::<i32>());
+}
+unsafe fn grow(n: usize) {
+    let mut table = Table { rows: 0 as *mut Row };
+    table.rows = realloc(table.rows as *mut _, n * core::mem::size_of::<Row>()) as *mut Row;
+    stash(&mut *table.rows.offset(0));
+}
+"#,
+        &[
+            "value: Option<Box<i32>>",
+            "rows: Option<Box<[Row]>>",
+            ".resize_with(",
+        ],
+        &[
+            "Copy for Row",
+            "Clone for Row",
+            "Copy for Batch",
+            "Clone for Batch",
+            ".resize(",
+        ],
+    );
+}
+
+#[test]
 fn resizable_record_array_initializes_and_indexes_copy_elements() {
     run_test(
         r#"
@@ -9325,6 +9447,51 @@ pub unsafe fn mark_if_linked(node: *mut Node) -> i32 {
 }
 
 #[test]
+fn address_taken_link_keeps_the_global_list_pointer_type() {
+    run_test(
+        r#"
+pub struct Node { next: *mut Node, key: i32 }
+static mut HEAD: *mut Node = std::ptr::null_mut();
+pub unsafe fn push(node: *mut Node) {
+    (*node).next = HEAD;
+    HEAD = node;
+}
+pub unsafe fn unlink(key: i32) {
+    let mut link: *mut *mut Node = &raw mut HEAD;
+    loop {
+        let node = *link;
+        if node.is_null() { break; }
+        if (*node).key == key {
+            *link = (*node).next;
+            break;
+        }
+        link = &mut (*node).next;
+    }
+}
+"#,
+        &["next: *mut Node", "link: *mut *mut"],
+        &["Node<'"],
+    );
+}
+
+#[test]
+fn raw_field_address_preserves_sibling_promotions() {
+    run_test(
+        r#"
+pub struct Pair { first: *mut i32, second: *const i32 }
+pub unsafe fn slot(pair: *mut Pair) -> *mut *mut i32 {
+    &raw mut (*pair).first
+}
+pub unsafe fn read(pair: *const Pair) -> i32 {
+    *(*pair).second
+}
+"#,
+        &["first: *mut i32", "second: Option<&'a i32>"],
+        &[],
+    );
+}
+
+#[test]
 fn numeric_field_address_survives_base_promotion() {
     run_test(
         r#"
@@ -9861,6 +10028,50 @@ unsafe fn update(mut p: *mut i8, mut len: isize, target: isize) -> *mut i8 {
 "#,
         &["let __crat_value_", "target - len", "&mut len"],
         &[],
+    );
+}
+
+#[test]
+fn element_read_precedes_a_mutable_cursor_argument() {
+    run_test(
+        r#"
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+}
+unsafe fn write(prefix: *const i32, data: *mut i32, i: isize, value: i32) {
+    *data.offset(i) = *prefix.add(1) + value;
+}
+unsafe fn edit(prefix: *const i32, __crat_value_0: isize) {
+    let mut data = 0 as *mut i32;
+    data = calloc(16, core::mem::size_of::<i32>()) as *mut i32;
+    write(prefix, data, __crat_value_0, *data.offset(__crat_value_0 + 1));
+    free(data as *mut core::ffi::c_void);
+}
+"#,
+        &[
+            "let __crat_value_1 =",
+            "SliceCursorMut::new(",
+            "__crat_value_0 + 1",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn element_read_does_not_move_across_an_argument_with_side_effects() {
+    run_test(
+        r#"
+unsafe fn write(data: *mut i32, i: usize, value: i32) {
+    *data.add(i) = value;
+}
+unsafe fn edit(data: *mut i32, mut i: usize) {
+    write(data, { i += 1; i }, *data.offset(i as isize));
+    write(data, i, *data.offset({ i += 1; i as isize }));
+}
+"#,
+        &["data: &mut [i32]", "i += 1"],
+        &["__crat_value_"],
     );
 }
 

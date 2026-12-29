@@ -6,6 +6,29 @@ use rustc_hir::ExprKind as E;
 
 use super::*;
 
+fn static_destination(tcx: TyCtxt<'_>, mut expr: &hir::Expr<'_>) -> bool {
+    let types = tcx.typeck(expr.hir_id.owner);
+    loop {
+        match expr.kind {
+            E::Path(hir::QPath::Resolved(_, path)) => {
+                return matches!(path.res, Res::Def(DefKind::Static { .. }, _))
+                    && types.expr_ty(expr).is_raw_ptr();
+            }
+            E::AddrOf(_, _, place) => {
+                let E::Unary(UnOp::Deref, base) = place.kind else { return false };
+                expr = base;
+            }
+            E::MethodCall(method, base, [_], _)
+                if matches!(method.ident.as_str(), "offset" | "add") =>
+            {
+                expr = base;
+            }
+            E::Cast(base, _) => expr = base,
+            _ => return false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Handle {
     File,
@@ -397,7 +420,24 @@ impl TransformVisitor<'_> {
         }
         for (id, args) in opens {
             let [path, flags, rest @ ..] = args else { return None };
-            let bytes = self.c_byte_slice(path)?;
+            // An unresolved C string (e.g. a raw argv element) does not
+            // prevent owning the file returned by open.
+            let path = if let Some(bytes) = self.c_byte_slice(path) {
+                format!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()")
+            } else {
+                let arg = self.ast_to_hir.get_expr(unwrap_paren(path).id, tcx)?;
+                let TyKind::RawPtr(elem, _) = tcx.typeck(arg.hir_id.owner).expr_ty(arg).kind()
+                else {
+                    return None;
+                };
+                if *elem != tcx.types.i8 && *elem != tcx.types.u8 {
+                    return None;
+                }
+                format!(
+                    "::std::ffi::CStr::from_ptr(({}) as _)",
+                    pprust::expr_to_string(path)
+                )
+            };
             let mode = match rest {
                 // A two-argument call cannot supply the mode required for creation.
                 [] if self
@@ -423,7 +463,7 @@ impl TransformVisitor<'_> {
                 id,
                 expr!(
                     "::nix::fcntl::open(
-                ::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap(),
+                {path},
                 ::nix::fcntl::OFlag::from_bits_retain({flags}), {mode}
             ).ok().map(::std::fs::File::from){mixed}"
                 ),
@@ -567,9 +607,7 @@ impl TransformVisitor<'_> {
                     && let Some(dst) = self
                         .ast_to_hir
                         .get_expr(utils::ast::unwrap_cast_and_paren(buf).id, tcx)
-                    && let E::Path(hir::QPath::Resolved(_, dst_path)) = dst.kind
-                    && let Res::Def(DefKind::Static { .. }, _) = dst_path.res
-                    && tcx.typeck(dst.hir_id.owner).expr_ty(dst).is_raw_ptr()
+                    && static_destination(tcx, dst)
                 {
                     // This may be uninitialized storage. Keep the raw read until
                     // the static pass can establish an initialized slice owner.

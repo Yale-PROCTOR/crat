@@ -59,8 +59,8 @@ pub(super) struct HirCtx {
     /// bound occurrence span to location
     pub(super) bound_span_to_loc: FxHashMap<Span, HirLoc>,
 
-    /// for each assignment, lhs span to rhs spans
-    pub(super) lhs_to_rhs: FxHashMap<Span, Vec<Span>>,
+    /// for each assignment, lhs span to rhs expressions
+    pub(super) lhs_to_rhs: FxHashMap<Span, Vec<(Span, HirId)>>,
     /// for each assignment, rhs span to lhs span
     pub(super) rhs_to_lhs: FxHashMap<Span, Span>,
 
@@ -98,18 +98,18 @@ impl HirCtx {
             .any(|span| self.lhs_to_rhs.contains_key(span) || self.rhs_to_lhs.contains_key(span))
     }
 
-    pub(super) fn rhs_locs_of_lhs(&self, lhs: HirLoc) -> Box<dyn Iterator<Item = HirLoc> + '_> {
-        let spans = some_or!(
-            self.loc_to_bound_spans.get(&lhs),
-            return Box::new(std::iter::empty())
-        );
-        Box::new(
-            spans
-                .iter()
-                .filter_map(|span| self.lhs_to_rhs.get(span))
-                .flatten()
-                .filter_map(|rhs| self.bound_span_to_loc.get(rhs).copied()),
-        )
+    pub(super) fn rhs_of_lhs(&self, lhs: HirLoc) -> impl Iterator<Item = &(Span, HirId)> {
+        self.loc_to_bound_spans
+            .get(&lhs)
+            .into_iter()
+            .flatten()
+            .filter_map(|span| self.lhs_to_rhs.get(span))
+            .flatten()
+    }
+
+    pub(super) fn rhs_locs_of_lhs(&self, lhs: HirLoc) -> impl Iterator<Item = HirLoc> {
+        self.rhs_of_lhs(lhs)
+            .filter_map(|(span, _)| self.bound_span_to_loc.get(span).copied())
     }
 }
 
@@ -149,23 +149,29 @@ impl HirVisitor<'_> {
         if fresh_writer {
             self.ctx.local_writer_uses.insert(lhs);
         }
-        self.ctx.lhs_to_rhs.entry(lhs).or_default().push(rhs.span);
-        self.ctx.rhs_to_lhs.insert(rhs.span, lhs);
+        self.record_assignment(lhs, rhs);
         self.add_if_assignment(lhs, rhs);
+    }
+
+    fn record_assignment(&mut self, lhs: Span, rhs: &hir::Expr<'_>) {
+        self.ctx
+            .lhs_to_rhs
+            .entry(lhs)
+            .or_default()
+            .push((rhs.span, rhs.hir_id));
+        self.ctx.rhs_to_lhs.insert(rhs.span, lhs);
     }
 
     fn add_if_assignment(&mut self, lhs: Span, rhs: &hir::Expr<'_>) {
         if let hir::ExprKind::If(_, t, Some(f)) = remove_drop_temps(rhs).kind {
             let hir::ExprKind::Block(t, _) = remove_drop_temps(t).kind else { panic!() };
             let t = t.expr.unwrap();
-            self.ctx.lhs_to_rhs.entry(lhs).or_default().push(t.span);
-            self.ctx.rhs_to_lhs.insert(t.span, lhs);
+            self.record_assignment(lhs, t);
 
             match remove_drop_temps(f).kind {
                 hir::ExprKind::Block(f, _) => {
                     let f = f.expr.unwrap();
-                    self.ctx.lhs_to_rhs.entry(lhs).or_default().push(f.span);
-                    self.ctx.rhs_to_lhs.insert(f.span, lhs);
+                    self.record_assignment(lhs, f);
                 }
                 hir::ExprKind::If(_, _, _) => self.add_if_assignment(lhs, f),
                 _ => panic!("{:?}", f.span),
@@ -356,7 +362,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                     {
                         let api = api_list::normalize_api_name(symbol.as_str());
                         if self.tcx.is_foreign_item(id)
-                            && super::fprintf::needs_native_printf(self.tcx, api, args)
+                            && super::fprintf::needs_native_printf(self.tcx, &self.ctx, api, args)
                         {
                             self.ctx.native_variadic.insert(expr.span);
                         } else if matches!(

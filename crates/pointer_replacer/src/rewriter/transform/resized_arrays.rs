@@ -1068,10 +1068,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let resize = if elem.is_raw_ptr() {
             "resize_with(__crat_count, Box::default)".to_owned()
         } else {
-            format!(
-                "resize(__crat_count, {})",
-                pprust::expr_to_string(&self.storage_value_expr(elem, true))
-            )
+            let value = pprust::expr_to_string(&self.storage_value_expr(elem, true));
+            if hir_local_struct_did_from_ty(elem).is_some_and(|did| self.struct_loses_copy(did)) {
+                format!("resize_with(__crat_count, || {value})")
+            } else {
+                format!("resize(__crat_count, {value})")
+            }
         };
         let (take, result) = if kind.is_optional() {
             (

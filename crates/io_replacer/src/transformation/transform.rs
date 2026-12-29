@@ -161,8 +161,8 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
             unsupported.insert(*span, unsupported_loc);
 
             // add rhs to unsupported
-            if let Some(spans) = hir_ctx.lhs_to_rhs.get(span) {
-                for span in spans {
+            if let Some(exprs) = hir_ctx.lhs_to_rhs.get(span) {
+                for (span, _) in exprs {
                     unsupported.insert(*span, unsupported_loc);
                 }
             }

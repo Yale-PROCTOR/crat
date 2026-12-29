@@ -1113,6 +1113,175 @@ unsafe fn scan(at: usize, n: usize) -> u8 {
     }
 
     #[test]
+    fn reborrowed_offsets_use_the_same_byte_ranges() {
+        run_test(
+            r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(size: usize) -> *mut i8;
+    fn read(fd: i32, dst: *mut c_void, n: usize) -> isize;
+    fn memcmp(l: *const c_void, r: *const c_void, n: usize) -> i32;
+}
+static mut BYTES: *mut i8 = std::ptr::null_mut();
+unsafe fn update(i: isize) -> i32 {
+    BYTES = malloc(32);
+    *BYTES = 1;
+    read(0, &mut *BYTES.offset(i) as *mut i8 as *mut _, 3);
+    memcmp(&mut *BYTES.offset(i) as *mut i8 as *const _,
+           &mut *BYTES.add(4) as *mut i8 as *const _, 3)
+}
+unsafe fn scan(at: usize, n: usize) -> i8 {
+    let p = (&mut *BYTES.add(at) as *mut i8) as *const i8;
+    let bytes = std::slice::from_raw_parts(p, n);
+    *p.add(n - 1) ^ bytes[0]
+}
+"#,
+            &[
+                "Box<[i8]>",
+                "Read::read(",
+                ".cmp(",
+                "(at) as usize..",
+                "bytes[0]",
+            ],
+            &[
+                "BYTES.add(",
+                "BYTES.offset(",
+                "from_raw_parts(",
+                "&mut *BYTES",
+            ],
+        );
+    }
+
+    #[test]
+    fn copy_fixed_bytes_into_an_owned_buffer() {
+        let code = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(size: usize) -> *mut i8;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+}
+static mut BUFFER: *mut i8 = std::ptr::null_mut();
+unsafe fn update(i: usize) -> i8 {
+    static mut PREFIX: [i8; 4] = [0; 4];
+    BUFFER = malloc(32);
+    memcpy(BUFFER.add(i) as *mut _, PREFIX.as_ptr() as *const _, core::mem::size_of::<[i8; 4]>());
+    *BUFFER.add(i)
+}
+"#;
+        run_test(
+            code,
+            &["Box<[i8]>", "static PREFIX:", "copy_from_slice("],
+            &["BUFFER.add(", "PREFIX.as_ptr()"],
+        );
+        for excluded in [
+            code.replace("memcpy(BUFFER", "let p = memcpy(BUFFER"),
+            code.replace("PREFIX: [i8;", "PREFIX: [i16;"),
+        ] {
+            run_test(&excluded, &["malloc(32)"], &["Box<[i8]>"]);
+        }
+    }
+
+    #[test]
+    fn read_only_byte_arguments_survive_a_switch_from_literal_to_heap() {
+        let code = r#"
+use core::ffi::c_void;
+extern "C" {
+    fn malloc(size: usize) -> *mut i8;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+    fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32;
+}
+static mut INPUT: *mut i8 = std::ptr::null_mut();
+unsafe fn update(dst: *mut c_void) -> i32 {
+    INPUT = b"abc\0" as *const u8 as *mut i8;
+    memcpy(dst, INPUT.add(1) as *const _, 2);
+    INPUT = malloc(32);
+    *INPUT = 1;
+    memcmp(INPUT as *const _, dst, 1);
+    memcmp(dst, INPUT as *const _, 1)
+}
+"#;
+        run_test(
+            code,
+            &[
+                "Box<[i8]>",
+                "Box::from(bytemuck::cast_slice",
+                ".as_ptr() as *const _",
+            ],
+            &["INPUT.add(", "malloc(32)"],
+        );
+        run_test(
+            &code.replace(
+                "memcpy(dst,",
+                "let p = dst as *mut *mut i8; *p.add(0) = INPUT; memcpy(dst,",
+            ),
+            &["malloc(32)"],
+            &["Box<[i8]>"],
+        );
+    }
+
+    #[test]
+    fn native_printf_borrows_an_offset_for_string_slots_only() {
+        let code = r#"
+extern "C" {
+    fn malloc(n: usize) -> *mut i8;
+    fn printf(fmt: *const i8, ...) -> i32;
+}
+static mut TEXT: *mut i8 = std::ptr::null_mut();
+unsafe fn print(i: usize) {
+    TEXT = malloc(20);
+    *TEXT = 0;
+    printf(b"%d %% %*.*s\0" as *const u8 as *const i8, 1, 2, 3, &mut *TEXT.add(i) as *mut i8);
+}
+"#;
+        run_test(
+            code,
+            &["Box<[i8]>", "TEXT.with_borrow(", "(i) as usize..].as_ptr()"],
+            &["TEXT.add(", "printf(TEXT.with_borrow("],
+        );
+        for excluded in [
+            code.replace("%*.*s", "%*.*n"),
+            code.replace("%*.*s", "%*.*ls"),
+            code.replace("fn printf", "#[link_name = \"other\"] fn printf"),
+        ] {
+            run_test(&excluded, &["malloc(20)"], &["Box<[i8]>"]);
+        }
+    }
+
+    #[test]
+    fn an_address_printed_as_an_integer_does_not_escape() {
+        let code = r#"
+extern "C" {
+    fn malloc(size: usize) -> *mut i64;
+    fn printf(fmt: *const i8, ...) -> i32;
+}
+static mut WORDS: *mut i64 = std::ptr::null_mut();
+unsafe fn init() {
+    WORDS = malloc(32);
+    *WORDS = 1;
+}
+unsafe fn show(mut i: i64) {
+    if i != 0 {
+        i = WORDS.offset(i as isize) as usize as i64;
+    }
+    let _ = std::fmt::format(format_args!("{}", i as i32));
+    printf(b"%d\0" as *const u8 as *const i8, i as i32);
+}
+"#;
+        run_test(
+            code,
+            &["Box<[i64]>", "(i as isize) as usize..].as_ptr() as usize"],
+            &["WORDS.offset("],
+        );
+        for alias in ["let _ = *(i as *const i64);", "let _ = || i as *const i64;"] {
+            run_test(
+                &code.replace("let _ =", &format!("{alias} let _ =")),
+                &["malloc(32)"],
+                &["Box<[i64]>"],
+            );
+        }
+    }
+
+    #[test]
     fn keep_aliases_that_reinterpret_the_array_or_move_before_their_start() {
         for usage in [
             "let p = WORDS as *const u8; *p.add(1)",

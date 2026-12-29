@@ -154,6 +154,13 @@ fn collect_body_hard_copy_requirements<'tcx>(
         match &terminator.kind {
             TerminatorKind::Call { func, args, .. }
             | TerminatorKind::TailCall { func, args, .. } => {
+                // Expanded vec![value; n] clones the record. A mutable
+                // borrow cannot be shared between its repeated elements.
+                if let Some((callee, types)) = func.const_fn_def()
+                    && tcx.is_diagnostic_item(rustc_span::Symbol::intern("vec_from_elem"), callee)
+                {
+                    collect_local_structs_requiring_copy(types.type_at(0), required);
+                }
                 inspect_operand(tcx, body, func, &moved_into_raw_storage, required);
                 for arg in args {
                     inspect_operand(tcx, body, &arg.node, &moved_into_raw_storage, required);
@@ -317,7 +324,10 @@ fn propagate_copy_field_requirements(
     }
 }
 
-fn copied_field_structs(tcx: TyCtxt<'_>, struct_did: LocalDefId) -> FxHashSet<LocalDefId> {
+pub(crate) fn copied_field_structs(
+    tcx: TyCtxt<'_>,
+    struct_did: LocalDefId,
+) -> FxHashSet<LocalDefId> {
     let mut copied = FxHashSet::default();
     let struct_ty = tcx.type_of(struct_did).skip_binder();
     let ty::TyKind::Adt(adt_def, args) = struct_ty.kind() else {

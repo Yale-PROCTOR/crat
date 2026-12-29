@@ -1060,6 +1060,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             *expr = utils::expr!("{}", self.tcx.hir_name(local));
             return;
         }
+        // Inspect the original operands before the rewrite introduces calls
+        // to construct slices and cursors.
+        let scalar_read = self.scalar_read_before_borrow(expr);
         mut_visit::walk_expr(self, expr);
         let expr_id = expr.id;
         if let ExprKind::MethodCall(call) = &mut expr.kind
@@ -1744,23 +1747,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     && self.endpoint_borrows_first_arg(hargs)
                 {
                     Some((1, "__crat_end", ""))
-                } else if let Some(sig) = sig_dec
-                    && let Some(index) = hargs.windows(2).enumerate().find_map(|(i, pair)| {
-                        // A scalar read must finish before its address is borrowed.
-                        let (id, true) = hir_addr_local(&pair[0])? else { return None };
-                        (matches!(
-                            sig.input_decs.get(i),
-                            Some(Some(PtrKind::Ref(true) | PtrKind::OptRef(true)))
-                        ) && typeck.node_type(id).is_integral()
-                            && typeck.expr_ty(&pair[1]).is_integral()
-                            && hir_local_ids_in_expr(&pair[1]).contains(&id)
-                            && args[..i]
-                                .iter()
-                                .all(|arg| !utils::ast::has_side_effects(arg))
-                            && !utils::ast::has_side_effects(&args[i + 1]))
-                        .then_some(i + 1)
-                    })
-                {
+                } else if let Some(index) = scalar_read {
                     Some((index, "__crat_value", ""))
                 } else if !typeck.expr_ty(hir_expr).is_raw_ptr()
                     && let Some(index) =
@@ -3565,16 +3552,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let Some(struct_did) = self.local_struct_did_for_ast_ty(&impl_item.self_ty) else {
             return false;
         };
-        // A rejected lookup still takes its record by value.
-        if self.resized_arrays.copied_records.contains(&struct_did)
-            && !self.struct_has_field_rewrite_candidate(struct_did)
-        {
-            return false;
-        }
-        self.analysis
-            .struct_copy_result
-            .should_remove_generated_impl(struct_did)
-            || self.struct_has_owning_box_field_candidate(struct_did)
+        self.struct_loses_copy(struct_did)
     }
 
     fn struct_has_field_rewrite_candidate(&self, struct_did: LocalDefId) -> bool {
@@ -3592,19 +3570,40 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             })
     }
 
-    fn struct_has_owning_box_field_candidate(&self, struct_did: LocalDefId) -> bool {
-        self.tcx
-            .adt_def(struct_did)
-            .non_enum_variant()
-            .fields
-            .iter_enumerated()
-            .any(|(field_index, _)| {
-                self.field_ptr_kind(StructFieldSlot {
-                    struct_did,
-                    field_index: field_index.index(),
-                })
-                .is_some_and(|k| k.is_owning_box_like())
-            })
+    // Dropping an unused Copy impl lets later passes own fields that are
+    // still raw here. A rejected lookup still takes its record by value.
+    fn struct_loses_copy(&self, root: LocalDefId) -> bool {
+        let mut pending = vec![root];
+        let mut seen = FxHashSet::default();
+        while let Some(struct_did) = pending.pop() {
+            if !seen.insert(struct_did) {
+                continue;
+            }
+            if self
+                .analysis
+                .struct_copy_result
+                .should_remove_generated_impl(struct_did)
+                && (!self.resized_arrays.copied_records.contains(&struct_did)
+                    || self.struct_has_field_rewrite_candidate(struct_did))
+            {
+                return true;
+            }
+            for (field_index, _) in self.tcx.adt_def(struct_did).all_fields().enumerate() {
+                if self
+                    .field_ptr_kind(StructFieldSlot {
+                        struct_did,
+                        field_index,
+                    })
+                    .is_some_and(|k| k.is_owning_box_like())
+                {
+                    return true;
+                }
+            }
+            pending.extend(crate::analyses::struct_copy::copied_field_structs(
+                self.tcx, struct_did,
+            ));
+        }
+        false
     }
 
     fn ordered_struct_lifetimes(&self, struct_did: LocalDefId) -> Vec<Symbol> {
@@ -5468,6 +5467,52 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         } else {
             Some(kind)
         }
+    }
+
+    // A scalar read of an earlier mutable input must finish before the
+    // borrow, including when the input is a buffer and the read is indexed.
+    fn scalar_read_before_borrow(&self, expr: &Expr) -> Option<usize> {
+        let ExprKind::Call(_, args) = &expr.kind else { return None };
+        let call = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
+        let hir::ExprKind::Call(_, hargs) = call.kind else { return None };
+        let callee = hir_called_local_fn(self.tcx, call)?;
+        let sig = self.sig_decs.data.get(&callee)?;
+        let typeck = self.tcx.typeck(call.hir_id.owner);
+        let mut borrowed = FxHashSet::default();
+        for (i, arg) in hargs.iter().enumerate() {
+            if !borrowed.is_empty()
+                && typeck.expr_ty(arg).is_integral()
+                && hir_local_ids_in_expr(arg)
+                    .iter()
+                    .any(|id| borrowed.contains(id))
+            {
+                return args[..=i]
+                    .iter()
+                    .all(|arg| !utils::ast::has_side_effects(arg))
+                    .then_some(i);
+            }
+            if !sig
+                .input_decs
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(is_mutable_borrow_like_decision)
+            {
+                continue;
+            }
+            if let Some((id, true)) = hir_addr_local(arg)
+                && typeck.node_type(id).is_integral()
+            {
+                borrowed.insert(id);
+            } else if let Some(id) = hir_unwrapped_local_id(arg)
+                && self.effective_ptr_kind(id).is_some_and(|kind| {
+                    kind.is_owning_box_like() || is_mutable_borrow_like_decision(kind)
+                })
+            {
+                borrowed.insert(id);
+            }
+        }
+        None
     }
 
     fn forced_local_callee_output_kind(&self, hir_expr: &hir::Expr<'tcx>) -> Option<PtrKind> {
@@ -16545,6 +16590,16 @@ fn collect_raw_local_assignment_bindings(
                 && let Res::Local(lhs_hir_id) = lhs_path.res
             {
                 self.check_source(lhs_hir_id, rhs);
+                // A cursor reassigned to a pointer field can outlive the
+                // temporary reborrow of its optional parent.
+                if let hir::ExprKind::AddrOf(_, _, field) = hir_unwrap_casts(rhs).kind
+                    && let Some((base, _)) = hir_top_level_field_projection_use(field)
+                    && self.ptr_kinds.get(&base) == Some(&PtrKind::OptRef(true))
+                    && hir_expr_ty_is_raw_ptr(self.tcx, field)
+                    && hir_expr_ty_is_raw_ptr(self.tcx, lhs)
+                {
+                    self.bindings.insert(lhs_hir_id);
+                }
                 if let hir::ExprKind::Path(hir::QPath::Resolved(_, rhs_path)) = rhs.kind
                     && let Res::Local(rhs_hir_id) = rhs_path.res
                     && matches!(self.ptr_kinds.get(&rhs_hir_id), Some(PtrKind::Raw(_)))

@@ -15,7 +15,7 @@ use utils::{
 };
 
 use super::{
-    hir_ctx::HirCtx,
+    hir_ctx::{HirCtx, HirLoc},
     likely_lit::LikelyLit,
     stream_ty::*,
     visitor::{IndicatorCheck, TransformVisitor},
@@ -23,8 +23,9 @@ use super::{
 
 pub(super) fn needs_native_printf<'tcx>(
     tcx: TyCtxt<'tcx>,
+    hir: &HirCtx,
     name: &str,
-    args: &[hir::Expr<'tcx>],
+    args: &'tcx [hir::Expr<'tcx>],
 ) -> bool {
     let index = match name {
         "printf" => 0,
@@ -37,20 +38,67 @@ pub(super) fn needs_native_printf<'tcx>(
     // An interpreter can pass its entire argument stack as machine words.
     // Literal integer arguments are typed, but an integer-derived format
     // pointer gives us no way to distinguish numbers from string addresses.
-    let mut inner = fmt;
+    let mut inner = fmt.peel_blocks();
     while let hir::ExprKind::Cast(src, _) = inner.kind {
         if typeck.expr_ty(src).is_integral() {
             return true;
         }
-        inner = src;
+        inner = src.peel_blocks();
     }
     if matches!(inner.kind, hir::ExprKind::Lit(_)) {
         return false;
     }
-    args[index + 1..].iter().any(|arg| {
+    let args = &args[index + 1..];
+    // The address lookup, its key and the arguments may be staged in locals.
+    let values = |expr: &'tcx hir::Expr<'tcx>| {
+        let expr = expr.peel_blocks();
+        let assigned = utils::hir::local_id(expr)
+            .into_iter()
+            .flat_map(|id| hir.rhs_of_lhs(HirLoc::Local(id)))
+            .map(|&(_, id)| tcx.hir_expect_expr(id).peel_blocks());
+        std::iter::once(expr).chain(assigned)
+    };
+    let sources = |exprs: &'tcx [hir::Expr<'tcx>]| {
+        exprs
+            .iter()
+            .flat_map(values)
+            .filter_map(|expr| word_source(tcx, expr))
+    };
+    for mut lookup in values(inner) {
+        while let hir::ExprKind::Cast(value, _) = lookup.kind {
+            lookup = value.peel_blocks();
+        }
+        if let hir::ExprKind::Call(_, keys) = lookup.kind
+            && sources(keys).any(|key| sources(args).any(|arg| arg == key))
+        {
+            return true;
+        }
+    }
+    args.iter().any(|arg| {
         let ty = typeck.expr_ty(arg);
         !ty.is_numeric() && !ty.is_raw_ptr()
     })
+}
+
+fn word_source<'tcx>(tcx: TyCtxt<'tcx>, expr: &hir::Expr<'tcx>) -> Option<hir::def::Res> {
+    use hir::ExprKind as E;
+    let ty = tcx.typeck(expr.hir_id.owner).expr_ty(expr);
+    if !ty.is_integral() || ty.int_size_and_signed(tcx).0 != tcx.data_layout.pointer_size {
+        return None;
+    }
+    let mut base = match expr.kind {
+        E::Cast(value, _) => return word_source(tcx, value),
+        E::Call(_, args) => return args.iter().find_map(|arg| word_source(tcx, arg)),
+        E::Unary(UnOp::Deref, base) | E::Index(base, ..) => base,
+        _ => return None,
+    };
+    loop {
+        base = match base.peel_borrows().kind {
+            E::MethodCall(_, receiver, ..) | E::Index(receiver, ..) => receiver,
+            E::Path(hir::QPath::Resolved(_, path)) => return Some(path.res),
+            _ => return None,
+        };
+    }
 }
 
 #[derive(Debug)]

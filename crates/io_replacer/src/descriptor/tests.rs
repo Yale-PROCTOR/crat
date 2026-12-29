@@ -227,6 +227,40 @@ unsafe fn load(path: &[i8], buf: &mut [i8], count: usize) -> i64 {
 }
 
 #[test]
+fn raw_paths_and_interior_static_reads_keep_the_file_owned() {
+    let code = r#"
+extern "C" {
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, n: usize) -> i64;
+    fn close(fd: i32) -> i32;
+}
+static mut DATA: *mut u8 = core::ptr::null_mut();
+unsafe fn load(paths: &[*const i8], start: isize, count: usize) -> i64 {
+    let fd = open(paths[0], 0);
+    if fd < 0 { return -1; }
+    let n = read(fd, DATA.offset(start) as *mut _, count);
+    close(fd);
+    n
+}
+"#;
+    for input in [
+        code.to_owned(),
+        code.replace("DATA.offset(start)", "&mut *DATA.offset(start) as *mut u8"),
+    ] {
+        run_test(
+            &input,
+            &[
+                "::nix::fcntl::open",
+                "CStr::from_ptr",
+                "read(::std::os::fd::AsRawFd::as_raw_fd",
+                "drop(fd)",
+            ],
+            &["from_raw_parts_mut", "bytes_of_mut", "close(fd)"],
+        );
+    }
+}
+
+#[test]
 fn file_io_preserves_counts_and_terminal_queries() {
     let result = run_test(
         r#"

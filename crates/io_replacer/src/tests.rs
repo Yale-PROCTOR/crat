@@ -1374,6 +1374,87 @@ unsafe fn f(words: *const i64) {
 }
 
 #[test]
+fn printf_format_lookup_and_arguments_share_a_word_buffer() {
+    run_test(
+        r#"
+extern "C" { fn lookup(key: usize) -> *const u8; }
+unsafe fn f(words: *const i64) {
+    printf(lookup(*words.offset(1) as usize) as *const i8, *words.offset(2));
+    printf(b"done\n\0" as *const u8 as *const i8);
+    fflush(stdout);
+}"#,
+        &["printf(lookup(", "printf(b\"done", "fflush(stdout)"],
+        &["proctor_libc", "std::io::stdout", "CStr"],
+    );
+}
+
+#[test]
+fn fprintf_keeps_wrapped_words_on_their_native_stream() {
+    run_test(
+        r#"
+extern "C" {
+    fn lookup(key: usize) -> *const i8;
+    fn decode(key: usize) -> usize;
+}
+unsafe fn f(stream: *mut FILE, words: &[usize]) {
+    fprintf(stream, lookup((&words[1..])[0]), decode((&words[2..])[0]));
+    fclose(stream);
+    printf(b"done\n\0" as *const u8 as *const i8);
+}"#,
+        &["fprintf(stream, lookup(", "fclose(stream)", "write!"],
+        &["::proctor_libc::fprintf", "CStr"],
+    );
+}
+
+#[test]
+fn printf_keeps_words_assigned_through_locals_native() {
+    run_test(
+        r#"
+extern "C" { fn resolve(key: usize) -> *const i8; }
+unsafe fn f(words: &[usize], string_arg: bool) -> i32 {
+    let mut fmt = std::ptr::null();
+    fmt = resolve(words[0]);
+    let mut value = words[1];
+    if string_arg { value = resolve(value) as usize; }
+    printf(fmt, value)
+}"#,
+        &["printf(fmt, value)"],
+        &["proctor_libc", "std::io::stdout", "CStr"],
+    );
+}
+
+#[test]
+fn printf_format_lookup_uses_a_block_local_key() {
+    run_test(
+        r#"
+extern "C" { fn lookup(key: usize) -> *const i8; }
+unsafe fn f(words: &[usize]) -> i32 {
+    printf({ let key = words[0]; lookup(key) }, words[1])
+}"#,
+        &["printf({", "lookup(key)"],
+        &["proctor_libc", "std::io::stdout", "CStr"],
+    );
+}
+
+#[test]
+fn printf_format_lookup_keeps_typed_arguments() {
+    run_test(
+        r#"
+extern "C" { fn lookup(key: usize) -> *const i8; }
+unsafe fn f(keys: &[usize], values: &[usize]) {
+    printf(lookup(keys[0]), values[1], keys[2] as i32, 3i64);
+}"#,
+        &[
+            "::proctor_libc::printf",
+            "Argument::ULong",
+            "Argument::Int",
+            "Argument::Long",
+        ],
+        &["printf(lookup("],
+    );
+}
+
+#[test]
 fn test_printf_precision_bounded_array_without_nul() {
     run_test(
         r#"
