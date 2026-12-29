@@ -2098,6 +2098,45 @@ unsafe fn split(p: *mut i32) {
 }
 
 #[test]
+fn released_field_retains_nullable_storage_across_reset() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn free(p: *mut c_void); fn acquire() -> *mut i8; }
+const EMPTY: *mut c_void = 0 as *mut c_void;
+#[repr(C)]
+struct Cache { data: *mut i8 }
+static mut CACHE: Cache = Cache { data: EMPTY as *mut i8 };
+unsafe fn refresh(i: isize) {
+    free(CACHE.data as *mut c_void);
+    CACHE.data = acquire();
+    if !CACHE.data.is_null() { *CACHE.data.offset(i) = 0; }
+}
+"#,
+        &["data: *mut i8", "free(CACHE.data"],
+        &["from_raw_parts_mut", "free((CACHE.data).as_mut_ptr()"],
+    );
+}
+
+#[test]
+fn named_null_pointer_initializes_a_borrowed_slice_without_raw_parts() {
+    run_test(
+        r#"
+const ABSENT: *mut i32 = 0 as *mut i32;
+#[repr(C)]
+pub struct Holder { pub p: *mut i32 }
+pub unsafe fn read(mut buf: [i32; 2], empty: bool) -> i32 {
+    let mut h = Holder { p: ABSENT };
+    if !empty { h.p = buf.as_mut_ptr(); }
+    if ABSENT == h.p { 0 } else { *h.p.offset(1) }
+}
+"#,
+        &["p: &'a mut [i32]", "p: &mut []", ".is_empty()"],
+        &["from_raw_parts", "ABSENT.is_null()"],
+    );
+}
+
+#[test]
 fn field_replaced_through_custom_allocator_keeps_raw_storage() {
     run_test(
         r#"
@@ -2583,6 +2622,22 @@ fn getenv_accepts_cast_byte_string_keys() {
         }
         "#,
         &["env::var_os", r#"b"KEY\0""#, "value.is_empty()"],
+        &["from_raw_parts", "= getenv("],
+    );
+}
+
+#[test]
+fn getenv_keeps_storage_alive_for_cursor_reads() {
+    run_test(
+        r#"
+extern "C" { fn getenv(key: *const i8) -> *mut i8; }
+pub unsafe fn previous(pos: isize) -> i8 {
+    let value: *const i8 = getenv(b"KEY\0" as *const u8 as *const i8);
+    if value.is_null() { return 0; }
+    *value.offset(pos - 1)
+}
+"#,
+        &["env::var_os", "SliceCursor::new(value)", "value.is_empty()"],
         &["from_raw_parts", "= getenv("],
     );
 }
@@ -3547,6 +3602,33 @@ pub unsafe fn collect(n: usize) -> Vec<i8> {
         &["SliceCursorMut", "p.seek((-1)", "[..n]"],
         &["std::slice::from_raw_parts(bytes", "p.offset"],
     );
+}
+
+#[test]
+fn reverse_scan_shares_the_array_with_length_and_address_checks() {
+    let code = r#"
+extern "C" {
+    fn fill(s: *mut i8);
+    fn strlen(s: *const i8) -> usize;
+}
+pub unsafe fn scan() -> i8 {
+    let mut buf = [0i8; 32];
+    fill(buf.as_mut_ptr());
+    let mut p = buf.as_mut_ptr().offset(strlen(buf.as_ptr()) as isize - 1);
+    while *p == 32 && p > buf.as_mut_ptr().offset(2) {
+        p = p.offset(-1);
+    }
+    let len = strlen(buf.as_ptr());
+    if len > 2 && p > buf.as_mut_ptr().offset(1) { *p.offset(-1) } else { 0 }
+}
+"#;
+    run_test(
+        code,
+        &["SliceCursor::with_pos(", "p.seek(", "(p).as_ptr()"],
+        &["p.offset(", "from_raw_parts"],
+    );
+    let conflict = code.replace("let len =", "buf[2] = 0; let len =");
+    run_test(&conflict, &["p.offset("], &["SliceCursor::with_pos("]);
 }
 
 #[test]
@@ -6407,6 +6489,23 @@ pub unsafe fn dup_like(len: usize) -> *mut core::ffi::c_char {
 }
 
 #[test]
+fn realloc_zero_constant_and_null_constructor_use_the_same_owner() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+extern "C" { fn realloc(p: *mut c_void, n: usize) -> *mut i8; }
+const ABSENT: *mut c_void = 0usize as *mut c_void;
+unsafe fn allocate(n: usize) -> *mut i8 {
+    let p = realloc(ABSENT, n);
+    p
+}
+"#,
+        &["Box<[i8]>", "into_boxed_slice()"],
+        &["realloc(ABSENT"],
+    );
+}
+
+#[test]
 fn test_rewriter_keeps_foreign_strdup_tail_raw() {
     run_test(
         r#"
@@ -8264,6 +8363,166 @@ pub unsafe fn clear(p: *mut Storage) {
 "#,
         &["&mut crate::Storage", ".bytes()[0] = 0"],
         &["*mut Storage", "*&*"],
+    );
+}
+
+#[test]
+fn fresh_buffer_wrapper_returns_preserve_ownership_across_growth_and_moves() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, bytes: usize) -> *mut c_void;
+    fn exit(status: i32) -> !;
+    fn free(ptr: *mut c_void);
+    fn strlen(s: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+}
+unsafe fn reserve<T>(size: usize) -> *mut T {
+    let ptr = malloc(size) as *mut T;
+    if ptr.is_null() { exit(1); }
+    ptr
+}
+unsafe fn extend<T>(mut ptr: *mut T, size: usize) -> *mut T {
+    if ptr.is_null() { return reserve::<T>(size); }
+    ptr = realloc(ptr as *mut c_void, size) as *mut T;
+    if size != 0 && ptr.is_null() { exit(1); }
+    return ptr;
+}
+unsafe fn duplicate(s: *const i8) -> *mut i8 {
+    if s.is_null() { return 0 as *mut i8; }
+    if *s == 0 { return strcpy(reserve::<i8>(1), s); }
+    let mut buf = { let tmp = reserve::<i8>(strlen(s) + 1); strcpy(tmp, s) };
+    let n = strlen(buf);
+    buf = extend::<i8>(buf, n + 2);
+    *buf.offset(n as isize) = 33;
+    *buf.offset((n + 1) as isize) = 0;
+    return buf;
+}
+unsafe fn find(s: *const i8) -> *mut i8 {
+    let mut out = 0 as *mut i8;
+    let mut copy = 0 as *mut i8;
+    while !s.is_null() {
+        copy = duplicate(s);
+        if *copy != 0 { out = copy; break; } else { free(copy as *mut c_void); }
+        break;
+    }
+    out
+}
+pub unsafe fn run(s: *const i8) {
+    let owned = find(s);
+    free(owned as *mut c_void);
+}
+"#,
+        &[
+            "-> Option<Box<[i8]>>",
+            "__crat_data.resize(",
+            "out = (copy).take()",
+            "drop((owned).take())",
+        ],
+        &[
+            "reserve::<i8>",
+            "extend::<i8>",
+            "from_raw_parts",
+            "Box::leak",
+        ],
+    );
+}
+
+#[test]
+fn fresh_buffer_keeps_ownership_for_search_addresses_used_only_as_guards() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+    fn strstr(s: *const i8, needle: *const i8) -> *mut i8;
+    fn strchr(s: *const i8, ch: i32) -> *mut i8;
+}
+unsafe fn reserve<T>(size: usize) -> *mut T {
+    let ptr = malloc(size) as *mut T;
+    if ptr.is_null() { std::process::abort(); }
+    ptr
+}
+unsafe fn duplicate(s: *const i8) -> *mut i8 {
+    let p = reserve::<i8>(strlen(s) + 1);
+    strcpy(p, s);
+    p
+}
+pub unsafe fn probe(s: *const i8, needle: *const i8) -> i32 {
+    let p = duplicate(s);
+    let mut found = 0 as *mut i8;
+    found = strstr(p, needle);
+    let end = strchr(p, 0);
+    (!found.is_null() && !end.is_null()) as i32
+}
+"#,
+        &["-> Option<Box<[i8]>>"],
+        &["reserve::<i8>", "from_raw_parts", "Box::leak"],
+    );
+}
+
+#[test]
+fn fresh_buffer_keeps_live_aliases_and_interior_results_raw() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut core::ffi::c_void;
+    fn fallback() -> *mut core::ffi::c_void;
+    fn strlen(s: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+    fn strstr(s: *const i8, needle: *const i8) -> *mut i8;
+}
+unsafe fn reserve<T>(size: usize) -> *mut T {
+    let ptr = malloc(size) as *mut T;
+    if ptr.is_null() { std::process::abort(); }
+    ptr
+}
+pub unsafe fn search(s: *const i8, needle: *const i8) -> *mut i8 {
+    let p = reserve::<i8>(strlen(s) + 1);
+    strcpy(p, s);
+    strstr(p, needle)
+}
+pub unsafe fn saved(s: *const i8, needle: *const i8) -> *mut i8 {
+    let p = reserve::<i8>(strlen(s) + 1);
+    strcpy(p, s);
+    let found = strstr(p, needle);
+    found
+}
+pub unsafe fn retain(s: *const i8) -> *mut i8 {
+    let p = reserve::<i8>(strlen(s) + 1);
+    let q = strcpy(p, s);
+    *p = 0;
+    q
+}
+pub unsafe fn alias(s: *const i8) -> *mut i8 {
+    let p = reserve::<i8>(strlen(s) + 1);
+    let mut q = 0 as *mut i8;
+    q = p;
+    strcpy(p, s);
+    q
+}
+unsafe fn tail(p: *const i8) -> *const i8 { p.offset(1) }
+pub unsafe fn suffix() -> *const i8 {
+    let p = reserve::<i8>(2);
+    *p.add(1) = 0;
+    tail(p)
+}
+unsafe fn reuse<T>(size: usize) -> *mut T {
+    let p = malloc(size) as *mut T;
+    if p.is_null() { return fallback() as *mut T; }
+    p
+}
+pub unsafe fn copy(s: *const i8) -> *mut i8 {
+    let p = reuse::<i8>(strlen(s) + 1);
+    strcpy(p, s);
+    p
+}
+"#,
+        &["strstr(p,", "strcpy(p,", "q = p;", "reuse::<i8>"],
+        &["Option<Box<[i8]>>", ".take()"],
     );
 }
 
@@ -10159,6 +10418,28 @@ fn cleanup_requires_an_exclusive_owner_at_every_call() {
             &["cleanup(mut p: Box<", "(make()).as_mut()"],
         );
     }
+}
+
+#[test]
+fn raw_call_result_keeps_null_when_released_after_a_conditional() {
+    run_test(
+        r#"
+extern "C" {
+    fn acquire() -> *mut i8;
+    fn free(data: *mut core::ffi::c_void);
+    fn strlen(s: *const i8) -> usize;
+}
+unsafe fn owned() -> *mut i8 { acquire() }
+unsafe fn length(fallback: *const i8) -> usize {
+    let copy = if fallback.is_null() { owned() } else { std::ptr::null_mut() };
+    let n = strlen(if fallback.is_null() { copy as *const i8 } else { fallback });
+    free(copy as *mut core::ffi::c_void);
+    n
+}
+"#,
+        &["free(copy as"],
+        &["free((copy).as_ptr()", "from_raw_parts"],
+    );
 }
 
 #[test]
@@ -14895,6 +15176,33 @@ pub unsafe fn before(buf: *const u8, pos: usize, len: usize) -> u8 {
             "(end).offset_by(",
         ],
         &["(end).as_slice()["],
+    );
+}
+
+#[test]
+fn output_calls_keep_a_shared_cursor_live_and_the_stream_mutable() {
+    run_test(
+        r#"
+extern "C" {
+    fn puts(s: *const i8) -> i32;
+    fn fputs(s: *const i8, stream: *mut i32) -> i32;
+    fn fwrite(s: *const i8, size: usize, count: usize, stream: *mut i32) -> usize;
+}
+pub unsafe fn scan(text: *const i8, stream: *mut i32, len: isize) -> i8 {
+    let mut p = text;
+    p = p.offset(len);
+    puts(text);
+    fputs(text, stream);
+    fwrite(text, 1, len as usize, stream);
+    *p.offset(-1)
+}
+"#,
+        &[
+            "let mut p: crate::slice_cursor::SliceCursor<'_, i8>",
+            "p.seek(",
+            "stream: Option<&mut i32>",
+        ],
+        &["p.offset("],
     );
 }
 

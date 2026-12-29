@@ -75,10 +75,21 @@ pub fn libc_call<'tcx>(
                 database,
             );
         }
+        // Output routines read their first buffer and may modify the stream.
+        "fputs" | "fputs_unlocked" | "fwrite" | "fwrite_unlocked" if !args.is_empty() => {
+            conservative_call(
+                destination,
+                &args[1..],
+                local_decls,
+                locals,
+                struct_fields,
+                database,
+            );
+        }
         "strlen" | "strdup" | "strcmp" | "strcasecmp" | "strncmp" | "strncasecmp" | "strcspn"
         | "atoi" | "atol" | "atoll" | "atof" | "printf" | "fprintf" | "fdopen" | "fopen"
         | "regerror" | "regexec" | "regfree" | "getenv" | "realloc" | "free" | "memcmp"
-        | "perror" | "write" | "send" | "vprintf" | "vfprintf" => {}
+        | "perror" | "puts" | "write" | "send" | "vprintf" | "vfprintf" => {}
         _ => {
             conservative_call(
                 destination,

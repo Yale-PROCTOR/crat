@@ -25,14 +25,24 @@ fn literal_block(block: &Block) -> Option<String> {
     byte_literal(expr)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ByteAccess {
+    Read,
+    Write,
+    // A static RefCell can be borrowed if the entire write stays in
+    // one expression. Storing its slice in an outer local would escape.
+    WriteInPlace,
+}
+
 pub fn byte_slice(
     s: &Expr,
     signed: bool,
-    mutable: bool,
+    access: ByteAccess,
     map: &AstToHir,
     tcx: TyCtxt<'_>,
     bytemuck: &mut bool,
 ) -> Option<String> {
+    let mutable = access != ByteAccess::Read;
     // A const-to-mut pointer cast does not change a read-only byte view.
     let s = if !mutable
         && let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(s).kind
@@ -49,7 +59,9 @@ pub fn byte_slice(
         s
     };
     let (slice, ty) = if let Some((array, ty)) = crate::ir::array_of_as_ptr(s, map, tcx) {
-        if expr_has_with_borrow_call(array) || (mutable && expr_is_static_path(array, map, tcx)) {
+        if expr_has_with_borrow_call(array)
+            || (access == ByteAccess::Write && expr_is_static_path(array, map, tcx))
+        {
             return None;
         }
         let code = pprust::expr_to_string(array);

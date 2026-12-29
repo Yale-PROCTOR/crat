@@ -319,7 +319,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             || !method(cursor, "from_raw_parts")
             || utils::hir::local_id(value)? != id
             || utils::hir::local_id(ptr)? != id
-            || utils::hir::eval_to_int(len_hint, self.tcx) != Some(2_000_000)
+            || utils::hir::eval_to_int(len_hint, self.tcx) != Some(super::ASSUMED_RAW_SLICE_LEN)
         {
             return None;
         }

@@ -2184,6 +2184,111 @@ unsafe fn lookup(buf: &mut [i8], start: usize) -> u32 {
 }
 
 #[test]
+fn account_lookup_preserves_conditional_copies_and_shell_fallback() {
+    let code = r#"
+struct User { pw_uid: u32, pw_name: *mut i8, pw_dir: *mut i8, pw_shell: *mut i8 }
+struct Cache { id: u32 }
+static mut CACHE: Cache = Cache { id: 1 };
+extern "C" {
+    fn getpwuid(id: u32) -> *mut User;
+    fn strlen(p: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+    fn allocate(n: usize) -> *mut i8;
+}
+unsafe fn read(needed: bool, dst: *mut i8) {
+    let mut user: *mut User = std::ptr::null_mut();
+    if needed {
+        user = getpwuid(CACHE.id);
+        if !user.is_null() {
+            strcpy(allocate(1usize.wrapping_add(strlen((*user).pw_name))), (*user).pw_name);
+            if !(*user).pw_shell.is_null() && *(*user).pw_shell.offset(0) as i32 != 0 {
+                strcpy(dst, (*user).pw_shell);
+            } else {
+                strcpy(dst, b"/sh\0" as *const u8 as *const i8);
+            }
+        }
+        strcpy(dst, if !user.is_null() {
+            (*user).pw_dir as *const i8
+        } else { b"/\0" as *const u8 as *const i8 });
+    }
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "Option<::nix::unistd::User>",
+            "Uid::from_raw(CACHE.id)",
+            "user.is_none()",
+            ".name.as_bytes().len()",
+            ".shell.as_os_str()",
+            ".is_empty()",
+            "map_or(\"/\".as_bytes()",
+            ".dir.as_os_str()",
+            "strcpy(allocate(",
+        ],
+        &["getpwuid(CACHE", "(*user)", ".offset(0)", "from_ptr("],
+    );
+    assert!(result.nix);
+    for unsupported in [
+        code.replace("offset(0)", "offset(1)"),
+        code.replace("pw_shell.offset", "pw_name.offset"),
+        code.replace(
+            "if !user.is_null() {",
+            "if !user.is_null() { let id = &mut (*user).pw_uid; *id = 42;",
+        ),
+        code.replace(
+            "strcpy(dst, (*user).pw_shell)",
+            "strcpy((*user).pw_shell, dst)",
+        ),
+    ] {
+        let result = run_test(
+            &unsupported,
+            &["getpwuid(CACHE.id)", "user.is_null()"],
+            &["User::from_uid"],
+        );
+        assert!(!result.nix);
+    }
+}
+
+#[test]
+fn account_directory_view_tracks_the_checked_field_and_terminator() {
+    let code = r#"
+struct User { pw_dir: *mut i8, pw_name: *mut i8 }
+extern "C" { fn getpwnam(name: *const i8) -> *mut User; }
+fn copy(dir: &[i8]) {}
+unsafe fn read(name: Option<Box<[i8]>>) {
+    let mut user: Option<&User> = None;
+    user = getpwnam(name.as_deref().unwrap_or(&[]).as_ptr()).as_ref();
+    if user.is_some() {
+        copy(if (*user.unwrap()).pw_dir.is_null() { &[] }
+            else { std::slice::from_raw_parts((*user.unwrap()).pw_dir, 2_000_000) });
+    }
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "User::from_name",
+            ".dir.as_os_str()",
+            ".as_bytes_with_nul()",
+        ],
+        &["getpwnam(name.", "from_raw_parts", "user.unwrap()"],
+    );
+    assert!(result.bytemuck && result.nix);
+    for unsupported in [
+        code.replace("2_000_000", "2"),
+        code.replace("pw_dir.is_null()", "pw_name.is_null()"),
+    ] {
+        let result = run_test(
+            &unsupported,
+            &["getpwnam(name.", "from_raw_parts"],
+            &["User::from_name"],
+        );
+        assert!(!result.nix && !result.bytemuck);
+    }
+}
+
+#[test]
 fn account_directory_bytes_and_password_database_cursor() {
     let code = r#"
 struct User { pw_dir: *mut i8 }
@@ -2224,6 +2329,30 @@ unsafe fn lookup(id: u32, name: Vec<i8>) {
         .replace("    fn endpwent();", "    fn setpwent(); fn endpwent();")
         .replace("    endpwent();", "    setpwent(); endpwent();");
     run_test(&iterating, &["setpwent();\n    endpwent();"], &[]);
+}
+
+#[test]
+fn static_array_writes_keep_the_destination_borrow_in_the_expression() {
+    run_test(
+        r#"
+extern "C" {
+    fn getcwd(buf: *mut i8, n: usize) -> *mut i8;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+}
+static mut BUF: [i8; 512] = [0; 512];
+unsafe fn fill(fallback: &[i8]) {
+    if getcwd(BUF.as_mut_ptr(), 512).is_null() {
+        strcpy(BUF.as_mut_ptr(), fallback.as_ptr());
+    }
+}
+"#,
+        &[
+            "current_dir()",
+            "::proctor_libc::strcpy",
+            "___buf.as_mut_ptr()",
+        ],
+        &["let ___buf =", "getcwd(BUF.", "strcpy(BUF."],
+    );
 }
 
 #[test]
@@ -2932,6 +3061,30 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
         3
     );
     assert_eq!(result.code.matches("flag: Some(0)").count(), 2);
+}
+
+#[test]
+fn getopt_keeps_the_argument_suffix_after_a_separator() {
+    let code = getopt_program(
+        r#"
+extern "C" { fn strrchr(s: *const i8, c: i32) -> *mut i8; }
+fn size(word: &[i8]) -> i32 { word.len() as i32 }
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    while getopt(n, v.as_ptr(), b"f\0" as *const u8 as *const i8) != -1 {}
+    size(std::slice::from_raw_parts(strrchr(v[0], '/' as i32).offset(1), 2_000_000))
+}"#,
+    );
+    run_test(
+        &code,
+        &["::proctor_libc::strrchr(v[0]", ".unwrap()[1..]"],
+        &["from_raw_parts", ".offset(1)"],
+    );
+    for other in [
+        code.replace("2_000_000", "1"),
+        code.replace("offset(1)", "offset(-1)"),
+    ] {
+        run_test(&other, &["from_raw_parts"], &[".unwrap()[1..]"]);
+    }
 }
 
 #[test]

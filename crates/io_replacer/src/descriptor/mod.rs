@@ -301,7 +301,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         utils::ir::bytes::byte_slice(
             s,
             false,
-            false,
+            utils::ir::bytes::ByteAccess::Read,
             &self.ast_to_hir,
             self.tcx,
             &mut self.bytemuck,
@@ -312,7 +312,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         utils::ir::bytes::byte_slice(
             s,
             false,
-            true,
+            utils::ir::bytes::ByteAccess::Write,
             &self.ast_to_hir,
             self.tcx,
             &mut self.bytemuck,

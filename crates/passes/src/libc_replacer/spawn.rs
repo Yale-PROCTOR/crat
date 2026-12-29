@@ -120,7 +120,7 @@ pub(super) fn null_checked_slice(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(
     (!mutable && local_id(source) == Some(id)).then_some((id, bound))
 }
 
-fn checked_view<'a>(
+pub(super) fn checked_view<'a>(
     tcx: TyCtxt<'_>,
     e: &'a hir::Expr<'a>,
 ) -> Option<(&'a hir::Expr<'a>, &'a hir::Expr<'a>, i32, bool)> {

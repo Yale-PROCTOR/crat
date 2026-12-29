@@ -190,14 +190,13 @@ impl<'tcx> TransformVisitor<'tcx> {
 
     pub(super) fn current_directory(&mut self, args: &[P<Expr>]) -> Option<Expr> {
         let [dst, len] = args else { return None };
-        let bytes = self.c_byte_slice_mut(dst)?;
+        let bytes = self.byte_slice(dst, false, utils::ir::bytes::ByteAccess::WriteInPlace)?;
         let len = pprust::expr_to_string(len);
         Some(expr!(
             "{{
                 let ___capacity = ({len}) as usize;
-                let ___buf = {bytes};
-                match ::std::env::current_dir() {{
-                    Ok(path) if path.as_os_str().len() < ___capacity.min(___buf.len()) => {{
+                match (::std::env::current_dir(), {bytes}) {{
+                    (Ok(path), ___buf) if path.as_os_str().len() < ___capacity.min(___buf.len()) => {{
                         let ___name = ::std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
                         ___buf[..___name.len()].copy_from_slice(___name);
                         ___buf[___name.len()] = 0;
@@ -283,28 +282,17 @@ pub(super) fn preceding_exec_error(tcx: TyCtxt<'_>, call: HirId) -> Option<Strin
     Some(ident.to_string())
 }
 
-// The environment value must be captured before the account can be cleared.
-// Only forward a direct overwrite to a later exec in the same block.
-fn directory_env(
+fn account_fallback(
     tcx: TyCtxt<'_>,
     field: HirId,
     account: HirId,
-) -> Option<(HirId, HirId, String, Stmt)> {
-    let call = tcx.hir_parent_iter(field).find_map(|(_, node)| {
-        if let hir::Node::Expr(e) = node
-            && foreign_name(tcx, e)?.as_str() == "setenv"
-        {
-            Some(e)
-        } else {
-            None
-        }
-    })?;
-    let hir::ExprKind::Call(_, [key, value, overwrite]) = call.kind else { return None };
-    let hir::ExprKind::Lit(lit) = overwrite.kind else { return None };
-    if !matches!(lit.node, LitKind::Int(n, _) if n.0 == 1) {
-        return None;
-    }
-    let key = c_literal(key)?;
+) -> Option<(&hir::Expr<'_>, String)> {
+    let value = tcx
+        .hir_parent_iter(field)
+        .find_map(|(_, node)| match node {
+            hir::Node::Expr(e) if matches!(e.kind, hir::ExprKind::If(..)) => Some(e),
+            _ => None,
+        })?;
     let hir::ExprKind::If(cond, yes, Some(no)) = value.kind else { return None };
     let hir::ExprKind::Unary(hir::UnOp::Not, cond) = utils::hir::unwrap_drop_temps(cond).kind
     else {
@@ -313,14 +301,30 @@ fn directory_env(
     let hir::ExprKind::MethodCall(method, owner, [], _) = cond.kind else { return None };
     let hir::ExprKind::Block(yes, _) = yes.kind else { return None };
     let hir::ExprKind::Cast(dir, _) = yes.expr?.kind else { return None };
-    if method.ident.as_str() != "is_none"
+    if !matches!(method.ident.as_str(), "is_none" | "is_null")
         || local_id(owner)? != account
         || !yes.stmts.is_empty()
         || dir.hir_id != field
     {
         return None;
     }
-    let fallback = c_literal(no)?;
+    Some((value, c_literal(no)?))
+}
+
+// The environment value must be captured before the account can be cleared.
+// Only forward a direct overwrite to a later exec in the same block.
+fn directory_env(
+    tcx: TyCtxt<'_>,
+    call: &hir::Expr<'_>,
+    account: HirId,
+    fallback: &str,
+) -> Option<(HirId, HirId, String, Stmt)> {
+    let hir::ExprKind::Call(_, [key, _, overwrite]) = call.kind else { return None };
+    let hir::ExprKind::Lit(lit) = overwrite.kind else { return None };
+    if !matches!(lit.node, LitKind::Int(n, _) if n.0 == 1) {
+        return None;
+    }
+    let key = c_literal(key)?;
     let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call.hir_id) else { return None };
     let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
     let pos = block.stmts.iter().position(|s| s.hir_id == stmt.hir_id)?;
@@ -352,14 +356,35 @@ fn lookup(
     value: &hir::Expr<'_>,
     bytemuck: &mut bool,
 ) -> Option<(&'static str, Expr)> {
-    let hir::ExprKind::MethodCall(method, call, [], _) = value.kind else { return None };
-    if !matches!(method.ident.as_str(), "as_mut" | "as_ref") {
+    let call = match value.kind {
+        hir::ExprKind::MethodCall(method, call, [], _)
+            if matches!(method.ident.as_str(), "as_mut" | "as_ref") =>
+        {
+            call
+        }
+        hir::ExprKind::Call(..) => value,
+        _ => return None,
+    };
+    let hir::ExprKind::Call(_, [arg]) = call.kind else { return None };
+    if !matches!(tcx.typeck(call.hir_id.owner).expr_ty(call).kind(),
+        TyKind::RawPtr(inner, _) if inner.is_adt())
+    {
         return None;
     }
-    let hir::ExprKind::Call(_, [arg]) = call.kind else { return None };
     let (ty, lookup) = match foreign_name(tcx, call)?.as_str() {
         "getpwuid" => {
-            let uid = tcx.hir_name(local_id(arg)?);
+            let uid = match arg.kind {
+                hir::ExprKind::Field(record, _)
+                    if matches!(record.kind, hir::ExprKind::Path(..))
+                        && !arg.span.from_expansion() =>
+                {
+                    tcx.sess.source_map().span_to_snippet(arg.span).ok()?
+                }
+                _ => tcx.hir_name(local_id(arg)?).to_string(),
+            };
+            if tcx.typeck(arg.hir_id.owner).expr_ty(arg) != tcx.types.u32 {
+                return None;
+            }
             (
                 "User",
                 format!("from_uid(::nix::unistd::Uid::from_raw({uid}))"),
@@ -376,13 +401,17 @@ fn lookup(
                 || matches!(ty.kind(), TyKind::Adt(adt, args) if
                     tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()) && args.type_at(0) == tcx.types.i8)
             {
-                let source = match base.kind {
-                    hir::ExprKind::Index(buffer, _, _) if !base.span.from_expansion() => {
-                        local_id(buffer)?;
-                        tcx.sess.source_map().span_to_snippet(base.span).ok()?
-                    }
-                    _ => tcx.hir_name(local_id(base)?).to_string(),
-                };
+                if base.span.from_expansion()
+                    || !matches!(
+                        base.kind,
+                        hir::ExprKind::Path(..)
+                            | hir::ExprKind::Index(..)
+                            | hir::ExprKind::MethodCall(..)
+                    )
+                {
+                    return None;
+                }
+                let source = tcx.sess.source_map().span_to_snippet(base.span).ok()?;
                 *bytemuck = true;
                 return Some((
                     account,
@@ -403,6 +432,76 @@ fn lookup(
         _ => return None,
     };
     Some((ty, expr!("::nix::unistd::{ty}::{lookup}.unwrap_or(None)")))
+}
+
+// Keep the destination and its allocator intact. Lend a temporary C string
+// only to a direct consumer, never to a stored pointer or a write.
+fn account_string_read(tcx: TyCtxt<'_>, source: HirId, bytes: &str) -> Option<(HirId, Expr)> {
+    let call = parent_expr(tcx, source)?;
+    if is_cstr_from_ptr(tcx, call) {
+        if !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..)) {
+            return None;
+        }
+        return Some((
+            call.hir_id,
+            expr!("::std::ffi::CString::new({bytes}).unwrap().as_c_str()"),
+        ));
+    }
+    match (foreign_name(tcx, call)?.as_str(), call.kind) {
+        ("strlen", hir::ExprKind::Call(_, [_])) => Some((call.hir_id, expr!("{bytes}.len()"))),
+        ("strcpy", hir::ExprKind::Call(_, [_, src])) if src.hir_id == source => Some((
+            source,
+            expr!("::std::ffi::CString::new({bytes}).unwrap().as_ptr()"),
+        )),
+        _ => None,
+    }
+}
+
+// nix represents missing account strings as empty. Only collapse a null
+// check paired with a test of byte zero or the pointer pass's shared view.
+fn account_string_guard(
+    tcx: TyCtxt<'_>,
+    check: &hir::Expr<'_>,
+    read: HirId,
+    bytes: &str,
+    bytemuck: &mut bool,
+) -> Option<(HirId, Expr)> {
+    use hir::ExprKind as E;
+    let outer = parent_expr(tcx, check.hir_id)?;
+    let test = parent_expr(tcx, outer.hir_id)?;
+    if let E::Unary(hir::UnOp::Not, _) = outer.kind {
+        let E::Binary(and, first, rest) = test.kind else { return None };
+        let E::Binary(ne, byte, zero) = rest.kind else { return None };
+        let byte = if let E::Cast(e, _) = byte.kind {
+            e
+        } else {
+            byte
+        };
+        let E::Unary(hir::UnOp::Deref, ptr) = byte.kind else { return None };
+        let E::MethodCall(m, source, [index], _) = ptr.kind else { return None };
+        return (and.node == hir::BinOpKind::And
+            && first.hir_id == outer.hir_id
+            && ne.node == hir::BinOpKind::Ne
+            && errno::eval_to_int(zero, tcx) == Some(0)
+            && matches!(m.ident.as_str(), "offset" | "add")
+            && source.hir_id == read
+            && errno::eval_to_int(index, tcx) == Some(0))
+        .then(|| (test.hir_id, expr!("!{bytes}.is_empty()")));
+    }
+    let (ptr, source, 2_000_000, false) = spawn::checked_view(tcx, test)? else { return None };
+    if tcx.parent_hir_id(ptr.hir_id) != check.hir_id
+        || source.hir_id != read
+        || !matches!(parent_expr(tcx, test.hir_id)?.kind, E::Call(..))
+    {
+        return None;
+    }
+    *bytemuck = true;
+    Some((
+        test.hir_id,
+        expr!(
+            "::bytemuck::cast_slice::<u8, i8>(::std::ffi::CString::new({bytes}).unwrap().as_bytes_with_nul())"
+        ),
+    ))
 }
 
 // nix owns the group list. Keep the caller's count-and-retry protocol,
@@ -451,7 +550,7 @@ fn account_groups(tcx: TyCtxt<'_>, user: &str, field: HirId) -> Option<(HirId, E
 }
 
 impl TransformVisitor<'_> {
-    // Replace an optional borrow of libc's shared account record with an
+    // Replace a pointer or borrow of libc's shared account record with an
     // owned lookup result only if every field use can follow that change.
     pub(super) fn account_type(
         &mut self,
@@ -465,29 +564,27 @@ impl TransformVisitor<'_> {
         let mut env = None;
         let mut ty = None;
         let mut bytemuck = false;
-        let mut store = |rhs: &hir::Expr<'_>| {
-            if matches!(rhs.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, p))
-                if p.segments.last()?.ident.as_str() == "None")
-            {
-                return Some(());
-            }
-            let (kind, expr) = lookup(tcx, rhs, &mut bytemuck)?;
-            if ty.replace(kind).is_some_and(|prior| prior != kind) {
-                return None;
-            }
-            replacements.push((rhs.hir_id, expr));
-            Some(())
-        };
+        let raw = tcx.typeck(account.owner).node_type(account).is_raw_ptr();
+        let mut stores = vec![stmt.init?];
         let mut fields = Vec::new();
-        store(stmt.init?)?;
         for &id in uses {
             let parent = parent_expr(tcx, id)?;
             match parent.kind {
-                hir::ExprKind::Assign(dst, src, _) if dst.hir_id == id => store(src)?,
+                hir::ExprKind::Assign(dst, src, _) if dst.hir_id == id => stores.push(src),
+                hir::ExprKind::MethodCall(m, _, [], _) if raw && m.ident.as_str() == "is_null" => {
+                    replacements.push((parent.hir_id, expr!("{name}.is_none()")));
+                }
                 hir::ExprKind::MethodCall(m, _, [], _)
                     if matches!(m.ident.as_str(), "is_none" | "is_some") => {}
-                hir::ExprKind::MethodCall(m, _, [], _) if m.ident.as_str() == "as_deref" => {
-                    let unwrap = parent_expr(tcx, parent.hir_id)?;
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) if raw => {
+                    fields.push(parent_expr(tcx, parent.hir_id)?);
+                }
+                hir::ExprKind::MethodCall(m, _, [], _) if !raw => {
+                    let unwrap = if m.ident.as_str() == "as_deref" {
+                        parent_expr(tcx, parent.hir_id)?
+                    } else {
+                        parent
+                    };
                     let deref = parent_expr(tcx, unwrap.hir_id)?;
                     if !matches!(unwrap.kind, hir::ExprKind::MethodCall(method, _, [], _) if method.ident.as_str() == "unwrap")
                         || !matches!(deref.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
@@ -499,33 +596,89 @@ impl TransformVisitor<'_> {
                 _ => return None,
             }
         }
+        for rhs in stores {
+            if raw && is_null_pointer(tcx, rhs) {
+                replacements.push((rhs.hir_id, expr!("None")));
+                continue;
+            }
+            if matches!(rhs.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, p))
+                if matches!(p.res, Res::Def(DefKind::Ctor(..), def)
+                    if tcx.is_lang_item(tcx.parent(def), hir::LangItem::OptionNone)))
+            {
+                continue;
+            }
+            let (kind, expr) = lookup(tcx, rhs, &mut bytemuck)?;
+            if ty.replace(kind).is_some_and(|prior| prior != kind) {
+                return None;
+            }
+            replacements.push((rhs.hir_id, expr));
+        }
         let ty = ty?;
-        for field in fields {
+        let base = format!("{name}.as_ref().unwrap()");
+        let mut fields = fields.into_iter();
+        while let Some(field) = fields.next() {
             let hir::ExprKind::Field(_, key) = field.kind else { return None };
-            let base = format!("{name}.as_ref().unwrap()");
+            if utils::hir::is_lhs(field, tcx)
+                || matches!(
+                    parent_expr(tcx, field.hir_id).map(|e| e.kind),
+                    Some(hir::ExprKind::AddrOf(..))
+                )
+            {
+                return None;
+            }
             let id = field.hir_id;
             match (ty, key.as_str()) {
                 ("User", "pw_uid") => replacements.push((id, expr!("{base}.uid.as_raw()"))),
                 ("User", "pw_gid") | ("Group", "gr_gid") => {
                     replacements.push((id, expr!("{base}.gid.as_raw()")))
                 }
-                ("User", "pw_name" | "pw_dir") if is_cstr_from_ptr(tcx, parent_expr(tcx, id)?) => {
-                    let call = parent_expr(tcx, id)?;
-                    if !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..)) {
-                        return None;
-                    }
-                    let bytes = if key.as_str() == "pw_dir" {
-                        format!("::std::os::unix::ffi::OsStrExt::as_bytes({base}.dir.as_os_str())")
-                    } else {
-                        format!("{base}.name.as_bytes()")
+                ("User", "pw_name" | "pw_dir" | "pw_shell") => {
+                    use hir::ExprKind as E;
+                    let member = key.as_str().strip_prefix("pw_")?;
+                    let bytes = |base: &str| match member {
+                        "name" => format!("{base}.name.as_bytes()"),
+                        _ => format!(
+                            "::std::os::unix::ffi::OsStrExt::as_bytes({base}.{member}.as_os_str())"
+                        ),
                     };
-                    replacements.push((
-                        call.hir_id,
-                        expr!("::std::ffi::CString::new({bytes}).unwrap().as_c_str()"),
-                    ));
+                    let parent = parent_expr(tcx, id)?;
+                    if member == "name"
+                        && let Some(groups) = account_groups(tcx, &base, id)
+                    {
+                        replacements.push(groups);
+                    } else if matches!(parent.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+                    {
+                        let read = fields.next()?;
+                        if !matches!(read.kind, E::Field(_, k) if k.name == key.name) {
+                            return None;
+                        }
+                        replacements.push(account_string_guard(
+                            tcx,
+                            parent,
+                            read.hir_id,
+                            &bytes(&base),
+                            &mut bytemuck,
+                        )?);
+                    } else if matches!(parent.kind, E::Cast(..)) {
+                        let (source, fallback) = account_fallback(tcx, id, account)?;
+                        let call = parent_expr(tcx, source.hir_id)?;
+                        if member == "dir"
+                            && env.is_none()
+                            && matches!(call.kind, E::Call(_, [_, arg, _]) if arg.hir_id == source.hir_id)
+                            && foreign_name(tcx, call)?.as_str() == "setenv"
+                        {
+                            env = Some(directory_env(tcx, call, account, &fallback)?);
+                            continue;
+                        }
+                        let value = format!(
+                            "{name}.as_ref().map_or({fallback:?}.as_bytes(), |entry| {})",
+                            bytes("entry")
+                        );
+                        replacements.push(account_string_read(tcx, source.hir_id, &value)?);
+                    } else {
+                        replacements.push(account_string_read(tcx, id, &bytes(&base))?);
+                    }
                 }
-                ("User", "pw_name") => replacements.push(account_groups(tcx, &base, id)?),
-                ("User", "pw_dir") if env.is_none() => env = Some(directory_env(tcx, id, account)?),
                 _ => return None,
             }
         }

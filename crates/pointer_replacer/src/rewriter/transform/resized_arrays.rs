@@ -314,12 +314,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         for (&place, array) in &collector.arrays {
             if let Place::Local(id) = place
                 && row_element(tcx.typeck(id.owner).node_type(id)).is_none()
-                && self.effective_ptr_kind(id) == Some(PtrKind::Raw(true))
-                && self.local_array_cursor(id, array).is_some()
+                && let Some(PtrKind::Raw(write)) = self.effective_ptr_kind(id)
+                && let Some(comparisons) = self.local_array_cursor(id, array, write)
             {
+                self.resized_arrays.borrowed_addresses.extend(comparisons);
                 self.set_ownership_binding(
                     id,
-                    PtrKind::SliceCursor(true),
+                    PtrKind::SliceCursor(write),
                     DecisionReason::ArrayNeedsCursor,
                 );
             }
@@ -1039,7 +1040,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         lhs: &Expr,
         rhs: &Expr,
     ) -> Option<Expr> {
-        if is_null_like_ptr_arg(rhs) {
+        if self.null_argument(rhs) {
             return Some(if kind.is_optional() {
                 utils::expr!("None")
             } else {
@@ -1175,9 +1176,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
     // A local walking back and forth over an owned buffer can look like
     // a second owner. Borrow from its only source until the last cursor use.
-    fn local_array_cursor(&self, id: HirId, array: &Array<'tcx>) -> Option<()> {
+    fn local_array_cursor(
+        &self,
+        id: HirId,
+        array: &Array<'tcx>,
+        write: bool,
+    ) -> Option<Vec<HirId>> {
         let tcx = self.tcx;
-        if !matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_)) || !array.resizes.is_empty() {
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
+        if !array.resizes.is_empty() {
             return None;
         }
         let mut base = None;
@@ -1198,7 +1205,27 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         let base = base?;
+        // A read-only reverse scan may start at an interior element and
+        // compare its position to other offsets in the same fixed array.
+        let offset_owner = |e: &hir::Expr<'_>| {
+            let hir::ExprKind::MethodCall(step, ptr, [_], _) = e.kind else { return None };
+            let hir::ExprKind::MethodCall(method, recv, [], _) = ptr.kind else { return None };
+            (matches!(step.ident.as_str(), "offset" | "add")
+                && method.ident.as_str() == "as_mut_ptr"
+                && tcx.typeck(id.owner).expr_ty(recv).is_array())
+            .then_some(hir_unwrapped_local_id(recv)?)
+        };
         let owner = match base.kind {
+            _ if !write => {
+                let owner = offset_owner(base)?;
+                if local.init?.hir_id != base.hir_id
+                    || byte_slice_arrays::captured(tcx, id)
+                    || byte_slice_arrays::captured(tcx, owner)
+                {
+                    return None;
+                }
+                owner
+            }
             hir::ExprKind::Path(_) => {
                 let owner = hir_unwrapped_local_id(base)?;
                 if !matches!(
@@ -1222,26 +1249,40 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             _ => return None,
         };
+        let direct_access = |e| match self.expr_ctx(e) {
+            ExprCtx::Rvalue => true,
+            ExprCtx::Lvalue => write,
+            _ => false,
+        };
+        let mut comparisons = vec![];
         let mut end = base.span.hi();
         for &use_id in &array.uses {
             let expr = parent_expr(tcx, use_id)?;
             match expr.kind {
                 hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == use_id => {}
-                hir::ExprKind::Unary(hir::UnOp::Deref, _)
-                    if matches!(self.expr_ctx(expr), ExprCtx::Lvalue | ExprCtx::Rvalue) => {}
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) if direct_access(expr) => {}
+                hir::ExprKind::Binary(op, a, b) if !write && op.node.is_comparison() => {
+                    let other = if a.hir_id == use_id { b } else { a };
+                    if offset_owner(other)? != owner {
+                        return None;
+                    }
+                    comparisons.push(expr.hir_id);
+                }
                 hir::ExprKind::MethodCall(..)
                     if array.initializers.iter().any(|e| e.hir_id == expr.hir_id) => {}
                 hir::ExprKind::MethodCall(method, _, [n], _)
-                    if method.ident.as_str() == "offset"
-                        && matches!(
-                            parent_expr(tcx, expr.hir_id)?.kind,
-                            hir::ExprKind::Unary(hir::UnOp::Deref, _)
-                        ) =>
+                    if method.ident.as_str() == "offset" =>
                 {
+                    let access = parent_expr(tcx, expr.hir_id)?;
+                    if !matches!(access.kind, hir::ExprKind::Unary(hir::UnOp::Deref, _))
+                        || (!write && !direct_access(access))
+                    {
+                        return None;
+                    }
                     backward |= hir_expr_is_syntactically_negative(tcx, n);
                 }
                 hir::ExprKind::Cast(..) | hir::ExprKind::Call(..)
-                    if self.array_use(use_id, None) => {}
+                    if write && self.array_use(use_id, None) => {}
                 _ => return None,
             }
             end = end.max(expr.span.hi());
@@ -1250,6 +1291,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 if let hir::Node::Expr(loop_expr) = node
                     && matches!(loop_expr.kind, hir::ExprKind::Loop(..))
                 {
+                    if !write && loop_expr.span.contains(local.span) {
+                        break;
+                    }
                     end = end.max(loop_expr.span.hi());
                 }
             }
@@ -1257,13 +1301,27 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if !backward {
             return None;
         }
-        path_uses(tcx, Res::Local(owner))
-            .iter()
-            .all(|&use_id| {
-                let span = tcx.hir_span(use_id);
-                span.lo() <= base.span.lo() || span.lo() >= end
-            })
-            .then_some(())
+        for use_id in path_uses(tcx, Res::Local(owner)) {
+            let pos = tcx.hir_span(use_id).lo();
+            if pos <= base.span.lo() || pos >= end {
+                continue;
+            }
+            if write {
+                return None;
+            }
+            let ptr = parent_expr(tcx, use_id)?;
+            let hir::ExprKind::MethodCall(m, _, [], _) = ptr.kind else { return None };
+            let usage = parent_expr(tcx, ptr.hir_id)?;
+            match m.ident.as_str() {
+                "as_mut_ptr" if comparisons.contains(&parent_expr(tcx, usage.hir_id)?.hir_id) => {}
+                "as_ptr"
+                    if ["strlen", "strcmp", "strncmp", "memcmp"]
+                        .into_iter()
+                        .any(|name| hir_call_matches_foreign_name(tcx, usage, name)) => {}
+                _ => return None,
+            }
+        }
+        Some(comparisons)
     }
 
     pub(super) fn boxed_slice_view(

@@ -193,8 +193,8 @@ impl MutVisitor for TransformVisitor<'_> {
                 local.kind = LocalKind::Init(P(init));
                 return;
             }
-            if let TyKind::Adt(adt, _) = ty.kind()
-                && utils::ir::is_option(adt.did(), self.tcx)
+            if (matches!(ty.kind(), TyKind::Adt(adt, _) if utils::ir::is_option(adt.did(), self.tcx))
+                || matches!(ty.kind(), TyKind::RawPtr(inner, _) if inner.is_adt()))
                 && let Some(uses) = self.uses.locals.remove(&binding)
                 && let Some(name) = self.account_type(stmt, &uses)
             {
@@ -299,6 +299,10 @@ impl MutVisitor for TransformVisitor<'_> {
         }
         if let Some(cursor) = self.memchr_cursor(expr) {
             *expr = cursor;
+            return;
+        }
+        if let Some(suffix) = self.string_search_suffix(expr) {
+            *expr = suffix;
             return;
         }
         if let Some(presence) = self.environment_presence(expr) {
@@ -654,6 +658,9 @@ impl MutVisitor for TransformVisitor<'_> {
 }
 
 use utils::hir::{foreign_name, local_id, parent_expr};
+
+const ASSUMED_RAW_SLICE_LEN: i32 = 2_000_000;
+
 fn is_cstr_from_ptr(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
     let hir::ExprKind::Call(func, [_]) = call.kind else { return false };
     let ty = tcx.typeck(call.hir_id.owner);

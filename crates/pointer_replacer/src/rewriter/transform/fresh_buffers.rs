@@ -2,9 +2,12 @@
 //! An owner can be read, released, returned or transferred into a record.
 //! Reject a whole chain if any producer or consumer cannot use that representation.
 use hir::ExprKind as E;
+use rustc_middle::mir::{Location, Operand, Rvalue, StatementKind};
+use rustc_mir_dataflow::Analysis as _;
 use utils::ir::callbacks::option_arg;
 
 use super::*;
+use crate::analyses::liveness::MaybeLiveLocals;
 
 #[derive(Default)]
 pub(super) struct FreshBuffers {
@@ -14,6 +17,9 @@ pub(super) struct FreshBuffers {
     pub(super) callback_args: FxHashSet<HirId>,
     pub(super) callback_calls: FxHashSet<HirId>,
     pub(super) reborrows: FxHashMap<HirId, Symbol>,
+    pub(super) allocations: FxHashSet<HirId>,
+    pub(super) copies: FxHashSet<HirId>,
+    pub(super) outputs: FxHashSet<LocalDefId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -38,9 +44,25 @@ struct Flow {
     markers: FxHashMap<HirId, (StructFieldSlot, HirId, usize)>,
     cleanups: Vec<(StructFieldSlot, HirId)>,
     reborrows: Vec<(HirId, HirId)>,
+    allocators: FxHashSet<LocalDefId>,
+    growers: FxHashSet<LocalDefId>,
+    allocations: FxHashMap<HirId, Slot>,
+    copies: FxHashMap<HirId, Slot>,
+    resizes: Vec<(HirId, HirId)>,
+    moves: FxHashMap<LocalDefId, FxHashSet<(HirId, rustc_span::Span)>>,
 }
 
 impl Flow {
+    fn can_move(&mut self, tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> bool {
+        let Some(id) = hir_unwrapped_local_id(value) else { return false };
+        byte_pointer(tcx.typeck(id.owner).node_type(id))
+            && self
+                .moves
+                .entry(id.owner.def_id)
+                .or_insert_with(|| buffer_moves(tcx, id.owner.def_id))
+                .contains(&(id, value.span))
+    }
+
     fn source(&mut self, tcx: TyCtxt<'_>, dst: Slot, value: &hir::Expr<'_>) {
         if hir_is_null_like_ptr_arg(tcx, value) {
             return;
@@ -50,7 +72,29 @@ impl Flow {
             self.source(tcx, dst, right);
             return;
         }
+        if let E::Block(block, _) = value.kind
+            && let Some(tail) = block.expr
+        {
+            self.source(tcx, dst, tail);
+            return;
+        }
+        let direct = !hir_expr_starts_with_cast(value);
         let value = hir_unwrap_casts(value);
+        if let E::Call(_, [target, _]) = value.kind
+            && hir_call_matches_foreign_name(tcx, value, "strcpy")
+            && (matches!(hir_unwrap_casts(target).kind, E::Call(..)) || self.can_move(tcx, target))
+        {
+            self.copies.insert(value.hir_id, dst);
+            self.source(tcx, dst, target);
+            return;
+        }
+        if let Some(callee) = hir_called_local_fn(tcx, value)
+            && self.allocators.contains(&callee)
+        {
+            self.allocations.insert(value.hir_id, dst);
+            self.allocated.insert(dst);
+            return;
+        }
         if hir_is_supported_boxed_slice_allocator_root(tcx, value)
             && hir_called_local_fn(tcx, value).is_none()
         {
@@ -58,7 +102,7 @@ impl Flow {
             return;
         }
         let src = if let Some(local) = hir_unwrapped_local_id(value)
-            && !matches!(dst, Slot::Local(_))
+            && (!matches!(dst, Slot::Local(_)) || direct && self.can_move(tcx, value))
         {
             self.transfers.insert(value.hir_id);
             Slot::Local(local)
@@ -87,6 +131,11 @@ impl Flow {
         sigs: &SigDecisions,
     ) -> FxHashSet<LocalDefId> {
         let mut scopes = FxHashSet::default();
+        for (&call, slot) in &self.allocations {
+            if owners.contains(slot) {
+                scopes.insert(call.owner.def_id);
+            }
+        }
         for &slot in owners {
             if let Slot::Output(did) = slot
                 && !sigs.data[&did]
@@ -159,6 +208,144 @@ pub(super) fn alternatives<'a>(
 
 fn byte_pointer(ty: ty::Ty<'_>) -> bool {
     matches!(ty.kind(), ty::RawPtr(t, _) if matches!(t.kind(), ty::Int(ty::IntTy::I8)))
+}
+
+// The raw bridge only needs to know where the length comes from. Replacing
+// a call also requires proving the wrapper does nothing else on success.
+fn checked_allocator(
+    tcx: TyCtxt<'_>,
+    did: LocalDefId,
+    allocators: &FxHashSet<LocalDefId>,
+    resize: bool,
+) -> Option<()> {
+    let body = tcx.hir_body_owned_by(did);
+    let E::Block(block, _) = body.value.kind else { return None };
+    let size = callee_input_param_binding(tcx, did, usize::from(resize))?;
+    if body.params.len() != 1 + usize::from(resize) || !tcx.typeck(did).node_type(size).is_usize() {
+        return None;
+    }
+    let mut stmts = block.stmts;
+    let tail = last_fn_expr(tcx, did)?;
+    let ret = if let E::Ret(Some(v)) = tail.kind {
+        v
+    } else {
+        tail
+    };
+    if block.expr.is_none() {
+        stmts = stmts.split_last()?.1;
+    }
+    let E::Path(_) = ret.kind else { return None };
+    let ptr = hir_unwrapped_local_id(ret)?;
+    let tests_null = |e: &hir::Expr<'_>| {
+        matches!(utils::hir::unwrap_drop_temps(e).kind,
+        E::MethodCall(m, p, [], _) if m.ident.as_str() == "is_null" && hir_unwrapped_local_id(p) == Some(ptr))
+    };
+    let mut returns = return_values(tcx, did)?;
+    returns.pop()?;
+    if resize
+        && let [first, ..] = stmts
+        && let hir::StmtKind::Expr(test) = first.kind
+        && let E::If(cond, branch, None) = test.kind
+    {
+        let E::Block(branch, _) = branch.kind else { return None };
+        let [stmt] = branch.stmts else { return None };
+        let hir::StmtKind::Semi(e) = stmt.kind else { return None };
+        let E::Ret(Some(call)) = e.kind else { return None };
+        let E::Call(_, [bytes]) = call.kind else { return None };
+        if !tests_null(cond)
+            || returns.pop()?.hir_id != call.hir_id
+            || !allocators.contains(&hir_called_local_fn(tcx, call)?)
+            || !matches!(bytes.kind, E::Path(_))
+            || hir_unwrapped_local_id(bytes) != Some(size)
+        {
+            return None;
+        }
+        stmts = &stmts[1..];
+    }
+    if !returns.is_empty() {
+        return None;
+    }
+    let [alloc, check] = stmts else { return None };
+    let call = match alloc.kind {
+        hir::StmtKind::Let(binding) if !resize && binding.pat.hir_id == ptr => binding.init?,
+        hir::StmtKind::Semi(e) if resize && callee_input_param_binding(tcx, did, 0)? == ptr => {
+            let E::Assign(lhs, rhs, _) = e.kind else { return None };
+            if hir_unwrapped_local_id(lhs)? != ptr {
+                return None;
+            }
+            rhs
+        }
+        _ => return None,
+    };
+    let E::Call(_, args) = hir_unwrap_casts(call).kind else { return None };
+    let bytes = args.last()?;
+    if !hir_call_matches_foreign_name(tcx, call, if resize { "realloc" } else { "malloc" })
+        || !matches!(bytes.kind, E::Path(_))
+        || hir_unwrapped_local_id(bytes)? != size
+    {
+        return None;
+    }
+    let hir::StmtKind::Expr(check) = check.kind else { return None };
+    let E::If(cond, failure, None) = check.kind else { return None };
+    let cond = utils::hir::unwrap_drop_temps(cond);
+    let cond = if resize
+        && let E::Binary(op, gate, test) = cond.kind
+        && op.node == BinOpKind::And
+    {
+        let E::Binary(op, bytes, zero) = gate.kind else { return None };
+        if op.node != BinOpKind::Ne
+            || hir_unwrapped_local_id(bytes)? != size
+            || !hir_is_null_like_ptr_arg(tcx, zero)
+        {
+            return None;
+        }
+        test
+    } else {
+        cond
+    };
+    let E::Block(failure, _) = failure.kind else { return None };
+    let exit = failure.expr.or_else(|| match failure.stmts.last()?.kind {
+        hir::StmtKind::Semi(e) => Some(e),
+        _ => None,
+    })?;
+    (tests_null(cond) && tcx.typeck(did).expr_ty(exit).is_never()).then_some(())
+}
+
+// A C pointer copy can move an owner only if the source is dead afterwards,
+// including paths around a loop. MIR often copies into a temporary first.
+fn buffer_moves(tcx: TyCtxt<'_>, did: LocalDefId) -> FxHashSet<(HirId, rustc_span::Span)> {
+    let body = tcx.mir_drops_elaborated_and_const_checked(did).borrow();
+    let bindings: FxHashMap<_, _> = utils::ir::map_thir_to_mir(did, false, tcx)
+        .binding_to_local
+        .into_iter()
+        .map(|(id, local)| (local, id))
+        .collect();
+    let mut live = MaybeLiveLocals
+        .iterate_to_fixpoint(tcx, &body, None)
+        .into_results_cursor(&body);
+    let mut moves = FxHashSet::default();
+    let mut aliases = FxHashSet::default();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        for (statement_index, stmt) in data.statements.iter().enumerate() {
+            if let StatementKind::Assign(box (_, Rvalue::Use(Operand::Copy(rhs)))) = &stmt.kind
+                && let Some(src) = rhs.as_local()
+                && let Some(&id) = bindings.get(&src)
+            {
+                live.seek_before_primary_effect(Location {
+                    block,
+                    statement_index,
+                });
+                let site = (id, stmt.source_info.span);
+                if live.get().contains(src) {
+                    aliases.insert(site);
+                } else {
+                    moves.insert(site);
+                }
+            }
+        }
+    }
+    moves.retain(|pair| !aliases.contains(pair));
+    moves
 }
 
 #[derive(Default)]
@@ -274,25 +461,76 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let tcx = self.tcx;
         let Some(expr) = parent_expr(tcx, path) else { return false };
         match expr.kind {
+            E::Unary(hir::UnOp::Deref, _) if writable => {
+                tcx.typeck(path.owner).expr_ty(expr) == tcx.types.i8
+                    && !matches!(
+                        parent_expr(tcx, expr.hir_id).map(|e| e.kind),
+                        Some(E::AddrOf(..))
+                    )
+            }
+            E::MethodCall(m, base, [_], _)
+                if writable
+                    && base.hir_id == path
+                    && byte_pointer(tcx.typeck(path.owner).expr_ty(expr))
+                    && matches!(m.ident.as_str(), "offset" | "add") =>
+            {
+                self.buffer_read(raw_argument(tcx, expr.hir_id), writable)
+            }
             E::Call(_, args) => {
                 let Some(index) = args.iter().position(|a| a.hir_id == path) else { return false };
                 if let Some(callee) = hir_called_local_fn(tcx, expr) {
-                    return self
+                    // A slice parameter may lend its storage to a returned raw pointer.
+                    if self
+                        .lifetime_plans
+                        .functions
+                        .get(&callee)
+                        .is_some_and(|plan| {
+                            matches!(plan.input_lifetimes.get(index), Some(Some(_)))
+                        })
+                    {
+                        return false;
+                    }
+                    let input = self
                         .sig_decs
                         .data
                         .get(&callee)
                         .and_then(|s| s.input_decs.get(index))
-                        == Some(&Some(PtrKind::Slice(false)));
+                        .copied()
+                        .flatten();
+                    return matches!(input, Some(PtrKind::Slice(m) | PtrKind::SliceCursor(m)) if !m || writable);
                 }
                 let Some(name) = hir_call_name(expr) else { return false };
                 if !hir_call_matches_foreign_name(tcx, expr, name.as_str()) {
                     return false;
                 }
                 match name.as_str() {
-                    "strcmp" | "strncmp" | "strlen" | "printf" | "fprintf" | "strstr" => true,
+                    "strcmp" | "strncmp" | "strlen" | "printf" | "fprintf" | "getpwnam" => true,
+                    "strchr" | "strstr" => {
+                        // Only the haystack can be borrowed by the result. A saved
+                        // address used for null tests or distances cannot escape.
+                        index != 0
+                            || match tcx.parent_hir_node(expr.hir_id) {
+                                hir::Node::Stmt(_) => true,
+                                hir::Node::LetStmt(binding) => {
+                                    self.search_result_address(binding.pat.hir_id)
+                                }
+                                hir::Node::Expr(parent) => match parent.kind {
+                                    E::Assign(lhs, _, _) => hir_unwrapped_local_id(lhs)
+                                        .is_some_and(|id| self.search_result_address(id)),
+                                    _ => null_test(tcx, parent, expr.hir_id),
+                                },
+                                _ => false,
+                            }
+                    }
+                    "memcpy" | "strncpy" | "strcpy" | "strcat" => {
+                        index == 1
+                            || (writable
+                                && index == 0
+                                && matches!(tcx.parent_hir_node(expr.hir_id), hir::Node::Stmt(_)))
+                    }
                     "sscanf" => index < 2 || writable,
-                    "strcpy" | "strcat" | "sprintf" => index > 0 || writable,
-                    "free" => writable,
+                    "sprintf" => index > 0 || writable,
+                    "free" => writable && hir_unwrapped_local_id(&args[index]).is_some(),
                     _ => false,
                 }
             }
@@ -307,6 +545,25 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     ) -> Option<Flow> {
         let tcx = self.tcx;
         let mut flow = Flow::default();
+        for (&did, info) in &self.alloc_wrappers {
+            if matches!(info, AllocWrapperInfo::Bytes { bytes_param: 0 })
+                && checked_allocator(tcx, did, &flow.allocators, false).is_some()
+            {
+                flow.allocators.insert(did);
+            }
+        }
+        for (&did, info) in &self.alloc_wrappers {
+            if matches!(
+                info,
+                AllocWrapperInfo::Realloc {
+                    ptr_param: 0,
+                    bytes_param: 1
+                }
+            ) && checked_allocator(tcx, did, &flow.allocators, true).is_some()
+            {
+                flow.growers.insert(did);
+            }
+        }
         for &did in &program.functions {
             let sig = &self.sig_decs.data[&did];
             if sig.signature_locked || is_c_exposed_fn(tcx, did, exposed) {
@@ -319,7 +576,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     .iter()
                     .zip(&sig.input_decs)
                     .any(|(&input, &kind)| {
-                        byte_pointer(input) && kind == Some(PtrKind::Slice(false))
+                        byte_pointer(input)
+                            && matches!(
+                                kind,
+                                Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false))
+                            )
                     })
                 && let Some(values) = return_values(tcx, did)
             {
@@ -346,7 +607,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
             }
         }
-        if flow.getters.is_empty() {
+        if flow.getters.is_empty() && flow.allocators.is_empty() {
             return None;
         }
 
@@ -365,6 +626,16 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 && flow.locals.contains(&id)
             {
                 flow.transfers.insert(lhs.hir_id);
+                if let Some(did) = hir_called_local_fn(tcx, rhs)
+                    && flow.growers.contains(&did)
+                    && let E::Call(_, [ptr, size]) = hir_unwrap_casts(rhs).kind
+                    && hir_unwrapped_local_id(ptr) == Some(id)
+                    && !hir_is_null_like_ptr_arg(tcx, size)
+                {
+                    flow.transfers.insert(hir_unwrap_casts(ptr).hir_id);
+                    flow.resizes.push((id, tcx.parent_hir_id(lhs.hir_id)));
+                    continue;
+                }
                 flow.source(tcx, Slot::Local(id), rhs);
             }
         }
@@ -516,11 +787,30 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if scopes.is_empty() {
             return;
         }
+        let active = |id: HirId, slot| scopes.contains(&id.owner.def_id) && owners.contains(&slot);
+        for (call, slot) in flow.allocations {
+            if active(call, slot) {
+                self.fresh_buffers.allocations.insert(call);
+            }
+        }
+        for (call, slot) in flow.copies {
+            if active(call, slot) {
+                self.fresh_buffers.copies.insert(call);
+            }
+        }
+        for (id, assignment) in flow.resizes {
+            if active(id, Slot::Local(id)) {
+                self.resized_arrays
+                    .assignments
+                    .insert(assignment, PtrKind::OptBoxedSlice);
+            }
+        }
         for &slot in &owners {
             if let Slot::Output(did) = slot
                 && scopes.contains(&did)
             {
                 let sig = self.sig_decs.data.get_mut(&did).unwrap();
+                self.fresh_buffers.outputs.insert(did);
                 let before = sig.output_dec;
                 sig.set_output_dec(Some(PtrKind::OptBoxedSlice));
                 self.diagnostics.record(
@@ -599,6 +889,23 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.mutable_cleanup_receiver(receiver);
             }
         }
+    }
+
+    pub(super) fn owned_copy(&self, expr: &mut Expr, call: &hir::Expr<'tcx>) {
+        let ExprKind::Call(_, args) = &mut expr.kind else { unreachable!() };
+        let E::Call(_, [dst, _]) = call.kind else { unreachable!() };
+        self.transform_rhs(&mut args[0], dst, PtrKind::OptBoxedSlice);
+        let owner = pprust::expr_to_string(&args[0]);
+        let mut names = hir_local_ids_in_expr(call)
+            .into_iter()
+            .map(|id| self.tcx.hir_name(id).to_string())
+            .collect();
+        let name = super::super::epoch_split::fresh_name("__crat_buffer", &mut names);
+        *args[0] = utils::expr!("({name}).as_deref_mut().unwrap().as_mut_ptr()");
+        *expr = utils::expr!(
+            "{{ let mut {name} = {owner}; {}; {name} }}",
+            pprust::expr_to_string(expr)
+        );
     }
 }
 

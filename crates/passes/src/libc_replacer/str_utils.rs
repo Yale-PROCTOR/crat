@@ -5,6 +5,7 @@ use rustc_ast::{
 use rustc_ast_pretty::pprust;
 use rustc_hir::{self as hir};
 use rustc_middle::ty;
+use utils::ir::bytes::ByteAccess;
 
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn environment_presence(&mut self, expr: &Expr) -> Option<Expr> {
@@ -65,15 +66,15 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 
     pub(super) fn c_byte_slice(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, false, false)
+        self.byte_slice(s, false, ByteAccess::Read)
     }
 
     pub(super) fn c_char_slice(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, true, false)
+        self.byte_slice(s, true, ByteAccess::Read)
     }
 
     pub(super) fn c_byte_slice_mut(&mut self, s: &Expr) -> Option<String> {
-        self.byte_slice(s, false, true)
+        self.byte_slice(s, false, ByteAccess::Write)
     }
 
     // A pointer conditional can instead select a view, preserving which
@@ -93,7 +94,11 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             if mutable && method.seg.ident.as_str() != "as_mut_ptr" {
                 return None;
             }
-            let view = self.byte_slice(arg, false, mutable)?;
+            let view = if mutable {
+                self.c_byte_slice_mut(arg)?
+            } else {
+                self.c_byte_slice(arg)?
+            };
             let borrow = if mutable { "&mut" } else { "&" };
             Some(format!("{borrow} ({view})[..]"))
         };
@@ -105,8 +110,13 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    fn byte_slice(&mut self, s: &Expr, signed: bool, mutable: bool) -> Option<String> {
-        if !mutable
+    pub(super) fn byte_slice(
+        &mut self,
+        s: &Expr,
+        signed: bool,
+        access: ByteAccess,
+    ) -> Option<String> {
+        if access == ByteAccess::Read
             && let Some(id) = self
                 .ast_to_hir
                 .local_map
@@ -123,7 +133,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         utils::ir::bytes::byte_slice(
             s,
             signed,
-            mutable,
+            access,
             &self.ast_to_hir,
             self.tcx,
             &mut self.bytemuck,
@@ -170,7 +180,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 if same_ptr_receiver_root(first, second) {
                     return None;
                 }
-                let dst = self.byte_slice(first, true, true)?;
+                let dst = self.byte_slice(first, true, ByteAccess::WriteInPlace)?;
                 let src = self.c_char_slice(second)?;
                 if let Some(n) = n {
                     Some(utils::expr!(
@@ -197,6 +207,43 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         }
     }
 
+    // The pointer pass gives an immediate suffix a placeholder length. Keep
+    // the actual remaining bytes instead of round-tripping through a pointer.
+    pub(super) fn string_search_suffix(&mut self, expr: &Expr) -> Option<Expr> {
+        use hir::ExprKind as E;
+        let ExprKind::Call(_, args) = &expr.kind else { return None };
+        let [ptr, _] = args.as_slice() else { return None };
+        let ExprKind::MethodCall(step) = &utils::ast::unwrap_paren(ptr).kind else { return None };
+        let ExprKind::Call(_, args) = &utils::ast::unwrap_paren(&step.receiver).kind else {
+            return None;
+        };
+        let [input, needle] = args.as_slice() else { return None };
+        let tcx = self.tcx;
+        let call = self.ast_to_hir.get_expr(expr.id, tcx)?;
+        let E::Call(f, [ptr, len]) = call.kind else { return None };
+        let E::MethodCall(method, search, [n], _) = ptr.kind else { return None };
+        let E::Lit(lit) = n.kind else { return None };
+        let LitKind::Int(n, _) = lit.node else { return None };
+        let types = tcx.typeck(call.hir_id.owner);
+        let ty::FnDef(def, _) = types.expr_ty(f).kind() else { return None };
+        let name = super::foreign_name(tcx, search)?;
+        if !tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, *def)
+            || utils::hir::eval_to_int(len, tcx) != Some(super::ASSUMED_RAW_SLICE_LEN)
+            || !matches!(method.ident.as_str(), "offset" | "add")
+            || !matches!(types.expr_ty(search).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8)
+            || !matches!(name.as_str(), "strchr" | "strrchr")
+        {
+            return None;
+        }
+        let input = self.c_char_slice(input)?;
+        let needle = pprust::expr_to_string(needle);
+        let skip = n.0;
+        self.proctor_libc = true;
+        Some(utils::expr!(
+            "&::proctor_libc::{name}({input}, ({needle}) as i32).unwrap()[{skip}..]"
+        ))
+    }
+
     // Preserve the ability to write through a pointer returned into a mutable buffer.
     pub(super) fn search_input(
         &mut self,
@@ -206,10 +253,14 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         if let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(e).kind
             && call.seg.ident.as_str() == "as_mut_ptr"
         {
-            Some((self.byte_slice(e, signed, true)?, "_mut", "s.as_mut_ptr()"))
+            Some((
+                self.byte_slice(e, signed, ByteAccess::Write)?,
+                "_mut",
+                "s.as_mut_ptr()",
+            ))
         } else {
             Some((
-                self.byte_slice(e, signed, false)?,
+                self.byte_slice(e, signed, ByteAccess::Read)?,
                 "",
                 "s.as_ptr().cast_mut()",
             ))
