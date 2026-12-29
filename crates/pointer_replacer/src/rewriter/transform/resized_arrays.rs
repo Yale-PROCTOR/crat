@@ -303,6 +303,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         &mut self,
         program: &RustProgram<'tcx>,
         exposed: &FxHashSet<String>,
+        raw_field_moves: &FxHashSet<StructFieldSlot>,
     ) {
         let tcx = self.tcx;
         let mut collector = Collector {
@@ -465,6 +466,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     continue;
                 }
                 let Place::Field(slot) = owner else { continue 'owner };
+                if self.shared_array_address(id).is_some() {
+                    continue;
+                }
                 if let Some(cursor) = self.shared_array_walk(id) {
                     suffixes.push((cursor, PtrKind::Slice(false)));
                     continue;
@@ -540,7 +544,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         for (&place, array) in &collector.arrays {
             if let Place::Field(slot) = place {
-                self.infer_shared_owner(slot, array, exposed);
+                self.infer_shared_owner(slot, array, exposed, raw_field_moves.contains(&slot));
             }
         }
 
@@ -554,6 +558,68 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.infer_element_string(&collector, slot, array);
             }
         }
+    }
+
+    // A const pointer may select a field or scratch storage on different
+    // branches. Keep the local raw if the scratch storage is still written,
+    // but require a shared, nonescaping use before the owner can change.
+    fn shared_array_address(&self, field: HirId) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let E::Assign(lhs, rhs, _) = parent_expr(tcx, field)?.kind else { return None };
+        let E::Field(base, _) = rhs.kind else { return None };
+        let E::Unary(UnOp::Deref, mut ptr) = base.kind else { return None };
+        let alias = utils::hir::local_id(lhs)?;
+        let typeck = tcx.typeck(field.owner);
+        if self.effective_ptr_kind(alias)? != PtrKind::Raw(false)
+            || !matches!(
+                typeck.node_type(alias).kind(),
+                ty::RawPtr(_, Mutability::Not)
+            )
+        {
+            return None;
+        }
+        let end = self.buffer_loan_end(alias, false)?;
+        // The owner can itself be a pointer read from a table of records.
+        // Follow only projections, so a temporary owner cannot be dropped.
+        let projection = |expr: &'tcx hir::Expr<'tcx>| match expr.kind {
+            E::Field(base, _) | E::Unary(UnOp::Deref, base) => Some(base),
+            E::MethodCall(m, recv, [_], _)
+                if matches!(m.ident.as_str(), "add" | "offset")
+                    && hir_expr_ty_is_raw_ptr(tcx, recv) =>
+            {
+                Some(recv)
+            }
+            _ => None,
+        };
+        while let Some(base) = projection(ptr) {
+            ptr = base;
+        }
+        let root = utils::hir::local_id(ptr)?;
+        if end <= rhs.span.hi()
+            || byte_slice_arrays::captured(tcx, root)
+            || self.effective_ptr_kind(root)?.is_owning_box_like()
+        {
+            return None;
+        }
+        for id in path_uses(tcx, Res::Local(root)) {
+            if !(rhs.span.hi()..end).contains(&tcx.hir_span(id).lo()) {
+                continue;
+            }
+            let mut access = tcx.hir_expect_expr(id);
+            while let Some(parent) = parent_expr(tcx, access.hir_id)
+                && projection(parent).is_some_and(|base| base.hir_id == access.hir_id)
+            {
+                access = parent;
+            }
+            if !(typeck.expr_ty(access).is_numeric()
+                && matches!(self.expr_ctx(access), ExprCtx::Rvalue)
+                || self.shared_call_arg(access.hir_id))
+            {
+                return None;
+            }
+        }
+        Some(())
     }
 
     // A read cursor can advance from an owned field and later measure its
@@ -614,6 +680,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         slot: StructFieldSlot,
         array: &Array<'tcx>,
         exposed: &FxHashSet<String>,
+        moved_from_raw: bool,
     ) -> Option<()> {
         let tcx = self.tcx;
         self.field_lifetime(slot)?;
@@ -630,7 +697,24 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             .initializers
             .iter()
             .filter(|e| !hir_is_null_like_ptr_arg(tcx, e));
-        let store = stores.next()?;
+        let Some(store) = stores.next() else {
+            // A nullable field forwarded only to shared inputs needs no
+            // mutable borrow, even when its declared pointer is mutable.
+            if !moved_from_raw || array.initializers.is_empty() || self.field_is_array_like(slot) {
+                return None;
+            }
+            for &id in &array.uses {
+                let call = parent_expr(tcx, id)?;
+                let hir::ExprKind::Call(_, args) = call.kind else { return None };
+                let i = args.iter().position(|arg| arg.hir_id == id)?;
+                let sig = self.sig_decs.data.get(&hir_called_local_fn(tcx, call)?)?;
+                if sig.input_decs.get(i)? != &Some(PtrKind::OptRef(false)) {
+                    return None;
+                }
+            }
+            self.resized_arrays.shared_owners.insert(slot);
+            return Some(());
+        };
         let did = store.hir_id.owner.def_id;
         let sig = self.sig_decs.data.get(&did)?;
         let param = hir_unwrapped_local_id(store)?;
@@ -1158,6 +1242,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         ty::RawPtr(_, Mutability::Mut)
                     );
                 }
+                hir::ExprKind::Assign(lhs, rhs, _) if rhs.hir_id == arg.hir_id => {
+                    return hir_unwrapped_local_id(lhs)
+                        .and_then(|id| self.effective_ptr_kind(id))
+                        .is_some_and(is_mutable_borrow_like_decision);
+                }
                 _ => return false,
             }
         }
@@ -1165,15 +1254,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         // object mutably, e.g. through Option<&mut T>::as_deref_mut.
         let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(arg.hir_id) else { return false };
         let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return false };
-        matches!(
-            self.effective_ptr_kind(id),
-            Some(
-                PtrKind::Ref(true)
-                    | PtrKind::OptRef(true)
-                    | PtrKind::Slice(true)
-                    | PtrKind::SliceCursor(true)
-            )
-        )
+        self.effective_ptr_kind(id)
+            .is_some_and(is_mutable_borrow_like_decision)
     }
 
     // A local walking back and forth over an owned buffer can look like

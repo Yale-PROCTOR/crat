@@ -132,7 +132,10 @@ pub fn fatness_analysis(rust_program: &RustProgram) -> FatnessResult {
             string_literals: body
                 .args_iter()
                 .zip(tcx.hir_body_owned_by(*r#fn).params)
-                .filter_map(|(local, param)| Some((local, *formats.get(&param.pat.hir_id)?)))
+                .filter_map(|(local, param)| match *formats.get(&param.pat.hir_id)? {
+                    utils::file::fprintf::ForwardedFormat::SameSpecs(bytes) => Some((local, bytes)),
+                    utils::file::fprintf::ForwardedFormat::Integers => None,
+                })
                 .collect(),
         };
 
@@ -239,13 +242,10 @@ impl<'infer, 'tcx, D: HasLocalDecls<'tcx>> Visitor<'tcx> for FatnessAnalysis<'in
                 let rhs = place_vars(rhs, local_decls, locals, struct_fields);
 
                 if lhs.end.index() - lhs.start.index() != rhs.end.index() - rhs.start.index() {
-                    // MIR projections introduced for nested pattern bindings can
-                    // lack a corresponding qualifier range. Fall back to the
-                    // conservative scalar-pointer value instead of inferring a
-                    // slice or aborting analysis.
-                    for variable in lhs {
-                        database.top(variable);
-                    }
+                    // An untracked projection (e.g. a union field) gives no
+                    // evidence about extent. Forcing a scalar here conflicts
+                    // with array uses of the destination and joins the two
+                    // lattice bounds, making every pointer an array.
                     return;
                 }
 

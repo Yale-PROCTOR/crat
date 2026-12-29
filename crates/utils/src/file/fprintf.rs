@@ -1,9 +1,48 @@
 use rustc_hash::FxHashMap;
 use rustc_hir::{self as hir, HirId};
-use rustc_middle::ty::{TyCtxt, TyKind};
+use rustc_middle::ty::{IntTy, Ty, TyCtxt, TyKind, UintTy};
 use rustc_span::sym;
 
 use crate::hir::{Uses, parent_expr};
+
+/// Carry the promoted C argument type through a dynamic format call.
+/// The formatter applies the conversion and width from the actual format.
+pub fn integer_argument(ty: Ty<'_>, code: &str) -> Option<String> {
+    Some(match ty.kind() {
+        TyKind::Int(IntTy::I64 | IntTy::Isize) => format!("Long(({code}) as i64)"),
+        TyKind::Int(_) => format!("Int(({code}) as i32)"),
+        TyKind::Uint(UintTy::U64 | UintTy::Usize) => format!("ULong(({code}) as u64)"),
+        TyKind::Uint(_) => format!("UInt(({code}) as u32)"),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum ForwardedFormat<'tcx> {
+    SameSpecs(&'tcx [u8]),
+    Integers,
+}
+
+fn integer_format(bytes: &[u8]) -> Option<()> {
+    let text = std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
+    try_parse_specs(text)?
+        .iter()
+        .all(|spec| {
+            !spec.flags.contains(&FlagChar::Apostrophe)
+                && spec.length != Some(LengthMod::LongDouble)
+                && match spec.conversion {
+                    Conversion::Percent
+                    | Conversion::Int
+                    | Conversion::Unsigned
+                    | Conversion::Octal
+                    | Conversion::Hexadecimal
+                    | Conversion::HexadecimalUpper => true,
+                    Conversion::Char => spec.length.is_none(),
+                    _ => false,
+                }
+        })
+        .then_some(())
+}
 
 // A private, fixed-arity helper can forward a format parameter to printf calls.
 // Use a caller's literal only for inference. The formatter reads the actual
@@ -11,12 +50,13 @@ use crate::hir::{Uses, parent_expr};
 pub fn forwarded_formats<'tcx>(
     tcx: TyCtxt<'tcx>,
     uses: &Uses<'tcx>,
-) -> FxHashMap<HirId, &'tcx [u8]> {
+) -> FxHashMap<HirId, ForwardedFormat<'tcx>> {
     uses.locals
         .iter()
         .filter_map(|(&id, reads)| {
             let hir::Node::Param(_) = tcx.parent_hir_node(id) else { return None };
             // Reject reassignment, borrowing the binding, and other escapes.
+            let mut forwarded = false;
             for &read in reads {
                 let mut arg = read;
                 let mut call = parent_expr(tcx, read)?;
@@ -26,11 +66,13 @@ pub fn forwarded_formats<'tcx>(
                 }
                 let hir::ExprKind::Call(f, args) = call.kind else { return None };
                 let index = match crate::hir::foreign_name(tcx, call)?.as_str() {
+                    "strlen" if args.len() == 1 && args[0].hir_id == arg => continue,
                     "printf" => 0,
                     "fprintf" | "sprintf" => 1,
                     "snprintf" => 2,
                     _ => return None,
                 };
+                forwarded = true;
                 if args.get(index)?.hir_id != arg {
                     return None;
                 }
@@ -46,16 +88,20 @@ pub fn forwarded_formats<'tcx>(
                     return None;
                 }
             }
-            let literal = super::scan::caller_format(tcx, id, |bytes| {
-                try_parse_specs(std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())
-            })?;
             let owner = id.owner.def_id;
-            if tcx.fn_sig(owner).skip_binder().c_variadic()
+            if !forwarded || tcx.fn_sig(owner).skip_binder().c_variadic()
                 || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
             {
                 return None;
             }
-            Some((id, literal))
+            let format = super::scan::caller_format(tcx, id, |bytes| {
+                try_parse_specs(std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())
+            }).map(ForwardedFormat::SameSpecs).or_else(|| {
+                // Branches can consume different numbers of arguments. Never
+                // use one caller's format as a sample for the other branches.
+                super::scan::caller_format(tcx, id, integer_format).map(|_| ForwardedFormat::Integers)
+            })?;
+            Some((id, format))
         })
         .collect()
 }

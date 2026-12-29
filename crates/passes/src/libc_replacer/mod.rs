@@ -140,7 +140,7 @@ struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
     uses: utils::hir::Uses<'tcx>,
-    forwarded_formats: FxHashMap<HirId, &'tcx [u8]>,
+    forwarded_formats: FxHashMap<HirId, utils::file::fprintf::ForwardedFormat<'tcx>>,
     replacements: FxHashMap<HirId, Expr>,
     option_views: FxHashMap<HirId, String>,
     error_names: FxHashMap<LocalDefId, String>,

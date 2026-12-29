@@ -457,7 +457,100 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         (!targets.is_empty()).then_some(targets)
     }
 
-    fn buffer_read(&self, path: HirId, writable: bool) -> bool {
+    // A choice of scratch spaces borrows the selected buffer. In particular
+    // a conditional cannot move a heap owner into a local that can also
+    // designate a stack array. End the loan before either source is reused.
+    pub(super) fn infer_buffer_loans(&mut self) {
+        let tcx = self.tcx;
+        let mut loans = Vec::new();
+        for &id in self.ptr_kinds.keys() {
+            if !matches!(self.effective_ptr_kind(id), Some(PtrKind::Raw(true))) {
+                continue;
+            }
+            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id) else { continue };
+            let Some(init) = stmt.init else { continue };
+            let Some((a, b)) = alternatives(init) else { continue };
+            let typeck = tcx.typeck(id.owner);
+            let ty = typeck.node_type(id);
+            if !byte_pointer(ty) {
+                continue;
+            }
+            let source = |arm: &hir::Expr<'tcx>| {
+                if typeck.expr_ty(arm) != ty {
+                    return None;
+                }
+                match arm.kind {
+                    E::MethodCall(m, base, [], _)
+                        if m.ident.as_str() == "as_mut_ptr" && typeck.expr_ty(base).is_array() =>
+                    {
+                        hir_unwrapped_local_id(base)
+                    }
+                    E::Path(..) => hir_unwrapped_local_id(arm).filter(|&local| {
+                        matches!(
+                            self.effective_ptr_kind(local),
+                            Some(PtrKind::OptBoxedSlice | PtrKind::BoxedSlice)
+                        )
+                    }),
+                    _ => None,
+                }
+            };
+            let (Some(left), Some(right)) = (source(a), source(b)) else { continue };
+            let Some(end) = self.buffer_loan_end(id, true) else { continue };
+            if [left, right].into_iter().any(|src| {
+                path_uses(tcx, Res::Local(src))
+                    .iter()
+                    .any(|&path| (init.span.hi()..end).contains(&tcx.hir_span(path).lo()))
+            }) {
+                continue;
+            }
+            loans.push(id);
+        }
+        for id in loans {
+            self.set_ownership_binding(
+                id,
+                PtrKind::Slice(true),
+                DecisionReason::ArrayBorrowPromotedMut,
+            );
+        }
+    }
+
+    // A read in a loop can keep the loan live across the back edge.
+    // Shared pointer slots may select a different source on other paths.
+    pub(super) fn buffer_loan_end(
+        &self,
+        alias: HirId,
+        writable: bool,
+    ) -> Option<rustc_span::BytePos> {
+        let tcx = self.tcx;
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(alias) else { return None };
+        if byte_slice_arrays::captured(tcx, alias) {
+            return None;
+        }
+        let mut end = local.span.hi();
+        for id in path_uses(tcx, Res::Local(alias)) {
+            let usage = parent_expr(tcx, id)?;
+            if tcx.hir_parent_iter(id).any(|(_, node)| {
+                matches!(node, hir::Node::Expr(e) if matches!(e.kind, E::Loop(..)) && !e.span.contains(local.span))
+            }) {
+                return None;
+            }
+            if !writable && matches!(usage.kind, E::Assign(target, _, _) if target.hir_id == id) {
+                continue;
+            }
+            if !self.buffer_use(id, PtrKind::Slice(writable)) {
+                return None;
+            }
+            let (stmt, _) = tcx
+                .hir_parent_iter(id)
+                .find(|(_, node)| matches!(node, hir::Node::Stmt(_)))?;
+            end = end.max(tcx.hir_span(stmt).hi());
+        }
+        (end > local.span.hi()).then_some(end)
+    }
+
+    fn buffer_use(&self, path: HirId, kind: PtrKind) -> bool {
+        let path = raw_argument(self.tcx, path);
+        let writable = kind.is_mut();
         let tcx = self.tcx;
         let Some(expr) = parent_expr(tcx, path) else { return false };
         match expr.kind {
@@ -474,7 +567,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     && byte_pointer(tcx.typeck(path.owner).expr_ty(expr))
                     && matches!(m.ident.as_str(), "offset" | "add") =>
             {
-                self.buffer_read(raw_argument(tcx, expr.hir_id), writable)
+                self.buffer_use(expr.hir_id, kind)
             }
             E::Call(_, args) => {
                 let Some(index) = args.iter().position(|a| a.hir_id == path) else { return false };
@@ -529,8 +622,10 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                                 && matches!(tcx.parent_hir_node(expr.hir_id), hir::Node::Stmt(_)))
                     }
                     "sscanf" => index < 2 || writable,
-                    "sprintf" => index > 0 || writable,
-                    "free" => writable && hir_unwrapped_local_id(&args[index]).is_some(),
+                    "sprintf" | "snprintf" => index > 0 || writable,
+                    "free" => {
+                        kind.is_owning_box_like() && hir_unwrapped_local_id(&args[index]).is_some()
+                    }
                     _ => false,
                 }
             }
@@ -718,7 +813,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     flow.cleanups.push((key, receiver));
                     continue;
                 }
-                if self.buffer_read(id, false) {
+                if self.buffer_use(id, PtrKind::Slice(false)) {
                     continue;
                 }
             }
@@ -766,7 +861,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 if flow.transfers.contains(&path) && after_store.is_none() {
                     continue;
                 }
-                if !self.buffer_read(raw_argument(tcx, path), after_store.is_none()) {
+                let access = if after_store.is_none() {
+                    PtrKind::OptBoxedSlice
+                } else {
+                    PtrKind::Slice(false)
+                };
+                if !self.buffer_use(path, access) {
                     flow.blocked.insert(Slot::Local(id));
                 } else if let Some(&(_, stmt)) = after_store {
                     flow.reborrows.push((id, stmt));
@@ -833,7 +933,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 && matches!(self.effective_ptr_kind(id), Some(PtrKind::Raw(_)))
                 && path_uses(tcx, Res::Local(id))
                     .into_iter()
-                    .all(|site| site == store || self.buffer_read(site, false))
+                    .all(|site| site == store || self.buffer_use(site, PtrKind::Slice(false)))
             {
                 self.fresh_buffers.markers.insert(store);
                 self.sig_decs

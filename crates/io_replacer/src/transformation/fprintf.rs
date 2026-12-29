@@ -4,7 +4,7 @@ use rustc_ast::{visit::Visitor, *};
 use rustc_ast_pretty::pprust;
 use rustc_hash::FxHashMap;
 use rustc_hir as hir;
-use rustc_middle::ty::{IntTy, TyCtxt, TyKind, UintTy};
+use rustc_middle::ty::{TyCtxt, TyKind};
 use rustc_span::{Span, Symbol};
 use utils::{
     expr,
@@ -337,11 +337,10 @@ impl TransformVisitor<'_, '_, '_> {
             .get_expr(utils::ast::unwrap_paren(arg).id, self.tcx)
             .unwrap();
         let ty = self.tcx.typeck(hir.hir_id.owner).expr_ty(hir);
+        if let Some(value) = fprintf::integer_argument(ty, &code) {
+            return value;
+        }
         match ty.kind() {
-            TyKind::Int(IntTy::I64 | IntTy::Isize) => format!("Long(({code}) as i64)"),
-            TyKind::Int(_) => format!("Int(({code}) as i32)"),
-            TyKind::Uint(UintTy::U64 | UintTy::Usize) => format!("ULong(({code}) as u64)"),
-            TyKind::Uint(_) => format!("UInt(({code}) as u32)"),
             TyKind::Float(_) => format!("Double(({code}) as f64)"),
             TyKind::RawPtr(pointee, _) if *pointee == self.tcx.types.i8 => {
                 format!("String({})", self.c_string_bytes(arg))

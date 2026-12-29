@@ -289,6 +289,21 @@ fn partition(
     Some(out)
 }
 
+// Peel wrapping arithmetic only when its other operands are pure integers.
+fn scalar_base<'tcx>(tcx: TyCtxt<'tcx>, mut value: &'tcx hir::Expr<'tcx>) -> &'tcx hir::Expr<'tcx> {
+    while let E::MethodCall(method, base, [rhs], _) = value.kind
+        && matches!(
+            method.ident.as_str(),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        )
+        && tcx.typeck(value.hir_id.owner).expr_ty(base).is_integral()
+        && position(tcx, scalar_base(tcx, rhs)).is_some()
+    {
+        value = base;
+    }
+    value
+}
+
 // Copy a scalar field before a call borrows its entire owner mutably.
 // Only the first argument moves past the read, and it must be a plain local.
 fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
@@ -296,6 +311,7 @@ fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Spl
     for call in callers(tcx, did, config)? {
         let E::Call(_, [ptr, value]) = call.kind else { continue };
         let Some(owner) = binding(ptr) else { continue };
+        let value = scalar_base(tcx, value);
         let field = match value.kind {
             E::Index(field, index, _)
                 if tcx.typeck(call.hir_id.owner).expr_ty(field).is_array()

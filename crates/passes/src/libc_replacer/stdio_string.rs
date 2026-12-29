@@ -9,7 +9,10 @@ use utils::{
     ast::{unwrap_cast_and_paren, unwrap_paren},
     expr,
     file::{
-        fprintf::{Conversion, FlagChar, LengthMod, Width, try_parse_specs},
+        fprintf::{
+            Conversion, FlagChar, ForwardedFormat, LengthMod, Width, integer_argument,
+            try_parse_specs,
+        },
         scan::{Scan, literal_format},
     },
 };
@@ -70,7 +73,19 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             && let Some(id) = super::local_id(local)
         {
             if let Some(&format) = self.forwarded_formats.get(&id) {
-                let values = self.typed_values(format, args, Some(&[]))?;
+                let values = match format {
+                    ForwardedFormat::SameSpecs(text) => self.typed_values(text, args, Some(&[]))?,
+                    ForwardedFormat::Integers => args
+                        .iter()
+                        .map(|arg| {
+                            let e = self.ast_to_hir.get_expr(arg.id, self.tcx)?;
+                            let ty = self.tcx.typeck(e.hir_id.owner).expr_ty(e);
+                            let value = integer_argument(ty, &pprust::expr_to_string(arg))?;
+                            Some(format!("::proctor_libc::Argument::{value}"))
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                        .join(", "),
+                };
                 return Some((self.c_char_slice(fmt)?, values));
             }
             let source = self.local_format(local)?;

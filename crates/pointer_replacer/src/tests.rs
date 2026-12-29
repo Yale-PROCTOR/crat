@@ -1242,8 +1242,9 @@ unsafe fn update(s: *mut Store, active: *mut Cell, i: usize) {
 }
 "#,
         &[
-            "relay((s), std::ptr::null_mut())",
-            "relay((s), (buf).as_mut_ptr())",
+            "fn load(s: &crate::Store, i: isize)",
+            "relay(s, std::ptr::null_mut())",
+            "relay(s, (buf).as_mut_ptr())",
             ".data = value;",
             "item: *mut crate::Cell",
             "active: &mut [crate::Cell]",
@@ -6238,6 +6239,58 @@ unsafe fn exercise(s: *const i8) -> isize {
 }
 
 #[test]
+fn resized_field_can_supply_a_shared_address_alongside_scratch_storage() {
+    let input = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn realloc(p: *mut c_void, size: usize) -> *mut c_void;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+    fn retain(src: *const u8);
+}
+struct Buffer { data: *mut u8, len: usize }
+union Entry { ptr: *mut Buffer, count: usize }
+fn empty() -> Buffer { Buffer { data: std::ptr::null_mut(), len: 0 } }
+unsafe fn length(b: *mut Buffer) -> usize { (*b).len }
+unsafe fn grow(b: *mut Buffer, n: usize) {
+    (*b).data = realloc((*b).data as *mut c_void, n) as *mut u8;
+}
+unsafe fn copy(b: *mut Buffer, table: *const Entry, dst: *mut u8, use_buffer: bool) {
+    let mut scratch = [0_u8; 2];
+    let mut source: *const u8 = scratch.as_ptr();
+    let mut n = 1;
+    if use_buffer {
+        source = (*OWNER).data;
+        n = length(OWNER);
+    } else {
+        scratch[0] = 9;
+    }
+    BEFORE_COPY
+    memcpy(dst as *mut c_void, source as *const c_void, n);
+}
+"#;
+    for owner in ["b", "(*table.add(1)).ptr"] {
+        run_test(
+            &input.replace("OWNER", owner).replace("BEFORE_COPY", ""),
+            &["data: Option<Box<[u8]>>", ".as_deref().map_or(", ".resize("],
+            &["= realloc(", "Box::into_raw"],
+        );
+    }
+    for use_source in [
+        "retain(source);",
+        "grow(b, n + 1);",
+        "let save = || source; save();",
+    ] {
+        run_test(
+            &input
+                .replace("OWNER", "b")
+                .replace("BEFORE_COPY", use_source),
+            &["data: *mut u8"],
+            &[".resize("],
+        );
+    }
+}
+
+#[test]
 fn resized_array_element_borrow_ends_before_the_next_resize() {
     run_test(
         r#"
@@ -6478,6 +6531,32 @@ unsafe fn caller() -> u8 {
             "other: &u8",
             "(r).as_deref_mut().unwrap()).data",
             "(r).as_deref().unwrap()).data",
+        ],
+        &["data: *mut", ".offset("],
+    );
+}
+
+#[test]
+fn assigned_array_suffix_reborrows_the_record_mutably() {
+    let code = r#"
+unsafe fn write(r: *mut Row, i: isize) {
+    if r.is_null() { return; }
+    let mut suffix: *mut u8 = std::ptr::null_mut();
+    suffix = (*r).data.offset(i);
+    *suffix.offset(1) = 7;
+}
+unsafe fn clear(rows: *mut Row) -> u8 {
+    let value = *(*rows.offset(1)).data;
+    free((*rows).data as *mut _);
+    value
+}
+"#;
+    run_test(
+        &format!("{ALLOCATED_ROW}{code}"),
+        &[
+            "suffix: &mut [u8]",
+            "(r).as_deref_mut().unwrap()).data",
+            "fn clear(mut rows: &mut [crate::Row])",
         ],
         &["data: *mut", ".offset("],
     );
@@ -8626,6 +8705,36 @@ pub unsafe fn run(s: *const i8) {
 }
 
 #[test]
+fn conditional_buffer_borrows_the_owner_only_until_the_last_use() {
+    let code = r#"
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+    fn snprintf(dst: *mut i8, n: usize, fmt: *const i8, ...) -> i32;
+}
+pub unsafe fn format(n: usize, fmt: *const i8) -> i32 {
+    let mut stack = [0i8; 64];
+    let mut heap = 0 as *mut i8;
+    if n > 64 {
+        heap = malloc(n) as *mut i8;
+        if heap.is_null() { return -1; }
+    }
+    let mut buf: *mut i8 = if !heap.is_null() { heap } else { stack.as_mut_ptr() };
+    let written = snprintf(buf, n, fmt, 1);
+    free(heap as *mut core::ffi::c_void);
+    written
+}
+"#;
+    run_test(
+        code,
+        &["buf: &mut [i8]", "heap: Option<Box<[i8]>>"],
+        &["from_raw_parts"],
+    );
+    let overlap = code.replace("let written =", "stack[0] = 1; let written =");
+    run_test(&overlap, &["buf: *mut i8"], &[]);
+}
+
+#[test]
 fn fresh_buffer_keeps_ownership_for_search_addresses_used_only_as_guards() {
     run_test(
         r#"
@@ -9463,6 +9572,41 @@ pub unsafe fn touch(mut x: i32) -> i32 {
             "Some(&mut x)",
             "Some(&x)",
         ],
+    );
+}
+
+#[test]
+fn a_null_pointer_alias_forwarded_to_a_shared_parameter_keeps_the_field_copyable() {
+    let input = r#"
+#![feature(derive_clone_copy)]
+#[derive(Clone, Copy)]
+struct Item { value: i32 }
+type Handle = *mut Item;
+struct Entry { item: Handle }
+unsafe fn value(item: Handle) -> i32 {
+    if item.is_null() { return 0; }
+    (*item).value
+}
+unsafe fn read(entry: *const Entry) -> i32 { value((*entry).item) }
+unsafe fn example(p: Handle) -> i32 {
+    let entry = Entry { item: std::ptr::null_mut() };
+    read(&entry)
+}
+"#;
+    run_test(
+        input,
+        &["item: Option<&'a crate::Item>", "Entry { item: None }"],
+        &[".as_ref()"],
+    );
+    run_test(
+        &input.replace("std::ptr::null_mut()", "p"),
+        &["item: Handle"],
+        &["Entry { item: None }"],
+    );
+    run_test(
+        &format!("{input}fn empty() -> Entry {{ Entry {{ item: std::ptr::null_mut() }} }}"),
+        &["item: Handle"],
+        &["Entry { item: None }"],
     );
 }
 
@@ -10547,6 +10691,35 @@ pub unsafe fn work(n: usize) -> usize {
             "update((item).as_deref_mut(), n)",
         ],
         &["Box::into_raw", "Box::from_raw", "make()).as_deref_mut()"],
+    );
+}
+
+#[test]
+fn nullable_update_arms_keep_the_owner_across_identity_checks() {
+    let code = r#"
+unsafe fn change(item: *mut Item, other: *mut Item) -> *mut Item {
+    if item == other { return std::ptr::null_mut(); }
+    (*item).count += 1;
+    item
+}
+unsafe fn forward(item: *mut Item, other: *mut Item, ok: bool) -> *mut Item {
+    let result = if ok { change(item, other) } else { std::ptr::null_mut() };
+    result
+}
+pub unsafe fn run(other: *mut Item, ok: bool) {
+    let mut item: *mut Item = std::ptr::null_mut();
+    item = if ok { forward(make(), other, ok) } else { std::ptr::null_mut() };
+    cleanup(item);
+}
+"#;
+    run_test(
+        &format!("{OPTIONAL_STRUCT}{code}"),
+        &[
+            "item: Option<Box<crate::Item>>",
+            "cleanup((item).take())",
+            "forward(__crat_owner_0.as_deref_mut()",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
     );
 }
 
@@ -18481,12 +18654,14 @@ unsafe fn visit(p:*mut State,i:usize){(*p).top=i}
 unsafe fn run(a:*mut State,b:*mut State,i:usize){
  visit(a, (*a).stack[i]);
  visit(a, (*b).stack[i]);
+ visit(a, (*a).top.wrapping_add(i.wrapping_mul(2)));
 }
 "#,
         &[
             "let __crat_field_0 = (*a).stack[i]",
             "visit(a, __crat_field_0)",
             "visit(a, (*b).stack[i])",
+            "let __crat_field_0 = (*a).top.wrapping_add(i.wrapping_mul(2))",
         ],
         &[],
     );

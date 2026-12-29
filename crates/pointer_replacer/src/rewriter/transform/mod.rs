@@ -2922,7 +2922,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let (c_exposed_abi_fields, c_exposed_thin_abi_fields, c_exposed_cursor_abi_fields) =
             collect_c_exposed_abi_fields(rust_program, &config.c_exposed_fns, &sig_decs);
         let field_cursor_fields = analysis.offset_sign_result.field_access_signs.clone();
-        let demoted_fields = collect_demoted_promoted_fields(
+        let (demoted_fields, raw_field_moves) = collect_demoted_promoted_fields(
             rust_program.tcx,
             analysis,
             &lifetime_plans,
@@ -3049,7 +3049,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_callback_contexts(rust_program, &config.c_exposed_fns);
-        visitor.infer_resized_arrays(rust_program, &config.c_exposed_fns);
+        visitor.infer_resized_arrays(rust_program, &config.c_exposed_fns, &raw_field_moves);
         visitor.infer_output_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_recursive_links(rust_program);
         for &did in &rust_program.functions {
@@ -3068,6 +3068,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_fresh_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_slice_arrays(rust_program, &config.c_exposed_fns);
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
+        visitor.infer_buffer_loans();
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
         visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
         visitor.preserve_forwarded_struct_pointers(rust_program, &config.c_exposed_fns);
@@ -3661,6 +3662,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 continue;
             };
             let TyKind::Ptr(mut_ty) = &field_def.ty.kind else {
+                // A pointer alias hides its pointee from the syntax tree.
+                if kind == PtrKind::OptRef(false)
+                    && let Some(lifetime) = self.field_lifetime(field)
+                    && let Some(&def) = self.ast_to_hir.global_map.get(&field_def.id)
+                    && let ty::RawPtr(inner, _) =
+                        self.tcx.type_of(def).instantiate_identity().kind()
+                {
+                    field_def.ty =
+                        P(self.mk_opt_ref_ty_with_lifetime(*inner, false, Some(lifetime)));
+                }
                 continue;
             };
             let inner_ty = if kind == PtrKind::OptRef(false)
@@ -4269,6 +4280,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let Some(lhs_hir_id) = lhs_hir_id else {
             return false;
         };
+        if !m && let Some(address) = self.array_address(rhs, hir_rhs, m) {
+            *rhs = address;
+            return true;
+        }
         // A borrowed pointer into a temporary box would dangle at the end of the statement.
         if matches!(
             self.forced_local_callee_output_kind(hir_rhs),
@@ -5110,9 +5125,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         path
     }
 
-    // Fatness can propagate through an unpromoted field or callee. Passing such
-    // a pointer through a slice loses null on the way back to raw and invents
-    // an extent. Keep its address when the wrapper needs no array operations.
+    // A slice loses null on the way back to raw, while an optional reference
+    // maps a non-null empty array to None. Preserve the address in wrappers
+    // that only forward it to an unpromoted field or callee.
     fn preserve_forwarded_struct_pointers(
         &mut self,
         program: &RustProgram<'tcx>,
@@ -5127,7 +5142,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             for (index, param) in tcx.hir_body_owned_by(did).params.iter().enumerate() {
                 if let hir::PatKind::Binding(_, id, _, _) = param.pat.kind
-                    && matches!(self.effective_ptr_kind(id), Some(PtrKind::Slice(_)))
+                    && matches!(
+                        self.effective_ptr_kind(id),
+                        Some(PtrKind::Slice(_) | PtrKind::OptRef(_))
+                    )
                     && sig.input_lifetimes.get(index).is_none_or(Option::is_none)
                     && let ty = tcx.typeck(did).node_type(id)
                     && let ty::RawPtr(_, m) = ty.kind()
@@ -5141,7 +5159,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         // An intermediate binding (for example the result of choosing
         // between two pointers) can make the same lossy round trip.
         for (&id, &kind) in &self.ptr_kinds {
-            if matches!(kind, PtrKind::Slice(_))
+            if matches!(kind, PtrKind::Slice(_) | PtrKind::OptRef(_))
                 && matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_))
                 && let ty = tcx.typeck(id.owner).node_type(id)
                 && let ty::RawPtr(_, m) = ty.kind()
@@ -5553,11 +5571,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             if self.fresh_buffers.callback_calls.contains(&hir_expr.hir_id) {
                 return true;
             }
-            if let Some((a, b)) = fresh_buffers::alternatives(hir_expr) {
-                return [a, b]
-                    .into_iter()
-                    .all(|e| self.rhs_supports_box_target(e, target_kind, lhs_inner_ty));
-            }
+        }
+        if matches!(target_kind, PtrKind::OptBox | PtrKind::OptBoxedSlice)
+            && let Some((a, b)) = fresh_buffers::alternatives(hir_expr)
+        {
+            return [a, b]
+                .into_iter()
+                .all(|e| self.rhs_supports_box_target(e, target_kind, lhs_inner_ty));
         }
         let hir_uncast = hir_unwrap_casts(hir_expr);
         if hir_is_null_like_ptr_arg(self.tcx, hir_uncast) {
@@ -5679,10 +5699,6 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             && let Some(value) = self.grow_temporary(rhs, hir_rhs)
         {
             *rhs = value;
-            return lhs_kind;
-        }
-        if lhs_kind == PtrKind::OptBox && self.self_returns.updates.contains(&hir_rhs.hir_id) {
-            self_returns::rewrite_update(self.tcx, rhs, hir_rhs);
             return lhs_kind;
         }
         self.transform_ptr(rhs, hir_rhs, PtrCtx::Rhs(lhs_kind))
@@ -5898,6 +5914,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn transform_ptr(&self, ptr: &mut Expr, hir_ptr: &hir::Expr<'tcx>, ctx: PtrCtx) -> PtrKind {
+        if matches!(ctx, PtrCtx::Rhs(PtrKind::OptBox))
+            && self.self_returns.updates.contains(&hir_ptr.hir_id)
+        {
+            self_returns::rewrite_update(self.tcx, ptr, hir_ptr);
+            return PtrKind::OptBox;
+        }
         if matches!(ctx, PtrCtx::Rhs(PtrKind::Raw(false)))
             && self.transform_endpoint_offset(ptr, hir_ptr)
         {
@@ -13057,6 +13079,7 @@ fn force_signature_input_mut_for_binding(
     let decision = match sig_dec.input_decs.get(idx).copied().flatten() {
         Some(PtrKind::Ref(false)) => Some(PtrKind::Ref(true)),
         Some(PtrKind::OptRef(false)) => Some(PtrKind::OptRef(true)),
+        Some(PtrKind::Slice(false)) => Some(PtrKind::Slice(true)),
         Some(PtrKind::Raw(false)) => Some(PtrKind::Raw(true)),
         _ => return false,
     };
@@ -17294,7 +17317,7 @@ fn collect_demoted_promoted_fields(
     lifetime_plans: &super::lifetimes::LifetimePlans,
     sig_decs: &SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
-) -> FxHashSet<StructFieldSlot> {
+) -> (FxHashSet<StructFieldSlot>, FxHashSet<StructFieldSlot>) {
     let mut promoted_fields = analysis.borrow_promotion_result.mutable_fields.clone();
     promoted_fields.extend(
         analysis
@@ -17304,7 +17327,7 @@ fn collect_demoted_promoted_fields(
             .copied(),
     );
     if promoted_fields.is_empty() {
-        return FxHashSet::default();
+        return Default::default();
     }
     let mut demoted_fields: FxHashSet<_> = collect_struct_shape_demoted_field_reasons(
         tcx,
@@ -17317,13 +17340,20 @@ fn collect_demoted_promoted_fields(
     )
     .into_keys()
     .collect();
-    demoted_fields.extend(
+    // A shared reference can be copied from a raw pointee. Keep all other
+    // conflicts and structural lifetime restrictions in force.
+    let mut raw_field_moves = FxHashSet::default();
+    for (field, reasons) in
         collect_field_conflict_demotion_reasons(tcx, analysis, sig_decs, ptr_kinds)
-            .keys()
-            .copied(),
-    );
-
-    demoted_fields
+    {
+        if demoted_fields.insert(field)
+            && reasons.len() == 1
+            && reasons.contains(&ConflictDemotionReason::RawPointeeFieldMove)
+        {
+            raw_field_moves.insert(field);
+        }
+    }
+    (demoted_fields, raw_field_moves)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

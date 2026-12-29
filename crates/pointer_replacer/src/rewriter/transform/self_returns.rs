@@ -30,17 +30,24 @@ pub(super) fn rewrite_update(tcx: TyCtxt<'_>, rhs: &mut Expr, original: &hir::Ex
 
 pub(super) fn writes(tcx: TyCtxt<'_>, id: HirId) -> Vec<&hir::Expr<'_>> {
     let mut values = Vec::new();
+    let mut record = |value| {
+        if let Some((left, right)) = fresh_buffers::alternatives(value) {
+            values.extend([left, right]);
+        } else {
+            values.push(value);
+        }
+    };
     if let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id)
         && let Some(init) = stmt.init
     {
-        values.push(init);
+        record(init);
     }
     for path in path_uses(tcx, Res::Local(id)) {
         if let Some(expr) = parent_expr(tcx, path)
             && let hir::ExprKind::Assign(lhs, rhs, _) = expr.kind
             && lhs.hir_id == path
         {
-            values.push(rhs);
+            record(rhs);
         }
     }
     values
@@ -240,6 +247,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
                 let expr = parent_expr(tcx, path)?;
                 if matches!(expr.kind, hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == path) {
+                    continue;
+                }
+                if matches!(expr.kind, hir::ExprKind::Binary(op, ..)
+                    if matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne))
+                {
                     continue;
                 }
                 let target = hir_called_local_fn(tcx, expr)?;

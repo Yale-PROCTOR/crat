@@ -2066,6 +2066,42 @@ unsafe fn f(out: &mut [i8], n: i32) -> i32 {
 }
 
 #[test]
+fn snprintf_forwards_different_integer_layouts_using_the_call_arguments() {
+    let code = r#"
+extern "C" {
+    fn strlen(s: *const i8) -> usize;
+    fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32;
+}
+unsafe fn write(out: &mut [i8], fmt: &[i8], width: i32, n: u32) -> i32 {
+    let size = strlen(fmt.as_ptr());
+    if width == 0 {
+        snprintf(out.as_mut_ptr(), size, fmt.as_ptr(), n)
+    } else {
+        snprintf(out.as_mut_ptr(), size, fmt.as_ptr(), width, n)
+    }
+}
+unsafe fn caller(out: &mut [i8]) {
+    write(out, bytemuck::cast_slice(b"%x\0"), 0, 32);
+    write(out, bytemuck::cast_slice(b"%*u\0"), 64, 7);
+}
+"#;
+    run_test(
+        code,
+        &["Argument::UInt", "Argument::Int", "&*(fmt)"],
+        &["snprintf(out."],
+    );
+    for input in [
+        code.replace("%x", "%s"),
+        code.replace("%x", "%n"),
+        code.replace("%x", "%lc"),
+        code.replace("%*u", "%2$u"),
+        code.replace("fmt.as_ptr(), n)", "fmt.as_ptr(), n as *const i8)"),
+    ] {
+        run_test(&input, &["snprintf(out."], &[]);
+    }
+}
+
+#[test]
 fn snprintf_uses_forwarded_bytes_for_matching_direct_callers() {
     let code = r#"
 extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
