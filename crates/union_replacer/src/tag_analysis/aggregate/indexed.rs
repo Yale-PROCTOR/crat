@@ -278,14 +278,25 @@ pub(super) fn plan<'tcx>(
 pub(super) fn guarded_calls<'tcx>(
     tcx: TyCtxt<'tcx>,
     block: &'tcx hir::Block<'tcx>,
-    base: &Expr<'_>,
+    base: &'tcx Expr<'tcx>,
     payload: Symbol,
     member: Symbol,
     guarded: &mut FxHashSet<HirId>,
     edits: &mut AstSuggestions<'tcx>,
 ) -> Option<String> {
-    let E::Unary(UnOp::Deref, ptr) = base.kind else { return None };
-    let id = local(ptr)?;
+    #[derive(PartialEq)]
+    enum Place {
+        Pointer(HirId),
+        Indexed(Slot),
+    }
+    let place = |obj: &'tcx Expr<'tcx>| {
+        let E::Unary(UnOp::Deref, ptr) = obj.kind else { return None };
+        Some(match local(ptr) {
+            Some(id) => Place::Pointer(id),
+            None => Place::Indexed(slot(tcx, obj)?.0),
+        })
+    };
+    let expected = place(base)?;
     let owner = block.hir_id.owner.def_id;
     let mut value = "__crat_payload".to_string();
     let source = tcx.sess.source_map().span_to_snippet(block.span).ok()?;
@@ -310,9 +321,8 @@ pub(super) fn guarded_calls<'tcx>(
             let E::Field(access, _) = arg.kind else { return None };
             let E::Field(inner, variant) = access.kind else { return None };
             let E::Field(obj, slot) = inner.kind else { return None };
-            let E::Unary(UnOp::Deref, p) = obj.kind else { return None };
             let types = tcx.typeck(owner);
-            if local(p) != Some(id)
+            if place(obj)? != expected
                 || slot.name != payload
                 || variant.name != member
                 || !types.expr_ty(arg).is_numeric()

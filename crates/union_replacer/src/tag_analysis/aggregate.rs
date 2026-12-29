@@ -80,22 +80,14 @@ fn constant(tcx: TyCtxt<'_>, expr: &Expr<'_>) -> Option<u128> {
 // member. Use binding identity, so a different object cannot supply it.
 fn guarded_read<'tcx>(
     tcx: TyCtxt<'tcx>,
-    field: &'tcx Expr<'tcx>,
-    payload: Symbol,
-    mapping: &FxHashMap<u128, Symbol>,
+    test: &'tcx Expr<'tcx>,
+    base: &'tcx Expr<'tcx>,
+    (payload, member): (Symbol, Symbol),
     name: Ident,
     guarded: &mut FxHashSet<HirId>,
     edits: &mut AstSuggestions<'tcx>,
 ) -> Option<()> {
     let source = |span| tcx.sess.source_map().span_to_snippet(span).ok();
-    let ExprKind::Field(base, _) = field.kind else { return None };
-    let Node::Expr(test) = tcx.parent_hir_node(field.hir_id) else { return None };
-    let ExprKind::Binary(op, lhs, rhs) = test.kind else { return None };
-    if op.node != BinOpKind::Eq {
-        return None;
-    }
-    let other = if field.hir_id == lhs.hir_id { rhs } else { lhs };
-    let member = mapping.get(&constant(tcx, other)?)?;
     let (_, Node::Expr(branch)) = tcx.hir_parent_iter(test.hir_id).find(
         |(_, node)| !matches!(node, Node::Expr(e) if matches!(e.kind, ExprKind::DropTemps(_))),
     )?
@@ -111,14 +103,14 @@ fn guarded_read<'tcx>(
         let ExprKind::Field(obj, slot) = inner.kind else { return None };
         let ExprKind::Path(QPath::Resolved(_, a)) = obj.kind else { return None };
         let ExprKind::Path(QPath::Resolved(_, b)) = base.kind else { return None };
-        if slot.name != payload || variant.name != *member || a.res != b.res || local.ty.is_some() {
+        if slot.name != payload || variant.name != member || a.res != b.res || local.ty.is_some() {
             return None;
         }
         guarded.insert(read.hir_id);
         edits.add(stmt.span, RemoveStmt);
         (source(local.pat.span)?, source(inner.span)?)
     } else {
-        let pat = indexed::guarded_calls(tcx, block, base, payload, *member, guarded, edits)?;
+        let pat = indexed::guarded_calls(tcx, block, base, payload, member, guarded, edits)?;
         (pat, format!("({}).{payload}", source(base.span)?))
     };
     let condition = expr!("if let {name}::{member}({pat}) = {place} {{}}");
@@ -196,10 +188,6 @@ pub(super) fn plan<'tcx>(
     for field in variants {
         declarations.push_str(&format!("{}({}),", field.ident, source(field.ty.span)?));
     }
-    edits.add(
-        def.span,
-        ReplaceItem(item!("pub enum {name} {{ {declarations} }}")),
-    );
     edits.add(record.span, RemoveFieldDef(tag.span));
     for (expr, members, init, active) in constructors {
         let value = members.iter().find(|f| f.ident.name == tag.ident.name)?;
@@ -212,8 +200,10 @@ pub(super) fn plan<'tcx>(
     }
 
     let mut guarded = FxHashSet::default();
+    let mut empty_store = None;
+    let mut empty_test = None;
     for &field in uses.fields.get(&parent)? {
-        let ExprKind::Field(_, id) = field.kind else { return None };
+        let ExprKind::Field(base, id) = field.kind else { return None };
         if id.name == payload
             && !matches!(tcx.parent_hir_node(field.hir_id),
             Node::Expr(e) if matches!(e.kind, ExprKind::Field(..)))
@@ -223,11 +213,63 @@ pub(super) fn plan<'tcx>(
         if id.name != tag.ident.name || initialized.contains(&field.hir_id) {
             continue;
         }
-        guarded_read(tcx, field, payload, &mapping, name, &mut guarded, edits)?;
+        let Node::Expr(op) = tcx.parent_hir_node(field.hir_id) else { return None };
+        let (value, equality) = match op.kind {
+            ExprKind::Assign(lhs, rhs, _) if lhs.hir_id == field.hir_id => {
+                (constant(tcx, rhs)?, None)
+            }
+            ExprKind::Binary(bin, lhs, rhs)
+                if matches!(bin.node, BinOpKind::Eq | BinOpKind::Ne) =>
+            {
+                let other = if field.hir_id == lhs.hir_id { rhs } else { lhs };
+                (constant(tcx, other)?, Some(bin.node == BinOpKind::Eq))
+            }
+            _ => return None,
+        };
+        if let Some(&member) = mapping.get(&value) {
+            if equality != Some(true) {
+                return None;
+            }
+            guarded_read(tcx, op, base, (payload, member), name, &mut guarded, edits)?;
+            continue;
+        }
+
+        // An indexed pool may also store and test a single unused state
+        // without an active union member.
+        if initialized.is_empty() {
+            return None;
+        }
+        let place = format!("({}).{payload}", source(base.span)?);
+        let (seen, replacement) = if let Some(equal) = equality {
+            (
+                &mut empty_test,
+                expr!(
+                    "(match {place} {{ {name}::Empty{value} => {equal}, _ => {} }})",
+                    !equal
+                ),
+            )
+        } else {
+            (&mut empty_store, expr!("{place} = {name}::Empty{value}"))
+        };
+        if seen.replace(value).is_some_and(|old| old != value) {
+            return None;
+        }
+        edits.add(op.span, ReplaceExpr(replacement));
     }
-    if guarded.is_empty() {
+    if guarded.is_empty() || empty_store != empty_test {
         return None;
     }
+    if let Some(value) = empty_store {
+        let empty = format!("Empty{value}");
+        if variants.iter().any(|v| v.ident.as_str() == empty) {
+            return None;
+        }
+        declarations.push_str(&empty);
+    }
+    edits.add(
+        def.span,
+        ReplaceItem(item!("pub enum {name} {{ {declarations} }}")),
+    );
 
     for &access in uses.fields.get(&union)? {
         let ExprKind::Field(base, member) = access.kind else { return None };
@@ -393,6 +435,72 @@ mod pool {
                 "(*item).data.link.left = 0; if (*item).kind",
             ),
             src.replace("(*n).kind = kind;", "let _seen = kind; (*n).kind = kind;"),
+        ] {
+            assert!(rewrite(&unsupported).is_none(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn recursive_calls_copy_only_the_guarded_indexed_slot() {
+        let src = INDEXED_SOURCE
+            .replace("let item = (*p).nodes.add(ix);", "let other = ix + 1;")
+            .replace("(*item)", "(*(*p).nodes.offset(ix as isize))");
+        let code = rewrite(&src).unwrap();
+        run_compiler_on_str(&code, utils::type_check).expect(&code);
+        assert_eq!(code.matches("offset(ix as isize)").count(), 1);
+        assert!(code.contains("walk(p, __crat_payload.left)"), "{code}");
+        assert!(code.contains("walk(p, __crat_payload.right)"), "{code}");
+
+        for unsupported in [
+            src.replace("ix as isize)).data", "other as isize)).data"),
+            src.replace("ix as isize)).data", "(ix + 1) as isize)).data"),
+            src.replace("let other = ix + 1;", "let other = p;")
+                .replace(
+                    "(*p).nodes.offset(ix as isize)).data",
+                    "(*other).nodes.offset(ix as isize)).data",
+                ),
+            src.replace("pub nodes:", "pub more: *mut Node, pub nodes:")
+                .replace(
+                    "nodes.offset(ix as isize)).data",
+                    "more.offset(ix as isize)).data",
+                ),
+        ] {
+            assert!(rewrite(&unsupported).is_none(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn indexed_vacant_slots_have_no_payload() {
+        let src = INDEXED_SOURCE
+            .replace(
+                "unsafe fn reserve",
+                "const VACANT: u32 = 9;
+                 unsafe fn clear(pool: *mut Pool, idx: usize) {
+                     if VACANT == (*(*pool).nodes.add(idx)).kind { return; }
+                     (*(*pool).nodes.add(idx)).kind = VACANT;
+                 }
+                 unsafe fn reserve",
+            )
+            .replace(
+                "let idx = (*pool).next;",
+                "while (*(*pool).nodes.add((*pool).next)).kind != VACANT {
+                     (*pool).next += 1;
+                 }
+                 let idx = (*pool).next;",
+            );
+        let code = rewrite(&src).unwrap();
+        run_compiler_on_str(&code, utils::type_check).expect(&code);
+        assert!(code.contains("Data::Empty9 => true"), "{code}");
+        assert!(code.contains("Data::Empty9 => false"), "{code}");
+        assert!(code.contains(".data = Data::Empty9;"), "{code}");
+        assert!(!code.contains(".kind"), "{code}");
+
+        for unsupported in [
+            src.replace("= VACANT;", "= LINK;"),
+            src.replace("= VACANT;", "= 10;"),
+            src.replace("!= VACANT", "!= 10"),
+            src.replace("!= VACANT", "!= LINK"),
+            src.replace("(*(*pool).nodes.add(idx)).kind = VACANT;", ""),
         ] {
             assert!(rewrite(&unsupported).is_none(), "{unsupported}");
         }
