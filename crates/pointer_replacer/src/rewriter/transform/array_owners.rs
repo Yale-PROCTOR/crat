@@ -153,21 +153,30 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             && hir_local_ids_in_expr(size).contains(&owner)
     }
 
-    // A by-value layout argument is sometimes copied from a borrowed record.
-    // Copy its scalar configuration, omitting each pointer that the callee
-    // overwrites unconditionally before any read. The old arrays stay owned by
-    // the original record.
+    // Copy the scalar configuration of a borrowed record, omitting only
+    // pointers that are overwritten unconditionally before any read.
     pub(super) fn overwrites_layout_field(&self, id: HirId, slot: StructFieldSlot) -> bool {
         let tcx = self.tcx;
         let Some(call) = parent_expr(tcx, id) else { return false };
+        if matches!(call.kind, hir::ExprKind::Assign(..)) {
+            return self.reinitializes_stored_field(call, slot).is_some();
+        }
         let hir::ExprKind::Call(_, args) = call.kind else { return false };
         let Some(pos) = args.iter().position(|e| e.hir_id == id) else { return false };
         let Some(did) = hir_called_local_fn(tcx, call) else { return false };
         let Some(param) = callee_input_param_binding(tcx, did, pos) else { return false };
         let body = tcx.hir_body_owned_by(did);
         let hir::ExprKind::Block(block, _) = body.value.kind else { return false };
-        for path in path_uses(tcx, Res::Local(param)) {
+        let uses = path_uses(tcx, Res::Local(param));
+        for &path in &uses {
             let Some(field) = parent_expr(tcx, path) else { return false };
+            if let hir::ExprKind::Assign(_, rhs, _) = field.kind {
+                // The callee moves its by-value parameter into fresh storage
+                // before allocating the fields there.
+                return rhs.hir_id == path
+                    && uses.last() == Some(&path)
+                    && self.reinitializes_stored_field(field, slot).is_some();
+            }
             let Some(read) = hir_struct_field_slot(tcx, field) else { return false };
             if read != slot {
                 continue;
@@ -180,7 +189,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     matches!(s.kind,
                     hir::StmtKind::Semi(stmt) if stmt.hir_id == assign.hir_id)
                 })
-                && !path_uses(tcx, Res::Local(param)).into_iter().any(|p| {
+                && !uses.iter().any(|&p| {
                     rhs.span.contains(tcx.hir_span(p))
                         && parent_expr(tcx, p)
                             .and_then(|e| hir_struct_field_slot(tcx, e))
@@ -190,30 +199,109 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         false
     }
 
-    pub(super) fn rewrite_layout_arguments(
+    fn allocated_field(
         &self,
-        args: &mut [P<Expr>],
-        original: &[hir::Expr<'tcx>],
-    ) {
-        for (arg, input) in args.iter_mut().zip(original) {
-            let Some(fields) = self.resized_arrays.layouts.get(&input.hir_id) else { continue };
-            let ty = self.ty_name(self.tcx.typeck(input.hir_id.owner).expr_ty(input));
-            let mut names = fields
-                .iter()
-                .map(|slot| {
-                    let field = self.tcx.adt_def(slot.struct_did).non_enum_variant().fields
-                        [FieldIdx::from_usize(slot.field_index)]
-                    .name;
-                    format!("{field}: Default::default()")
-                })
-                .collect::<Vec<_>>();
-            names.sort();
-            **arg = utils::expr!(
-                "{ty} {{ {}, ..{} }}",
-                names.join(", "),
-                pprust::expr_to_string(arg)
-            );
+        stmt: &hir::Stmt<'tcx>,
+        dst: HirId,
+    ) -> Option<(StructFieldSlot, &'tcx hir::Expr<'tcx>)> {
+        let hir::StmtKind::Semi(write) = stmt.kind else { return None };
+        let hir::ExprKind::Assign(field, rhs, _) = write.kind else { return None };
+        let hir::ExprKind::Field(base, _) = field.kind else { return None };
+        if hir_direct_raw_deref_local_id(base)? != dst || !resized_arrays::allocation(self.tcx, rhs)
+        {
+            return None;
         }
+        Some((hir_struct_field_slot(self.tcx, field)?, rhs))
+    }
+
+    fn reinitializes_stored_field(
+        &self,
+        store: &'tcx hir::Expr<'tcx>,
+        slot: StructFieldSlot,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let hir::ExprKind::Assign(lhs, _, _) = store.kind else { return None };
+        let mut dst = hir_direct_raw_deref_local_id(lhs)?;
+        let hir::Node::Stmt(stmt) = tcx.parent_hir_node(store.hir_id) else { return None };
+        let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
+        let pos = block.stmts.iter().position(|s| s.hir_id == stmt.hir_id)?;
+        let (mut prev, earlier) = block.stmts[..pos].split_last()?;
+        if boxed_init::null_return(tcx, prev, dst).is_some() {
+            prev = earlier.last()?;
+        }
+        let hir::StmtKind::Let(local) = prev.kind else { return None };
+        let hir::PatKind::Binding(_, binding, _, _) = local.pat.kind else { return None };
+        let init = local.init?;
+        let record = tcx.typeck(dst.owner).expr_ty(lhs);
+        if binding != dst
+            || hir_called_local_fn(tcx, init).is_some()
+            || !hir_supports_scalar_box_allocator_root(tcx, record, init)
+        {
+            return None;
+        }
+
+        // The first operation may be an unconditional call to an initializer,
+        // including the left operand of a success check.
+        let mut writes = &block.stmts[pos + 1..];
+        let (hir::StmtKind::Semi(first) | hir::StmtKind::Expr(first)) = writes.first()?.kind else {
+            return None;
+        };
+        let call = if let hir::ExprKind::If(cond, ..) = first.kind {
+            let cond = utils::hir::unwrap_drop_temps(cond);
+            if let hir::ExprKind::Binary(_, left, _) = cond.kind {
+                left
+            } else {
+                cond
+            }
+        } else {
+            first
+        };
+        if let hir::ExprKind::Call(_, [arg]) = call.kind {
+            if hir_unwrapped_local_id(arg)? != dst {
+                return None;
+            }
+            let did = hir_called_local_fn(tcx, call)?;
+            dst = callee_input_param_binding(tcx, did, 0)?;
+            let hir::ExprKind::Block(body, _) = tcx.hir_body_owned_by(did).value.kind else {
+                return None;
+            };
+            writes = body.stmts;
+        }
+        let name = tcx.adt_def(slot.struct_did).non_enum_variant().fields
+            [FieldIdx::from_usize(slot.field_index)]
+        .name;
+        for stmt in writes {
+            let (field, rhs) = self.allocated_field(stmt, dst)?;
+            if hir_local_ids_outside_top_level_field_projections(rhs).contains(&dst)
+                || hir_top_level_field_projection_uses_in_expr(rhs).contains(&(dst, name))
+            {
+                return None;
+            }
+            if field == slot {
+                return Some(());
+            }
+        }
+        None
+    }
+
+    pub(super) fn rewrite_layout_copy(&self, expr: &mut Expr, input: &hir::Expr<'tcx>) {
+        let Some(fields) = self.resized_arrays.layouts.get(&input.hir_id) else { return };
+        let ty = self.ty_name(self.tcx.typeck(input.hir_id.owner).expr_ty(input));
+        let mut names = fields
+            .iter()
+            .map(|slot| {
+                let field = self.tcx.adt_def(slot.struct_did).non_enum_variant().fields
+                    [FieldIdx::from_usize(slot.field_index)]
+                .name;
+                format!("{field}: Default::default()")
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        *expr = utils::expr!(
+            "{ty} {{ {}, ..{} }}",
+            names.join(", "),
+            pprust::expr_to_string(expr)
+        );
     }
 
     pub(super) fn array_suffix(&self, field: HirId, uses: &[HirId]) -> Option<(HirId, PtrKind)> {
@@ -228,14 +316,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if base.hir_id != field || !matches!(method.ident.as_str(), "offset" | "add") {
             return None;
         }
-        if let Some(kind @ (PtrKind::Slice(false) | PtrKind::SliceCursor(false))) =
-            self.effective_ptr_kind(local)
-        {
-            return Some((local, kind));
-        }
-        if self.effective_ptr_kind(local) != Some(PtrKind::Raw(true)) {
-            return None;
-        }
+        let kind = match self.effective_ptr_kind(local)? {
+            kind @ (PtrKind::Slice(false) | PtrKind::SliceCursor(false)) => {
+                return Some((local, kind));
+            }
+            kind @ (PtrKind::Slice(true) | PtrKind::SliceCursor(true)) => kind,
+            PtrKind::Raw(true) => PtrKind::SliceCursor(true),
+            _ => return None,
+        };
         let mut end = init.span.hi();
         for id in path_uses(tcx, Res::Local(local)) {
             let usage = parent_expr(tcx, id)?;
@@ -256,7 +344,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }) {
             return None;
         }
-        Some((local, PtrKind::SliceCursor(true)))
+        Some((local, kind))
     }
 
     pub(super) fn returned_array_field(
@@ -353,6 +441,58 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some((param, pending))
     }
 
+    // Null tests of freshly allocated, non-optional boxed slices become false.
+    // A helper that calls the destructor only in this branch borrows the record.
+    fn infallible_array_cleanup(&self, owner: HirId, cleanup: LocalDefId) -> Option<HirId> {
+        fn checks(
+            tcx: TyCtxt<'_>,
+            e: &hir::Expr<'_>,
+            owner: HirId,
+            fields: &FxHashSet<StructFieldSlot>,
+        ) -> bool {
+            match utils::hir::unwrap_drop_temps(e).kind {
+                hir::ExprKind::Binary(op, a, b) if op.node == hir::BinOpKind::Or => {
+                    checks(tcx, a, owner, fields) && checks(tcx, b, owner, fields)
+                }
+                hir::ExprKind::MethodCall(m, field, [], _) if m.ident.as_str() == "is_null" => {
+                    matches!(field.kind, hir::ExprKind::Field(base, _)
+                        if hir_direct_raw_deref_local_id(base) == Some(owner))
+                        && hir_struct_field_slot(tcx, field)
+                            .is_some_and(|slot| fields.contains(&slot))
+                }
+                _ => false,
+            }
+        }
+        let tcx = self.tcx;
+        let body = tcx.hir_body_owned_by(owner.owner.def_id);
+        let hir::ExprKind::Block(block, _) = body.value.kind else { return None };
+        let mut fields = FxHashSet::default();
+        for stmt in block.stmts {
+            if let Some((slot, _)) = self.allocated_field(stmt, owner) {
+                if self.field_ptr_kind(slot) == Some(PtrKind::BoxedSlice) {
+                    fields.insert(slot);
+                }
+                continue;
+            }
+            let (hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e)) = stmt.kind else { return None };
+            let hir::ExprKind::If(cond, yes, None) = e.kind else { return None };
+            let hir::ExprKind::Block(then, _) = yes.kind else { return None };
+            let [first, ..] = then.stmts else { return None };
+            let hir::StmtKind::Semi(call) = first.kind else { return None };
+            let hir::ExprKind::Call(_, [arg]) = call.kind else { return None };
+            return (hir_called_local_fn(tcx, call) == Some(cleanup)
+                && hir_unwrapped_local_id(arg) == Some(owner)
+                && checks(tcx, cond, owner, &fields)
+                && path_uses(tcx, Res::Local(owner)).into_iter().all(|p| {
+                    p == arg.hir_id
+                        || parent_expr(tcx, p)
+                            .is_some_and(|e| hir_direct_raw_deref_local_id(e) == Some(owner))
+                }))
+            .then_some(stmt.hir_id);
+        }
+        None
+    }
+
     // Work backwards from all calls to the destructor until we encounter
     // fresh record allocations, then check every use of every factory.
     pub(super) fn try_array_owner_cleanup(
@@ -369,14 +509,27 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let ty::RawPtr(inner, Mutability::Mut) = *ty.kind() else { return None };
         let mut constructors = FxHashSet::default();
         let mut owners = FxHashSet::default();
+        let mut guards = Vec::new();
         let mut allocated = false;
         while let Some(owner) = pending.pop() {
+            let did = owner.owner.def_id;
+            if matches!(tcx.parent_hir_node(owner), hir::Node::Param(_)) {
+                if self.sig_decs.data.get(&did)?.signature_locked
+                    || is_c_exposed_fn(tcx, did, exposed)
+                {
+                    return None;
+                }
+                guards.push((
+                    self.infallible_array_cleanup(owner, cleanup)?,
+                    boxed_init::Action::Remove,
+                ));
+                continue;
+            }
             if !owners.insert(owner) {
                 continue;
             }
             let hir::Node::LetStmt(local) = tcx.parent_hir_node(owner) else { return None };
             let init = local.init?;
-            let did = owner.owner.def_id;
             if tcx.typeck(did).node_type(owner) != ty || tcx.typeck(did).expr_ty(init) != ty {
                 return None;
             }
@@ -423,6 +576,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
             }
         }
+        self.boxed_init.extend(guards);
         for did in constructors {
             self.sig_decs
                 .data

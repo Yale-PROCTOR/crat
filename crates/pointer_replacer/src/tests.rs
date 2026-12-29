@@ -1356,6 +1356,77 @@ pub unsafe fn use_buffers(n: usize) -> i32 {
 }
 
 #[test]
+fn array_layout_stored_before_allocating_fields() {
+    let code = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+#[derive(Clone, Copy)]
+struct Pair { len: usize, left: *mut i32, right: *mut i32 }
+unsafe fn allocate(layout: Pair) -> *mut Pair {
+    let mut p = malloc(core::mem::size_of::<Pair>()) as *mut Pair;
+    if p.is_null() { return 0 as *mut Pair; }
+    *p = layout;
+    (*p).left = malloc((*p).len * core::mem::size_of::<i32>()) as *mut i32;
+    (*p).right = malloc((*p).len * core::mem::size_of::<i32>()) as *mut i32;
+    return p;
+}
+unsafe fn fill(p: *mut Pair) -> i32 {
+    (*p).left = malloc((*p).len * core::mem::size_of::<i32>()) as *mut i32;
+    (*p).right = malloc((*p).len * core::mem::size_of::<i32>()) as *mut i32;
+    return 1;
+}
+unsafe fn duplicate(src: *const Pair) -> *mut Pair {
+    let mut p = malloc(core::mem::size_of::<Pair>()) as *mut Pair;
+    if p.is_null() { return 0 as *mut Pair; }
+    *p = *src;
+    if fill(p) == 0 { return 0 as *mut Pair; }
+    *(*p).left.add(0) = *(*src).left.add(0);
+    *(*p).right.add(0) = *(*src).right.add(0);
+    return p;
+}
+unsafe fn destroy(mut p: *mut Pair) {
+    if p.is_null() { return; }
+    free((*p).left as *mut c_void);
+    free((*p).right as *mut c_void);
+    free(p as *mut c_void);
+}
+unsafe fn use_pair(src: *const Pair) {
+    let mut a = allocate(*src);
+    let mut b = duplicate(src);
+    destroy(a);
+    destroy(b);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "left: Default::default()",
+            "right: Default::default()",
+            "Option<Box<crate::Pair>>",
+        ],
+        &["as *mut i32", "free(p as"],
+    );
+    run_test(
+        &code.replace("if fill(p)", "if (*p).len > 0 && fill(p)"),
+        &["left: *mut i32", "right: *mut i32"],
+        &["left: Default::default()", "right: Default::default()"],
+    );
+    run_test(
+        &code.replacen(
+            "left = malloc((*p).len",
+            "left = malloc(*(*p).right.add(0) as usize",
+            1,
+        ),
+        &["left: Default::default()", "right: *mut i32"],
+        &["right: Default::default()"],
+    );
+}
+
+#[test]
 fn array_layout_read_before_overwrite_cannot_discard_original_field() {
     run_test(
         r#"
@@ -1461,8 +1532,7 @@ unsafe fn visit(t: *mut Table, i: usize) {{
 
 #[test]
 fn advancing_read_cursor_can_measure_distance_to_owned_array_field() {
-    run_test(
-        r#"
+    let code = r#"
 use core::ffi::c_void;
 extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -1486,10 +1556,27 @@ unsafe fn sum(p: *const Samples, n: usize) -> f64 {
     total
 }
 unsafe fn destroy(p: *mut Samples) { free((*p).values as *mut c_void); }
-"#,
-        &["values: Box<[f64]>", "cursor: &[f64]", "wrapping_sub("],
-        &[".offset_from(", "from_raw_parts", ".offset(1)"],
+"#;
+    let rows = code.replace("total += *cursor;","let stride = (n - i).min(2); for j in 0..stride { total += *cursor.offset(j as isize); }")
+        .replace("offset(1)", "offset(stride as isize)")
+        .replace("i += 1;", "i += stride;");
+    let update = rows.replace(
+        "unsafe fn sum(",
+        r#"
+unsafe fn adjust(p: *mut Samples, start: usize, width: usize) {
+    let row = (*p).values.offset(start as isize);
+    *row.offset(0) += 1.;
+    for i in 1..width { *row.offset(i as isize) += 1.; }
+}
+unsafe fn sum("#,
     );
+    for source in [code, &rows, &update] {
+        run_test(
+            source,
+            &["values: Box<[f64]>", "cursor: &[f64]", "wrapping_sub("],
+            &[".offset_from(", "from_raw_parts", ".offset("],
+        );
+    }
 }
 
 #[test]
@@ -10547,6 +10634,68 @@ pub unsafe fn use_value(m: *mut Model, x: *const f64) -> f64 {
         &["-> &'buffer [f64]", "[0]"],
         &[".as_ptr()", "from_raw_parts"],
     );
+}
+
+#[test]
+fn array_helper_cleanup_requires_infallible_field_allocations() {
+    let code = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(bytes: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+struct Buffer { len: usize, x: *mut i32, y: *mut i32 }
+unsafe fn init(b: *mut Buffer) -> i32 {
+    (*b).x = malloc((*b).len * core::mem::size_of::<i32>()) as *mut i32;
+    (*b).y = malloc((*b).len * core::mem::size_of::<i32>()) as *mut i32;
+    if (*b).x.is_null() || (*b).y.is_null() {
+        release(b);
+        return 0;
+    }
+    return 1;
+}
+unsafe fn make(n: usize) -> *mut Buffer {
+    let b = malloc(core::mem::size_of::<Buffer>()) as *mut Buffer;
+    if b.is_null() { return 0 as *mut Buffer; }
+    (*b).len = n;
+    if init(b) == 0 { return 0 as *mut Buffer; }
+    *(*b).x.add(0) = 1;
+    *(*b).y.add(0) = 2;
+    return b;
+}
+unsafe fn release(b: *mut Buffer) {
+    if b.is_null() { return; }
+    free((*b).x as *mut c_void);
+    free((*b).y as *mut c_void);
+    free(b as *mut c_void);
+}
+pub unsafe fn work(n: usize) { let p = make(n); release(p); }
+"#;
+    run_test(
+        code,
+        &[
+            "x: Box<[i32]>",
+            "release(mut b: Option<Box<crate::Buffer>>)",
+            "release((p).take())",
+        ],
+        &["Box::from_raw", "return 0;", "as *mut Buffer"],
+    );
+    for fallible in [
+        code.replace(
+            "if (*b).x.is_null()",
+            "if (*b).len == 0 || (*b).x.is_null()",
+        ),
+        code.replace("(*b).len = n;", "(*b).len = n; (*b).x = 0 as *mut i32;"),
+    ] {
+        run_test(
+            &fallible,
+            &["return 0;"],
+            &[
+                "release(mut b: Option<Box<crate::Buffer>>)",
+                "release((p).take())",
+            ],
+        );
+    }
 }
 
 #[test]

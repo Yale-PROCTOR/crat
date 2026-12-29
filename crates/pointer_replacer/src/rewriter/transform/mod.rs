@@ -1471,7 +1471,6 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 let hir::ExprKind::Call(func, hargs) = hir_expr.kind else {
                     panic!("{hir_expr:?}")
                 };
-                self.rewrite_layout_arguments(args, hargs);
                 if self
                     .resized_arrays
                     .temporary_growth
@@ -2182,6 +2181,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         }
                     }
                 }
+                self.rewrite_layout_copy(expr, hir_expr);
             }
             ExprKind::Cast(inner, cast_ty) => {
                 let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx) else { return };

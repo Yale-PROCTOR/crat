@@ -116,7 +116,11 @@ pub(super) fn raw_storage(tcx: TyCtxt<'_>) -> FxHashMap<HirId, DecisionReason> {
     storage.1
 }
 
-fn null_return<'tcx>(tcx: TyCtxt<'tcx>, stmt: &hir::Stmt<'tcx>, owner: HirId) -> Option<HirId> {
+pub(super) fn null_return<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    stmt: &hir::Stmt<'tcx>,
+    owner: HirId,
+) -> Option<HirId> {
     let (hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e)) = stmt.kind else { return None };
     let hir::ExprKind::If(cond, yes, None) = e.kind else { return None };
     let hir::ExprKind::MethodCall(m, base, [], _) = utils::hir::unwrap_drop_temps(cond).kind else {

@@ -584,10 +584,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     "offset_from" if same_place(base, arg) => {
                         origins.push(hir_unwrap_casts(arg).hir_id);
                     }
-                    "add" | "offset"
-                        if hir_is_literal_one(tcx, arg)
-                            && matches!(parent_expr(tcx, e.hir_id)?.kind, E::Assign(lhs, _, _) if hir_unwrapped_local_id(lhs)==Some(id)) =>
-                        {}
+                    "add" | "offset" if !hir_expr_is_syntactically_negative(tcx, arg) => {
+                        let use_expr = parent_expr(tcx, e.hir_id)?;
+                        match use_expr.kind {
+                            E::Assign(lhs, _, _) if hir_unwrapped_local_id(lhs) == Some(id) => {}
+                            E::Unary(hir::UnOp::Deref, _)
+                                if matches!(self.expr_ctx(use_expr), ExprCtx::Rvalue) => {}
+                            _ => return None,
+                        }
+                    }
                     _ => return None,
                 },
                 _ => return None,
