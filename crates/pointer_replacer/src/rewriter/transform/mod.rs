@@ -5070,12 +5070,27 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
         }
 
-        // A newly raw parameter can expose the same round trip in its callers.
+        // An intermediate binding (for example the result of choosing
+        // between two pointers) can make the same lossy round trip.
+        for (&id, &kind) in &self.ptr_kinds {
+            if matches!(kind, PtrKind::Slice(_))
+                && matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_))
+                && let ty = tcx.typeck(id.owner).node_type(id)
+                && let ty::RawPtr(_, m) = ty.kind()
+                && raw_pointer_pointee_is_local_struct(tcx, ty)
+            {
+                candidates.push((id, PtrKind::Raw(m.is_mut())));
+            }
+        }
+
+        // Newly raw parameters and locals can expose the same round trip upstream.
         loop {
             let prev = candidates.len();
             candidates.retain(|&(id, kind)| {
                 let Some(reason) = self.forwarded_raw_use(id) else { return true };
-                if force_signature_input_raw_for_binding(tcx, &mut self.sig_decs, id) {
+                if matches!(tcx.parent_hir_node(id), hir::Node::LetStmt(_))
+                    || force_signature_input_raw_for_binding(tcx, &mut self.sig_decs, id)
+                {
                     self.set_ownership_binding(id, kind, reason);
                 }
                 false
@@ -5090,8 +5105,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let mut reason = None;
         for path in path_uses(self.tcx, Res::Local(id)) {
             let path = self.skip_identity_casts(path);
+            if let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(path)
+                && let hir::PatKind::Binding(_, dest, _, _) = stmt.pat.kind
+                && matches!(self.effective_ptr_kind(dest), Some(PtrKind::Raw(_)))
+            {
+                reason = Some(DecisionReason::RawStoragePointer);
+                continue;
+            }
             let parent = parent_expr(self.tcx, path)?;
             match parent.kind {
+                hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == path => {}
+                hir::ExprKind::Binary(op, ..)
+                    if matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne) => {}
                 hir::ExprKind::Assign(lhs, rhs, _)
                     if rhs.hir_id == path
                         && matches!(lhs.kind, hir::ExprKind::Field(..))
@@ -5933,6 +5958,19 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return PtrKind::Raw(m);
         }
         let mut pe = if let Some(pe) = self.ptr_expr(e, hir_e) {
+            pe
+        } else if matches!(
+            ctx,
+            PtrCtx::Rhs(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
+        ) && let ExprKind::AddrOf(_, _, value) = &e.kind
+            && let hir::ExprKind::AddrOf(_, _, hvalue) = hir_e.kind
+            && let ty = typeck.expr_ty(hvalue)
+            && (ty.is_numeric() || ty.is_bool() || ty.is_char())
+        {
+            // A borrowed scalar expression, including a nonzero literal, is
+            // one element. It is not a nullable raw pointer of unknown extent.
+            let mut pe = PtrExpr::new(value, hvalue, ty, PtrExprBaseKind::Other);
+            pe.addr_of = true;
             pe
         } else if let Some((rhs_inner_ty, rhs_mut)) = unwrap_ptr_from_mir_ty(rhs_ty) {
             let lhs_inner_ty =

@@ -114,6 +114,16 @@ impl std::fmt::Display for Statistics {
 }
 
 pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
+    let (stats, result) = rewrite(conf, verbose, tcx);
+    result.apply();
+    stats
+}
+
+fn rewrite(
+    conf: &Config,
+    verbose: bool,
+    tcx: TyCtxt<'_>,
+) -> (Statistics, utils::ast::TransformationResult) {
     let mut stat = Statistics::default();
     let start = std::time::Instant::now();
 
@@ -279,7 +289,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         if verbose {
             println!("No candidates");
         }
-        return stat;
+        return (stat, utils::ast::TransformationResult(vec![]));
     }
     if verbose {
         println!("{} candidates:", unions.len());
@@ -305,8 +315,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
                 unions.len()
             );
         }
-        render_edits(tcx, edits).apply();
-        return stat;
+        return (stat, render_edits(tcx, edits));
     }
 
     let start = std::time::Instant::now();
@@ -557,11 +566,15 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
                 all_fields.remove(variant);
             }
             let mut empty_tags = vec![];
+            // Every accessed member needs an accessor. Remaining tag values
+            // can only identify a member if there is exactly one unmatched.
+            if all_fields.len() > 1 || (!all_fields.is_empty() && all_tags.is_empty()) {
+                continue;
+            }
             if !all_tags.is_empty() {
                 if verbose {
                     println!("  {all_fields:?}: {all_tags:?}");
                 }
-                assert!(all_fields.len() <= 1, "{all_fields:?} {all_tags:?}");
                 let tags: Vec<_> = all_tags.into_iter().collect();
                 if let Some(variant) = all_fields.into_iter().next() {
                     for tag in &tags {
@@ -660,7 +673,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         if verbose {
             println!("No tagged union identified");
         }
-        return stat;
+        return (stat, utils::ast::TransformationResult(vec![]));
     }
 
     let start = std::time::Instant::now();
@@ -1026,10 +1039,10 @@ impl {} {{
         }
     }
 
-    render_edits(tcx, suggestions).apply();
+    let result = render_edits(tcx, suggestions);
 
     stat.transformation = start.elapsed().as_millis() as usize;
-    stat
+    (stat, result)
 }
 
 fn render_edits<'tcx>(
@@ -1046,6 +1059,60 @@ fn render_edits<'tcx>(
     );
     trans_visitor.assert_finished();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use utils::compilation::run_compiler_on_str;
+
+    use super::*;
+
+    const NESTED: &str = r#"
+pub mod outer {
+    pub mod inner {
+        #[derive(Copy, Clone)]
+        pub struct Arg { pub tag: u8, pub value: C2RustUnnamed }
+        #[derive(Copy, Clone)]
+        pub union C2RustUnnamed { pub x: i32, pub y: u32 }
+        pub unsafe fn read(arg: *const Arg, kind: u8) -> i32 {
+            if (*arg).tag != kind { return -1; }
+            match kind {
+                1 => (*arg).value.x,
+                2 => (*arg).value.y as i32,
+                _ => -1,
+            }
+        }
+        pub unsafe fn call(x: i32, y: u32) -> i32 {
+            let args = [Arg { tag: 1, value: C2RustUnnamed { x: x } },
+                        Arg { tag: 2, value: C2RustUnnamed { y: y } }];
+            read(args.as_ptr(), 1) + read(args.as_ptr().add(1), 2)
+        }
+    }
+}
+"#;
+
+    #[test]
+    fn nested_union_and_helpers_stay_in_their_module() {
+        let (stats, result) =
+            run_compiler_on_str(NESTED, |tcx| rewrite(&Config::default(), false, tcx)).unwrap();
+        assert_eq!(stats.tagged_unions, 1);
+        let code = &result.0[0].1;
+        assert!(code.contains("enum C2RustUnnamed"), "{code}");
+        assert!(code.contains("fn set_tag("), "{code}");
+        run_compiler_on_str(code, utils::type_check).expect(code);
+    }
+
+    #[test]
+    fn retains_union_when_read_member_has_no_known_tag() {
+        let source = NESTED
+            .replace("pub y: u32", "pub y: u32, pub z: i32")
+            .replace("_ => -1", "3 => (*arg).value.z, _ => -1");
+        let (stats, result) =
+            run_compiler_on_str(&source, |tcx| rewrite(&Config::default(), false, tcx)).unwrap();
+        assert_eq!(stats.candidates, 1);
+        assert_eq!(stats.tagged_unions, 0);
+        assert!(result.0.is_empty());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2645,7 +2712,9 @@ fn get_expr_context<'tcx>(
                 (ExprContext::Value, expr)
             }
         }
-        Node::ExprField(_) | Node::Stmt(_) | Node::Block(_) => (ExprContext::Value, expr),
+        Node::ExprField(_) | Node::Stmt(_) | Node::Block(_) | Node::Arm(_) => {
+            (ExprContext::Value, expr)
+        }
         _ => unreachable!("{:?}", parent),
     }
 }

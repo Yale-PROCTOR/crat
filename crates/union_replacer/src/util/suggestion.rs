@@ -124,7 +124,7 @@ macro_rules! define_ast_edit {
 }
 
 define_ast_edit!(
-    // Handled by visit_crate
+    // Handled by flat_map_item
     AppendAfterItem(Item),
     FlatMapItemsWithAttrs(ThinVec<P<Item>>), /* Given a item's span, replace it with these items. Leave the original Attributes to the first item. */
     // Handled by visit_item

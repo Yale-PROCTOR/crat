@@ -1197,6 +1197,24 @@ unsafe fn caller(group: *mut Group) {
 }
 
 #[test]
+fn borrowed_scalar_literals_provide_one_element_slices() {
+    run_test(
+        r#"
+unsafe fn read(p: *const i32, i: isize) -> i32 { *p.offset(i) }
+unsafe fn example() -> i32 {
+    read(&123i32 as *const i32, 0) + read(&0i32, 0) + read(&-7i32, 0)
+}
+"#,
+        &[
+            "std::slice::from_ref(&(123i32))",
+            "std::slice::from_ref(&(0i32))",
+            "std::slice::from_ref(&(-7i32))",
+        ],
+        &[".is_null()", "from_raw_parts"],
+    );
+}
+
+#[test]
 fn nullable_record_forwarding_preserves_null_and_nonnull_empty_addresses() {
     run_test(
         r#"
@@ -1231,6 +1249,43 @@ unsafe fn update(s: *mut Store, active: *mut Cell, i: usize) {
             "active: &mut [crate::Cell]",
         ],
         &["(item).as_mut_ptr()", "(other).as_mut_ptr()"],
+    );
+}
+
+#[test]
+fn nullable_record_forwarding_through_a_conditional_local_keeps_pointer_identity() {
+    run_test(
+        r#"
+pub struct Cell { pub code: i32 }
+pub union Store { pub data: *mut Cell, pub index: usize }
+extern "C" { fn choose(p: *mut *mut Cell) -> bool; }
+unsafe fn load(s: *mut Store, i: isize) -> i32 {
+    if (*s).data.is_null() { return -1; }
+    (*(*s).data.offset(i)).code += 1;
+    (*(*s).data.offset(i)).code
+}
+unsafe fn save(s: *mut Store, value: *mut Cell) { (*s).data = value; }
+unsafe fn select(s: *mut Store, incoming: *mut Cell) {
+    let mut item: *mut Cell = incoming;
+    let mut selected: *mut Cell = 0 as *mut Cell;
+    selected = if choose(&mut item) { item } else { 0 as *mut Cell };
+    if (*s).data != selected { save(s, selected); }
+    (*s).data = selected;
+}
+unsafe fn caller(s: *mut Store) {
+    select(s, 0 as *mut Cell);
+    let mut buf: [Cell; 0] = [];
+    select(s, buf.as_mut_ptr());
+}
+"#,
+        &[
+            "selected: *mut crate::Cell",
+            ".data = selected;",
+            "incoming: *mut crate::Cell",
+            "std::ptr::null_mut()",
+            "(buf).as_mut_ptr()",
+        ],
+        &["(selected).as_mut_ptr()", "(incoming).as_mut_ptr()"],
     );
 }
 
@@ -5545,6 +5600,64 @@ unsafe fn init(r: *mut Row, n: usize) { (*r).data = calloc(n, 1) as *mut u8; }
 unsafe fn set(r: *mut Row, i: usize) { *(*r).data.offset(i as isize) = 42; }
 unsafe fn release(r: *mut Row) { free((*r).data as *mut _); }
 "#;
+
+#[test]
+fn writes_through_const_record_fields_require_mutable_receivers_and_callers() {
+    let driver = r#"
+unsafe fn write(r: *const Row, i: usize) { *(*r).data.offset(i as isize) += 1; }
+unsafe fn forward(r: *const Row) { write(r, 0); }
+unsafe fn read(r: *const Row) -> u8 { *(*r).data.offset(0) }
+unsafe fn example() -> u8 {
+    let mut row = Row { data: 0 as *mut u8 };
+    init(&mut row, 5);
+    forward(&mut row);
+    let v = read(&row);
+    release(&mut row);
+    v
+}
+"#;
+    run_test(
+        &format!("{ALLOCATED_ROW}{driver}"),
+        &[
+            "Box<[u8]>",
+            "fn write(mut r: &mut crate::Row",
+            "fn forward(mut r: &mut crate::Row",
+            "fn read(r: &crate::Row",
+        ],
+        &["data: *mut", ".offset("],
+    );
+}
+
+#[test]
+fn element_reborrow_through_addr_of_deref_follows_the_local_mutability() {
+    let driver = r#"
+unsafe fn access(r: *mut Row, i: isize) -> u8 {
+    if r.is_null() { return 0; }
+    let mut cell: *mut u8 = &mut *(*r).data.offset(i) as *mut u8;
+    *cell = 7;
+    let other: *const u8 = &mut *(*r).data.offset(i) as *mut u8;
+    *other
+}
+unsafe fn caller() -> u8 {
+    let mut row = Row { data: 0 as *mut u8 };
+    init(&mut row, 2);
+    let n = access(&mut row, 1);
+    release(&mut row);
+    n
+}
+"#;
+    run_test(
+        &format!("{ALLOCATED_ROW}{driver}"),
+        &[
+            "Box<[u8]>",
+            "cell: &mut u8",
+            "other: &u8",
+            "(r).as_deref_mut().unwrap()).data",
+            "(r).as_deref().unwrap()).data",
+        ],
+        &["data: *mut", ".offset("],
+    );
+}
 
 #[test]
 fn allocated_array_field_is_owned_across_init_write_read_and_release() {

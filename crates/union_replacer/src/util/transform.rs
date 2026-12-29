@@ -6,7 +6,6 @@ use rustc_ast::{
 };
 use rustc_span::source_map::SourceMap;
 use smallvec::smallvec;
-use thin_vec::ThinVec;
 
 use super::suggestion::{AstEdit, AstEditKind, AstSuggestion, AstSuggestions};
 
@@ -45,44 +44,29 @@ impl<'tcx> TransformVisitor<'tcx> {
 }
 
 impl MutVisitor for TransformVisitor<'_> {
-    fn visit_crate(&mut self, krate: &mut Crate) {
-        mut_visit::walk_crate(self, krate);
-        let new_items: ThinVec<_> = krate
-            .items
-            .drain(..)
-            .flat_map(|item| {
-                let item_span = item.span;
-                let mut append_vec: ThinVec<_> = vec![item].into();
-                let edit_vec = self.suggestions.pop_by_kind(
-                    item_span,
-                    vec![
-                        AstEditKind::AppendAfterItem,
-                        AstEditKind::FlatMapItemsWithAttrs,
-                    ],
-                );
-                for edit in edit_vec {
-                    match edit.action {
-                        AstEdit::AppendAfterItem(new_item) => {
-                            self.updated = true;
-                            append_vec.push(P(new_item));
-                        }
-                        AstEdit::FlatMapItemsWithAttrs(mut new_items) => {
-                            self.updated = true;
-                            let mut orig_item = append_vec.swap_remove(0);
-                            if let Some(first_item) = new_items.first_mut() {
-                                first_item.attrs = orig_item.attrs.drain(..).collect();
-                            }
-                            append_vec = new_items;
-                        }
-                        _ => {
-                            unreachable!();
-                        }
+    fn flat_map_item(&mut self, item: P<Item>) -> smallvec::SmallVec<[P<Item>; 1]> {
+        let span = item.span;
+        let mut items = mut_visit::walk_flat_map_item(self, item);
+        for edit in self.suggestions.pop_by_kind(
+            span,
+            vec![
+                AstEditKind::AppendAfterItem,
+                AstEditKind::FlatMapItemsWithAttrs,
+            ],
+        ) {
+            self.updated = true;
+            match edit.action {
+                AstEdit::AppendAfterItem(new_item) => items.push(P(new_item)),
+                AstEdit::FlatMapItemsWithAttrs(mut replacements) => {
+                    if let Some(first) = replacements.first_mut() {
+                        first.attrs = std::mem::take(&mut items[0].attrs);
                     }
+                    items = replacements.into_iter().collect();
                 }
-                append_vec
-            })
-            .collect();
-        krate.items.extend(new_items);
+                _ => unreachable!(),
+            }
+        }
+        items
     }
 
     fn visit_item(&mut self, item: &mut Item) {

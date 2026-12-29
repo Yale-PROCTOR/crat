@@ -70,13 +70,28 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         for (idx, param) in tcx.hir_body_owned_by(did).params.iter().enumerate() {
             let hir::PatKind::Binding(_, id, _, _) = param.pat.kind else { continue };
-            if self.effective_ptr_kind(id) != Some(PtrKind::Raw(true))
-                || !self.points_to_array_owner(id)
-            {
+            if !self.points_to_array_owner(id) {
                 continue;
             }
             let uses = path_uses(tcx, Res::Local(id));
-            if uses.is_empty()
+            // C permits writing through a pointer field of a const record. Once
+            // the field owns the array the same write needs a mutable receiver.
+            if matches!(
+                self.effective_ptr_kind(id),
+                Some(PtrKind::Ref(false) | PtrKind::OptRef(false))
+            ) && uses.iter().any(|&path| {
+                let Some(base) = parent_expr(tcx, path) else { return false };
+                hir_direct_raw_deref_local_id(base) == Some(id)
+                    && parent_expr(tcx, base.hir_id).is_some_and(|field| {
+                        matches!(field.kind, hir::ExprKind::Field(..))
+                            && self.mutable_array_borrow(field)
+                    })
+            }) {
+                self.require_mutable_receiver(id, DecisionReason::BorrowPromotedMut);
+                continue;
+            }
+            if self.effective_ptr_kind(id) != Some(PtrKind::Raw(true))
+                || uses.is_empty()
                 || !uses.iter().all(|&p| {
                     self.borrow_only_use(p)
                         && parent_expr(tcx, p).is_some_and(|e| match e.kind {

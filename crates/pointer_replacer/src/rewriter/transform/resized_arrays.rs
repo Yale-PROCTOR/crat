@@ -780,13 +780,17 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     // Taking the box mutates the record. Follow direct forwarding through
     // cleanup helpers, stopping at an already mutable or locked signature.
     pub(super) fn mutable_cleanup_receiver(&mut self, id: HirId) {
+        self.require_mutable_receiver(id, DecisionReason::OwnedFieldFreeRequiresMutableInput);
+    }
+
+    pub(super) fn require_mutable_receiver(&mut self, id: HirId, reason: DecisionReason) {
         let tcx = self.tcx;
         if !force_signature_input_mut_for_binding(tcx, &mut self.sig_decs, id) {
             return;
         }
         let (did, idx) = param_index_for_binding(tcx, id).unwrap();
         let kind = self.sig_decs.data[&did].input_decs[idx].unwrap();
-        self.set_ownership_binding(id, kind, DecisionReason::OwnedFieldFreeRequiresMutableInput);
+        self.set_ownership_binding(id, kind, reason);
         for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
             if let Some(call) = parent_expr(tcx, path)
                 && let hir::ExprKind::Call(callee, args) = call.kind
@@ -795,7 +799,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     .get(idx)
                     .and_then(|arg| hir_projection_root_local_id(arg))
             {
-                self.mutable_cleanup_receiver(receiver);
+                self.require_mutable_receiver(receiver, reason);
             }
         }
     }
@@ -1090,12 +1094,16 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         while let Some(parent) = parent_expr(self.tcx, arg.hir_id) {
             match parent.kind {
                 hir::ExprKind::Cast(..) | hir::ExprKind::MethodCall(..) => arg = parent,
-                hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
-                    return matches!(
-                        self.expr_ctx(parent),
-                        ExprCtx::Lvalue | ExprCtx::AddrTaken(true)
-                    );
-                }
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) => match self.expr_ctx(parent) {
+                    ExprCtx::Lvalue | ExprCtx::AddrTaken(true) => return true,
+                    // C2Rust emits `&mut *p.offset(i) as *mut T` even for a
+                    // read-only view. Follow it to the translated binding.
+                    ExprCtx::ImmediatelyAddrTaken => {
+                        let Some(addr) = parent_expr(self.tcx, parent.hir_id) else { return false };
+                        arg = addr;
+                    }
+                    _ => return false,
+                },
                 hir::ExprKind::Call(..) => {
                     if self.printed_string_field(parent, arg) {
                         return false;
