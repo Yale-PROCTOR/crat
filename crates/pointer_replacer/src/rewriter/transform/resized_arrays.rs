@@ -240,6 +240,7 @@ pub(super) struct ResizedArrays {
     pub(super) duplicates: FxHashMap<HirId, Symbol>,
     pub(super) record_reads: FxHashMap<HirId, HirId>,
     pub(super) record_moves: FxHashSet<HirId>,
+    pub(super) copied_records: FxHashSet<LocalDefId>,
     pub(super) diverging: FxHashSet<LocalDefId>,
     pub(super) shared_owners: FxHashSet<StructFieldSlot>,
     pub(super) tables: FxHashMap<HirId, String>,
@@ -436,9 +437,22 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 copies = derefs;
             }
             let mut views = Vec::new();
+            let mut lookups = FxHashMap::default();
             let mut suffixes = Vec::new();
             let mut returns = Vec::new();
             for &id in &array.uses {
+                if let Place::Field(slot) = owner
+                    && let Some(param) = array_views::lookup_receiver(tcx, id)
+                {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = lookups.entry(param) {
+                        let Some(view) = self.shared_element_view(param, slot, exposed) else {
+                            self.resized_arrays.copied_records.insert(slot.struct_did);
+                            continue 'owner;
+                        };
+                        entry.insert(view);
+                    }
+                    continue;
+                }
                 if self.array_use(id, Some(array))
                     || self.borrowed_array_use(id)
                     || (!growth.is_empty()
@@ -480,6 +494,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             for view in views {
                 self.install_view(view);
+            }
+            for lookup in lookups.values() {
+                self.install_returned_view(lookup, PtrKind::OptRef(false));
             }
             self.resized_arrays.temporary_growth.extend(growth);
             self.resized_arrays.reborrows.extend(reborrows);

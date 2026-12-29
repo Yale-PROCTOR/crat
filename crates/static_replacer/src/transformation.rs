@@ -226,14 +226,23 @@ struct Borrow {
 }
 
 impl<'tcx> AstVisitor<'tcx> {
-    fn borrow_static(&mut self, id: LocalDefId, path: &Expr, mutable: bool) -> &str {
+    fn borrow_static(
+        &mut self,
+        id: LocalDefId,
+        source: HirId,
+        path: String,
+        mutable: bool,
+    ) -> &str {
+        if let Some(binding) = self.arrays.binding(id, source) {
+            return binding;
+        }
         let name = self.tcx.item_name(id.to_def_id());
         let mut binding = format!("{name}_ref");
         if self.borrows.values().any(|b| b.binding == binding) {
             binding = format!("{name}_{}_ref", id.local_def_index.as_u32());
         }
         let borrow = self.borrows.entry(id).or_insert_with(|| Borrow {
-            path: pprust::expr_to_string(path),
+            path,
             binding,
             mutable: false,
         });
@@ -274,6 +283,13 @@ impl<'tcx> AstVisitor<'tcx> {
 }
 
 impl mut_visit::MutVisitor for AstVisitor<'_> {
+    fn visit_local(&mut self, local: &mut Local) {
+        if let Some(&id) = self.ast_to_hir.local_map.get(&local.pat.id) {
+            self.arrays.rewrite_local(id, local);
+        }
+        mut_visit::walk_local(self, local);
+    }
+
     fn visit_item(&mut self, item: &mut Item) {
         mut_visit::walk_item(self, item);
 
@@ -321,6 +337,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
 
     fn visit_expr(&mut self, expr: &mut Expr) {
         let had_previous_borrows = !self.borrows.is_empty();
+        if let Some(&id) = self.ast_to_hir.local_map.get(&expr.id) {
+            self.arrays.select_index(id, expr);
+        }
         mut_visit::walk_expr(self, expr);
 
         let hir_expr = some_or!(self.ast_to_hir.get_expr(expr.id, self.tcx), return);
@@ -337,14 +356,13 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                         *expr = expr!("{path}.get()");
                     } else if self.refcells.contains(&def_id) {
                         let parent = self.get_hir_parent(hir_expr.hir_id);
-                        let binding = if let Some(binding) =
-                            self.arrays.binding(def_id, hir_expr.hir_id)
-                        {
-                            binding
-                        } else {
-                            let mutable = is_mut || self.arrays.writes.contains(&hir_expr.hir_id);
-                            self.borrow_static(def_id, expr, mutable)
-                        };
+                        let mutable = is_mut || self.arrays.writes.contains(&hir_expr.hir_id);
+                        let binding = self.borrow_static(
+                            def_id,
+                            hir_expr.hir_id,
+                            pprust::expr_to_string(expr),
+                            mutable,
+                        );
                         if matches!(parent, hir::Node::Expr(e)
                             if matches!(e.kind, hir::ExprKind::Field(base, _) | hir::ExprKind::Index(base, ..)
                                 if base.hir_id == hir_expr.hir_id))
@@ -482,7 +500,16 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             _ => {}
         }
 
-        self.arrays.rewrite(hir_expr.hir_id, expr);
+        if let Some((owner, path, field)) = self.arrays.index_base(hir_expr.hir_id) {
+            let binding = self.borrow_static(owner, hir_expr.hir_id, path, false);
+            let index = match &expr.kind {
+                ExprKind::Unary(UnOp::Deref, index) => &**index,
+                _ => &*expr,
+            };
+            *expr = expr!("{binding}{field}[{}]", pprust::expr_to_string(index));
+        } else {
+            self.arrays.rewrite(hir_expr.hir_id, expr);
+        }
 
         // A pending borrow from an earlier sibling must enclose both expressions.
         if had_previous_borrows || self.borrows.is_empty() {
@@ -1186,6 +1213,98 @@ unsafe fn append() {
             ],
             &[".rows.add(", "realloc(TABLE_ref"],
         );
+    }
+
+    #[test]
+    fn keeps_selected_element_indices_across_calls() {
+        run_test(
+            r#"
+struct Entry { start: usize, end: usize }
+impl Copy for Entry {}
+impl Clone for Entry { fn clone(&self) -> Entry { *self } }
+struct Table { rows: *mut Entry, len: usize }
+static mut TABLE: Table = Table { rows: std::ptr::null_mut(), len: 0 };
+extern "C" { fn malloc(n: usize) -> *mut Entry; }
+unsafe fn setup() -> isize {
+    TABLE.rows = malloc(64);
+    (*TABLE.rows).start = 1;
+    0
+}
+fn read(e: &Entry) -> usize { e.start }
+unsafe fn scan() -> usize {
+    let mut p: *const Entry = std::ptr::null();
+    let i = setup();
+    p = &mut *TABLE.rows.offset(i) as *mut Entry;
+    let first = &*TABLE.rows.add(TABLE.len);
+    let direct = read(&*TABLE.rows.add(0));
+    (*p).end - (*p).start + first.start + direct
+}
+unsafe fn last() -> usize {
+    let mut p: *const Entry = std::ptr::null();
+    p = TABLE.rows.add(TABLE.len);
+    (*p).start
+}
+"#,
+            &[
+                "rows: Box<[crate::Entry]>",
+                "let mut p: usize = 0;",
+                "p = i as usize;",
+                "TABLE_ref.rows[p]",
+                "TABLE_ref.rows[first]",
+                "read(&",
+            ],
+            &[".rows.add(", ".rows.offset(", "*p", "as *mut Entry"],
+        );
+    }
+
+    #[test]
+    fn saved_element_does_not_follow_a_replaced_allocation() {
+        let code = r#"
+extern "C" { fn malloc(n: usize) -> *mut i32; }
+static mut DATA: *mut i32 = std::ptr::null_mut();
+unsafe fn reset() { DATA = malloc(16); }
+unsafe fn read() -> i32 {
+    DATA = malloc(16);
+    *DATA = 1;
+    let p = DATA.add(0);
+    *DATA = 2;
+    *p
+}
+"#;
+        run_test(code, &["Box<[i32]>", "DATA_ref[p]"], &["DATA.add(0)"]);
+        for replace in ["DATA = malloc(16);", "reset();"] {
+            run_test(
+                &code.replace("*DATA = 2;", &format!("{replace} *DATA = 2;")),
+                &["malloc(16)", "*p"],
+                &["Box<[i32]>"],
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_or_modified_element_pointers_keep_raw_storage() {
+        for usage in [
+            "let p = &mut *DATA.add(i) as *mut i32; *p = 2;",
+            "let p = &*DATA.add(i); retain(p);",
+            "let p = &*DATA.add(i) as *const i32 as *const u8; let _ = *p;",
+            "let p = DATA.add(i); let _ = &raw const *p;",
+        ] {
+            run_test(
+                &format!(
+                    r#"
+extern "C" {{ fn malloc(n: usize) -> *mut i32; fn retain(p: *const i32); }}
+static mut DATA: *mut i32 = std::ptr::null_mut();
+unsafe fn load(i: usize) {{
+    DATA = malloc(64);
+    *DATA = 1;
+    {usage}
+}}
+"#
+                ),
+                &["malloc(64)"],
+                &["Box<[i32]>"],
+            );
+        }
     }
 
     #[test]

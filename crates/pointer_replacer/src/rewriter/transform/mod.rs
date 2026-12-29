@@ -367,6 +367,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         continue;
                     }
                     match input_dec {
+                        Some(PtrKind::Ref(false)) if local_decl.ty.is_adt() => {
+                            *param.ty =
+                                self.mk_ref_ty_with_lifetime(local_decl.ty, false, input_lifetime);
+                        }
                         Some(PtrKind::Ref(m)) => {
                             let (inner_ty, _) = unwrap_ptr_from_mir_ty(local_decl.ty)
                                 .unwrap_or_else(|| {
@@ -1620,6 +1624,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                             })
                         });
                     let Some(param_kind) = param_kind else { continue };
+                    if ty.is_adt() && param_kind == PtrKind::Ref(false) {
+                        **arg = utils::expr!("&{}", pprust::expr_to_string(arg));
+                        continue;
+                    }
 
                     // A raw return can outlive a temporary argument. Use the original
                     // lifetime flow even when the signature was demoted to raw pointers.
@@ -3576,6 +3584,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         let Some(struct_did) = self.local_struct_did_for_ast_ty(&impl_item.self_ty) else {
             return false;
         };
+        // A rejected lookup still takes its record by value.
+        if self.resized_arrays.copied_records.contains(&struct_did)
+            && !self.struct_has_field_rewrite_candidate(struct_did)
+        {
+            return false;
+        }
         self.analysis
             .struct_copy_result
             .should_remove_generated_impl(struct_did)
@@ -4791,18 +4805,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return None;
         }
         let (index, kind) = match sig.output_dec? {
-            PtrKind::Raw(false) => (self.field_slice_source(did)?, PtrKind::Slice(false)),
-            PtrKind::Raw(true) if self.array_views.returned.contains_key(&did) => {
-                (self.array_views.returned[&did], PtrKind::Slice(true))
+            PtrKind::Raw(_) if self.array_views.returned.contains_key(&did) => {
+                self.array_views.returned[&did]
             }
+            PtrKind::Raw(false) => (self.field_slice_source(did)?, PtrKind::Slice(false)),
             PtrKind::Raw(true) | PtrKind::OptRef(true) => {
                 (self.nullable_field_source(did)?, PtrKind::OptRef(true))
             }
             _ => return None,
         };
         let sig = self.sig_decs.data.get_mut(&did)?;
-        if kind == PtrKind::OptRef(true) {
-            sig.set_input_dec(index, Some(PtrKind::Ref(true)));
+        if let PtrKind::OptRef(m) = kind {
+            sig.set_input_dec(index, Some(PtrKind::Ref(m)));
         }
         let lifetime = *sig.input_lifetimes[index].get_or_insert_with(|| Symbol::intern("buffer"));
         let before = sig.output_dec;

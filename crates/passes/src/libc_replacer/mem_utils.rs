@@ -373,7 +373,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    fn get_len_from_size(
+    pub(super) fn get_len_from_size(
         &self,
         size_expr: &Expr,
         ty: rustc_middle::ty::Ty<'tcx>,

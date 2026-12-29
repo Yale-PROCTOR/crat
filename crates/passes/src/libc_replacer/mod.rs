@@ -104,9 +104,12 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     visitor.collect_forwarders(&krate, exports);
     visitor.signal_dispositions(&mut krate);
     visitor.recover_getopt(&mut krate, exports);
-    let regex = visitor.recover_owned_strings(&mut krate, exports);
+    let spawns = spawn::Plan::collect(tcx, exports);
+    let regex = visitor.recover_owned_strings(&mut krate, exports, spawns.as_ref());
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
-    visitor.recover_spawn(&mut krate, exports);
+    if let Some(plan) = spawns {
+        visitor.recover_spawn(&mut krate, exports, plan);
+    }
     visitor.collect_formatted_buffers(&krate, exports);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();

@@ -5688,6 +5688,75 @@ unsafe fn grow(n: usize) -> usize {
 }
 
 #[test]
+fn shared_lookup_borrows_an_owned_array_across_a_conditional_selection() {
+    let code = r#"
+#![feature(derive_clone_copy)]
+use core::ffi::c_void;
+extern "C" {
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+}
+#[derive(Clone, Copy)]
+struct Row { value: usize }
+#[derive(Clone, Copy)]
+struct List { rows: *mut Row, len: usize }
+unsafe fn lookup(mut list: List, i: isize) -> *const Row {
+    loop {
+        if i as usize >= list.len { return 0 as *const Row; }
+        if (*list.rows.offset(i)).value != 0 {
+            return &mut *list.rows.offset(i) as *mut Row;
+        }
+    }
+}
+unsafe fn select(first: bool, i: isize) -> usize {
+    let mut list = List { rows: 0 as *mut Row, len: 8 };
+    list.rows = realloc(list.rows as *mut _, list.len * core::mem::size_of::<Row>()) as *mut Row;
+    let mut row: *const Row = 0 as *const Row;
+    if first { row = &mut *list.rows.offset(0) as *mut Row; } else { row = lookup(list, i); }
+    if row.is_null() { free(list.rows as *mut _); return 0; }
+    let selected = *row;
+    free(list.rows as *mut _);
+    selected.value
+}
+"#;
+    run_test(
+        code,
+        &[
+            "rows: Option<Box<[Row]>>",
+            "list: &'buffer crate::List",
+            "-> Option<&'buffer crate::Row>",
+            "lookup(&list, i)",
+            "row: Option<&crate::Row>",
+            "row.is_none()",
+        ],
+        &[".offset(", ".as_ptr()", "*const Row", "from_raw_parts"],
+    );
+    for rejected in [
+        code.replace("let selected", "std::hint::black_box(row); let selected"),
+        code.replace(
+            "let selected",
+            "(*list.rows.offset(0)).value = 1; let selected",
+        ),
+        code.replace("loop {", "loop { (*list.rows.offset(0)).value = 1;"),
+        code.split_once("if first").unwrap().0.to_owned()
+            + r#"
+    loop {
+        if !row.is_null() { return (*row).value; }
+        row = lookup(list, i);
+        (*list.rows.offset(0)).value = 1;
+    }
+}
+"#,
+    ] {
+        run_test(
+            &rejected,
+            &["rows: *mut Row"],
+            &["lookup(&list", ".resize("],
+        );
+    }
+}
+
+#[test]
 fn a_copy_of_an_owned_buffer_can_advance_past_a_borrowed_write() {
     run_test(
         r#"

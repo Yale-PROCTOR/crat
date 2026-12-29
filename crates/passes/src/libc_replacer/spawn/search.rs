@@ -9,6 +9,11 @@ fn offset(e: &Expr) -> Option<(&Expr, &Expr)> {
     matches!(c.seg.ident.as_str(), "offset" | "add").then_some((&c.receiver, n))
 }
 
+fn writable_slice(e: &Expr) -> Option<&Expr> {
+    let ExprKind::MethodCall(c) = &utils::ast::unwrap_cast_and_paren(e).kind else { return None };
+    (c.seg.ident.as_str() == "as_mut_ptr" && c.args.is_empty()).then_some(&c.receiver)
+}
+
 fn indexed(e: &Expr) -> Option<String> {
     let ExprKind::Unary(UnOp::Deref, ptr) = &unwrap_paren(e).kind else { return None };
     let (root, n) = offset(ptr)?;
@@ -47,6 +52,15 @@ impl Rewrite<'_, '_> {
 
     pub(super) fn bytes(&self, e: &Expr) -> Option<String> {
         let e = unwrap_paren(receiver(e));
+        if let ExprKind::MethodCall(c) = &e.kind
+            && matches!(
+                c.seg.ident.as_str(),
+                "first" | "first_mut" | "as_ref" | "as_mut_ptr" | "cast_mut"
+            )
+            && c.args.is_empty()
+        {
+            return self.bytes(&c.receiver);
+        }
         if let ExprKind::Lit(l) = &e.kind
             && l.kind == token::LitKind::ByteStr
         {
@@ -68,7 +82,7 @@ impl Rewrite<'_, '_> {
             Some(Role::Buffer) => Some(format!("&{}[..]", self.tcx.hir_name(base(h)?))),
             _ if matches!(
                 self.tcx.typeck(h.hir_id.owner).expr_ty(h).kind(),
-                TyKind::Array(..)
+                TyKind::Array(..) | TyKind::Slice(..)
             ) =>
             {
                 Some(format!("&({})[..]", text(e)))
@@ -99,14 +113,103 @@ impl Rewrite<'_, '_> {
                 self.plan.roles.insert(id, Role::String);
                 l.ty = Some(P(utils::ty!("&[i8]")));
             }
-        } else if matches!(ty.peel_refs().kind(), TyKind::Slice(elem) if *elem == tcx.types.i8)
-            && let LocalKind::Init(value) = &l.kind
-            && let ExprKind::AddrOf(_, _, arr) = &value.kind
-            && matches!(&arr.kind, ExprKind::Array(elems) if elems.is_empty())
-        {
-            l.ty = Some(P(utils::ty!("Vec<i8>")));
-            l.kind = LocalKind::Init(P(expr!("Vec::new()")));
         }
+    }
+
+    // A promoted C pointer can be a direct call result or a checked
+    // slice of that result. Only peel the pointer pass's two-statement
+    // block when it checks and returns the very same temporary.
+    fn search_result<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, Option<i32>)> {
+        let e = utils::ast::unwrap_cast_and_paren(e);
+        let ExprKind::Block(block, _) = &e.kind else { return Some((e, None)) };
+        let [decl, tail] = block.stmts.as_slice() else { return None };
+        let StmtKind::Let(local) = &decl.kind else { return None };
+        let LocalKind::Init(init) = &local.kind else { return None };
+        let StmtKind::Expr(view) = &tail.kind else { return None };
+        let binding = self.map.get_let_stmt(local.id, self.tcx)?.pat.hir_id;
+        let (id, bound) = null_checked_slice(self.tcx, self.map.get_expr(view.id, self.tcx)?)?;
+        (id == binding).then_some((init, (bound != 2_000_000).then_some(bound)))
+    }
+
+    fn environment_value(&mut self, e: &Expr) -> Option<Expr> {
+        if let ExprKind::If(guard, yes, Some(no)) = &unwrap_paren(e).kind {
+            // Keep the lookup conditional, even for a null alternative.
+            let [
+                Stmt {
+                    kind: StmtKind::Expr(yes),
+                    ..
+                },
+            ] = yes.stmts.as_slice()
+            else {
+                return None;
+            };
+            let a = self.environment_value(yes);
+            let b = self.environment_value(no);
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            let mut guard = guard.clone();
+            MutVisitor::visit_expr(self, &mut guard);
+            let mut branch = |value: Option<Expr>, original: &P<Expr>| {
+                if let Some(value) = value {
+                    return text(&value);
+                }
+                let mut body = original.clone();
+                MutVisitor::visit_expr(self, &mut body);
+                format!("({}).to_vec()", text(&body))
+            };
+            return Some(expr!(
+                "if {} {{ {} }} else {{ {} }}",
+                text(&guard),
+                branch(a, yes),
+                branch(b, no)
+            ));
+        }
+        if let ExprKind::Block(block, _) = &e.kind
+            && let [
+                Stmt {
+                    kind: StmtKind::Expr(tail),
+                    ..
+                },
+            ] = block.stmts.as_slice()
+        {
+            return self.environment_value(tail);
+        }
+        let (init, None) = self.search_result(e)? else { return None };
+        let ExprKind::Call(_, args) = &init.kind else { return None };
+        let call = self.map.get_expr(init.id, self.tcx)?;
+        if foreign_name(self.tcx, call)?.as_str() != "getenv" {
+            return None;
+        }
+        let key = text(utils::ast::unwrap_cast_and_paren(args.first()?));
+        Some(expr!(
+            "::std::env::var_os(
+             <::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+             ::std::ffi::CStr::from_bytes_until_nul({key}).unwrap().to_bytes()))
+             .map(|s| ::std::os::unix::ffi::OsStringExt::into_vec(s).into_iter()
+               .map(|b| b as i8).chain([0]).collect::<Vec<i8>>()).unwrap_or_default()"
+        ))
+    }
+
+    // Keep the environment value alive while the search cursor advances.
+    // An empty value contains a NUL, unlike the absent variable.
+    pub(super) fn environment_assignment(&mut self, e: &Expr) -> Option<[Stmt; 2]> {
+        let ExprKind::Assign(dst, src, _) = &e.kind else { return None };
+        let h = self.map.get_expr(dst.id, self.tcx)?;
+        let id = local_id(h)?;
+        if !self.plan.helpers.contains_key(&id.owner.def_id) {
+            return None;
+        }
+        let init = self.environment_value(src)?;
+        let name = format!("___env_{}", self.tcx.hir_name(id));
+        let view = match self.role(h) {
+            Some(Role::Buffer) => name.clone(),
+            _ => format!("&{name}"),
+        };
+        Some([
+            utils::stmt!("let {name} = {};", text(&init)),
+            utils::stmt!("{} = {view};", text(dst)),
+        ])
     }
 
     pub(super) fn search_expr(&mut self, e: &Expr, h: &hir::Expr<'_>) -> Option<Expr> {
@@ -122,6 +225,10 @@ impl Rewrite<'_, '_> {
                 Some(Role::Shell) => return Some(expr!("{dst} = {}", self.bytes(src)?)),
                 Some(Role::String) if self.role(rhs) == Some(Role::Buffer) => {
                     return Some(expr!("{dst} = {}", self.bytes(src)?));
+                }
+                Some(Role::String) if matches!(rhs.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "as_ptr") =>
+                {
+                    return Some(expr!("{dst} = &({})[..]", self.bytes(src)?));
                 }
                 _ => {}
             }
@@ -155,6 +262,9 @@ impl Rewrite<'_, '_> {
                     MutVisitor::visit_expr(self, &mut value);
                     return Some(expr!("({}).is_empty()", text(&value)));
                 }
+                ("addr", []) if self.role(h) == Some(Role::String) => {
+                    return Some(expr!("({}).as_ptr().addr()", self.bytes(recv)?));
+                }
                 ("offset_from", [other]) if self.role(h) == Some(Role::String) => {
                     return Some(expr!(
                         "({}).len() - ({}).len()",
@@ -172,26 +282,11 @@ impl Rewrite<'_, '_> {
                 _ => {}
             }
         }
-        if let ExprKind::Block(block, _) = &e.kind
-            && let Some(Stmt {
-                kind: StmtKind::Let(local),
-                ..
-            }) = block.stmts.first()
-            && let LocalKind::Init(init) = &local.kind
-            && let Some(call) = self.map.get_expr(init.id, tcx)
-            && foreign_name(tcx, call).is_some_and(|n| n.as_str() == "getenv")
-            && let ExprKind::Call(_, args) = &init.kind
-        {
-            let key = text(utils::ast::unwrap_cast_and_paren(args.first()?));
-            return Some(expr!(
-                "::std::env::var_os(
-                <::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
-                ::std::ffi::CStr::from_bytes_until_nul({key}).unwrap().to_bytes()))
-                .map(|s| ::std::os::unix::ffi::OsStringExt::into_vec(s).into_iter()
-                  .map(|b| b as i8).chain([0]).collect::<Vec<i8>>()).unwrap_or_default()"
-            ));
+        let (inner, explicit_bound) = self.search_result(e)?;
+        // A caller-specified extent must not silently become a full C string.
+        if explicit_bound.is_some() {
+            return Some(e.clone());
         }
-        let inner = utils::ast::unwrap_cast_and_paren(e);
         let ExprKind::Call(_, args) = &inner.kind else { return None };
         let call = self.map.get_expr(inner.id, tcx)?;
         if is_cstr_from_ptr(tcx, call) {
@@ -201,6 +296,7 @@ impl Rewrite<'_, '_> {
             ));
         }
         if is_null_pointer(tcx, call)
+            && !matches!(tcx.parent_hir_node(h.hir_id), hir::Node::Expr(e) if matches!(e.kind, E::Call(..)))
             && let TyKind::RawPtr(b, m) = tcx.typeck(h.hir_id.owner).expr_ty(call).kind()
             && *b == tcx.types.i8
         {
@@ -250,20 +346,27 @@ impl Rewrite<'_, '_> {
                 self.bytes(s)?,
                 self.bytes(reject)?
             )),
-            ("memcpy", [to, from, count]) => {
-                // The ordinary memcpy rewrite already handles indexed typed slices.
-                let E::Call(_, [dst, ..]) = call.kind else { return None };
-                if self.role(dst) != Some(Role::Buffer) {
+            ("memcpy", [to, from, _]) | ("strcpy", [to, from]) => {
+                // Use the original slice when pointer already recovered the
+                // destination, including offsets applied before as_mut_ptr.
+                let E::Call(_, [dst, source, ..]) = call.kind else { return None };
+                let (dst, start) = if self.role(dst) == Some(Role::Buffer) {
+                    offset(to).map_or_else(
+                        || (text(receiver(to)), "0".to_owned()),
+                        |(dst, i)| (text(dst), text(i)),
+                    )
+                } else if matches!(self.role(source), Some(Role::String | Role::Buffer)) {
+                    (text(writable_slice(to)?), "0".to_owned())
+                } else {
                     return None;
-                }
-                let (dst, start) = offset(to).map_or_else(
-                    || (text(receiver(to)), "0".to_owned()),
-                    |(dst, i)| (text(dst), text(i)),
-                );
+                };
                 let src = self.bytes(from)?;
-                let n = text(count);
+                let n = args.get(2).map_or_else(
+                    || "___src.iter().position(|&b| b == 0).unwrap() + 1".to_owned(),
+                    |count| text(count),
+                );
                 Some(expr!(
-                    "{{let ___count = {n}; {dst}[({start}) as usize..][..___count].copy_from_slice(&({src})[..___count])}}"
+                    "{{let ___src = {src}; let ___count = {n}; {dst}[({start}) as usize..][..___count].copy_from_slice(&___src[..___count])}}"
                 ))
             }
             // glibc's default executable search path, including its NUL.
@@ -272,7 +375,7 @@ impl Rewrite<'_, '_> {
                 if self.map.is_null(buf, tcx) {
                     Some(expr!("{path}.len()"))
                 } else {
-                    let buf = text(buf);
+                    let buf = text(writable_slice(buf).unwrap_or(buf));
                     let len = text(len);
                     Some(expr!(
                         "{{let ___path = ::bytemuck::cast_slice::<u8,i8>({path});

@@ -3612,9 +3612,138 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
     assert!(!result.nix_process);
 }
 
+fn shared_command(launch: &str) -> String {
+    let owner = r#"
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn posix_spawn(pid: *mut i32, file: *const i8, actions: *const (),
+        attr: *const (), argv: *const *mut i8, env: *const *mut i8) -> i32;
+    static mut environ: *mut *mut i8;
+}
+static mut WORDS: *mut *mut i8 = std::ptr::null_mut();
+unsafe fn entry() -> i32 {
+    WORDS = calloc(3, core::mem::size_of::<*mut i8>()) as *mut *mut i8;
+    *WORDS.offset(0) = b"tool\0" as *const u8 as *mut i8;
+    *WORDS.offset(1) = b"\0" as *const u8 as *mut i8;
+    launch()
+}
+"#;
+    format!("{owner}{launch}")
+}
+
 #[test]
-fn spawn_preserves_path_offsets_and_requires_whole_command_views() {
-    let code = r#"
+fn spawn_borrows_a_whole_owned_table_directly_or_through_a_checked_view() {
+    let direct = shared_command(
+        r#"
+unsafe fn launch() -> i32 {
+    let mut pid = 0;
+    posix_spawn(&mut pid, *WORDS.offset(0), std::ptr::null(), std::ptr::null(),
+        WORDS as *const *mut i8, environ)
+}
+"#,
+    );
+    run_test(
+        &direct,
+        &[
+            "::nix::spawn::posix_spawn(",
+            "CString::as_c_str(",
+            "&WORDS[..]",
+        ],
+        &["WORDS.offset", "calloc(3"],
+    );
+    let checked = shared_command(
+        r#"
+unsafe fn launch() -> i32 {
+    invoke(if WORDS.is_null() { &mut [] } else { std::slice::from_raw_parts_mut(WORDS, 2_000_000) })
+}
+unsafe fn invoke(words: &mut [*mut i8]) -> i32 {
+    let mut pid = 0;
+    posix_spawn(&mut pid, words[0], std::ptr::null(), std::ptr::null(), words.as_ptr(), environ)
+}
+"#,
+    );
+    run_test(
+        &checked,
+        &[
+            "::nix::spawn::posix_spawn(",
+            "words: &[&[i8]]",
+            "as_bytes_with_nul",
+        ],
+        &["from_raw_parts_mut(", "WORDS.offset"],
+    );
+    for unsupported in [
+        direct.replace("WORDS as *const", "WORDS.add(1) as *const"),
+        checked.replace("2_000_000", "1"),
+        checked.replace(
+            "from_raw_parts_mut(WORDS,",
+            "from_raw_parts_mut(WORDS.add(1),",
+        ),
+        checked.replace("invoke(if", "let _ = invoke; invoke(if"),
+    ] {
+        run_test(
+            &unsupported,
+            &["WORDS.offset", "calloc(3"],
+            &["::nix::spawn::", "Vec<::std::ffi::CString>"],
+        );
+    }
+}
+
+#[test]
+fn spawn_lends_the_checked_path_and_null_terminated_arguments_to_the_shell() {
+    let code = shared_command(
+        r#"
+unsafe fn launch() -> i32 {
+    let command: &mut [i8] = if (*WORDS.add(0)).is_null() { &mut [] }
+        else { std::slice::from_raw_parts_mut(*WORDS.add(0), 2_000_000) };
+    let mut pid = 0;
+    let rc = posix_spawn(&mut pid, command.as_ptr(), std::ptr::null(), std::ptr::null(), WORDS, environ);
+    if rc == 8 { retry(command.first_mut()) } else { rc }
+}
+unsafe fn retry(mut path: Option<&mut i8>) -> i32 {
+    let mut pid = 0;
+    let mut n = 0usize;
+    while !(*WORDS.add(n)).is_null() { n += 1; }
+    let mut args: Option<Box<[*mut i8]>> = None;
+    args = Some(std::iter::repeat(std::ptr::null_mut()).take(n + 2).collect::<Vec<_>>().into_boxed_slice());
+    args.as_deref_mut().unwrap()[0] = b"sh\0" as *const u8 as *mut i8;
+    args.as_deref_mut().unwrap()[1] = path.as_deref_mut().map_or(std::ptr::null_mut(), |p| p);
+    memcpy(args.as_deref_mut().unwrap()[2..].as_mut_ptr() as *mut u8,
+        WORDS.add(1) as *const u8, n.wrapping_mul(std::mem::size_of::<*mut i8>()));
+    posix_spawn(&mut pid, b"/bin/sh\0" as *const u8 as *const i8, std::ptr::null(),
+        std::ptr::null(), args.as_deref().unwrap().as_ptr(), environ)
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "command: &[i8]",
+            "retry(command, ___command)",
+            ".copy_from_slice(&___command",
+            ".take_while(",
+            ".chain(",
+            "::nix::spawn::posix_spawn(",
+        ],
+        &["WORDS.add", "from_raw_parts_mut(", "memcpy(args"],
+    );
+    for unsupported in [
+        code.replace(
+            "from_raw_parts_mut(*WORDS.add(0)",
+            "from_raw_parts_mut(*WORDS.add(1)",
+        ),
+        code.replace("n.wrapping_mul(std::mem::size_of::<*mut i8>())", "n"),
+        code.replace("let rc =", "let _ = retry; let rc ="),
+    ] {
+        run_test(
+            &unsupported,
+            &["WORDS.add", "memcpy(args"],
+            &["::nix::spawn::", "Vec<::std::ffi::CString>"],
+        );
+    }
+}
+
+const FORWARDED_COMMAND: &str = r#"
 struct Actions(i32);
 extern "C" {
     fn calloc(n: usize, size: usize) -> *mut u8;
@@ -3643,6 +3772,10 @@ unsafe fn entry() -> i32 {
     invoke(Some(&actions), WORDS as *const *mut i8)
 }
 "#;
+
+#[test]
+fn spawn_preserves_path_offsets_and_requires_whole_command_views() {
+    let code = FORWARDED_COMMAND;
     run_test(
         code,
         &["::nix::spawn::posix_spawnp", "cast_slice(&(file)[(1)"],
@@ -3659,4 +3792,47 @@ unsafe fn entry() -> i32 {
             &["::nix::spawn::", "Vec<::std::ffi::CString>"],
         );
     }
+}
+
+#[test]
+fn spawn_search_borrows_the_environment_while_the_cursor_advances() {
+    let code = FORWARDED_COMMAND
+        .replace(
+            "fn calloc(",
+            "fn getenv(name: *const i8) -> *mut i8;
+             fn strchr(s: *const i8, c: i32) -> *mut i8;
+             fn calloc(",
+        )
+        .replace(
+            "launch(actions, argv, file)",
+            r#"
+            let mut path: &[i8] = &[];
+            path = {
+                let p = getenv(b"PATH\0" as *const u8 as *const i8);
+                if p.is_null() { &[] } else { std::slice::from_raw_parts(p, 2_000_000) }
+            };
+            let end: &[i8] = {
+                let p = strchr(path.as_ptr(), 58);
+                if p.is_null() { &[] } else { std::slice::from_raw_parts(p, 2_000_000) }
+            };
+            if !end.is_empty() { path = &end[1..]; }
+            if path.is_empty() { return 1; }
+            launch(actions, argv, path.as_ptr())"#,
+        );
+    run_test(
+        &code,
+        &[
+            "::nix::spawn::posix_spawnp",
+            "::std::env::var_os",
+            ".position(",
+        ],
+        &["from_raw_parts(", "strchr(path.", "getenv(b"],
+    );
+    run_test(
+        &code.replace("from_raw_parts(p, 2_000_000)", "from_raw_parts(p, 1)"),
+        &["from_raw_parts(p, 1)", "getenv(b"],
+        &["::std::env::var_os"],
+    );
+    let conditional = code.replace("path = {", "path = if file.is_null() { &[] } else {");
+    run_test(&conditional, &["::std::env::var_os"], &["getenv(b"]);
 }

@@ -11,7 +11,10 @@ use rustc_span::Symbol;
 use utils::{
     ast::unwrap_cast_and_paren,
     expr,
-    hir::{eval_to_int, foreign_name, is_lhs, is_null_pointer, parent_expr},
+    hir::{
+        eval_to_int, foreign_name, is_lhs, is_null_pointer, local_id, local_values, parent_expr,
+    },
+    ir::path_uses,
 };
 
 use super::get_static_from_hir_expr;
@@ -42,6 +45,9 @@ enum Operation {
     Release,
     IsEmpty,
     Index,
+    IndexLocal { delayed: bool },
+    SaveIndex { last: HirId },
+    ReadIndex,
     Get,
     Zero,
     Compare,
@@ -142,6 +148,122 @@ fn enclosing_casts<'tcx>(tcx: TyCtxt<'tcx>, mut e: &'tcx Expr<'tcx>) -> &'tcx Ex
         e = parent;
     }
     e
+}
+
+fn address_of_place<'tcx>(tcx: TyCtxt<'tcx>, mut e: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+    while let Some(parent) = parent_expr(tcx, e.hir_id) {
+        match parent.kind {
+            E::Field(..) => e = parent,
+            E::AddrOf(..) => return Some(parent),
+            _ => break,
+        }
+    }
+    None
+}
+
+// A local that only reads the pointed-to element can keep its index. Borrow
+// at each read, so a call before the selection can still resize the array.
+fn saved_index<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    pointer: &'tcx Expr<'tcx>,
+    source: &'tcx Expr<'tcx>,
+    operations: &mut FxHashMap<HirId, Operation>,
+) -> Option<()> {
+    let binding = match tcx.parent_hir_node(source.hir_id) {
+        hir::Node::LetStmt(local) => {
+            let hir::PatKind::Binding(_, id, _, None) = local.pat.kind else { return None };
+            id
+        }
+        hir::Node::Expr(e) => {
+            let E::Assign(lhs, rhs, _) = e.kind else { return None };
+            if rhs.hir_id != source.hir_id {
+                return None;
+            }
+            local_id(lhs)?
+        }
+        _ => return None,
+    };
+    let types = tcx.typeck(binding.owner);
+    let ty::RawPtr(element, _) = types.expr_ty(pointer).kind() else { return None };
+    let (ty::RawPtr(selected, _) | ty::Ref(_, selected, _)) = types.node_type(binding).kind()
+    else {
+        return None;
+    };
+    if selected != element {
+        return None;
+    }
+    let paths = path_uses(tcx, Res::Local(binding));
+    let values = local_values(tcx, binding, &paths)?;
+    let value = match values.as_slice() {
+        [v] => v,
+        [init, v] if init.reads.is_empty() && is_null_pointer(tcx, uncast(init.source)) => v,
+        _ => return None,
+    };
+    if value.source.hir_id != source.hir_id || value.reads.is_empty() {
+        return None;
+    }
+    let mut reads = Vec::new();
+    for &path in &value.reads {
+        let read = parent_expr(tcx, path)?;
+        if is_lhs(read, tcx) || address_of_place(tcx, read).is_some() {
+            return None;
+        }
+        reads.push(match read.kind {
+            E::Unary(UnOp::Deref, _) if types.expr_adjustments(read).is_empty() => read.hir_id,
+            E::Field(..) if types.node_type(binding).is_ref() => path,
+            _ => return None,
+        });
+    }
+    // Include any loop enclosing the last read, since it can run again.
+    let block = tcx
+        .hir_parent_iter(source.hir_id)
+        .find_map(|(id, n)| matches!(n, hir::Node::Block(_)).then_some(id))?;
+    let last = tcx
+        .hir_parent_id_iter(*value.reads.last()?)
+        .take_while(|id| *id != block)
+        .last()?;
+    operations.insert(
+        binding,
+        Operation::IndexLocal {
+            delayed: values.len() > 1,
+        },
+    );
+    operations.insert(source.hir_id, Operation::SaveIndex { last });
+    operations.extend(reads.into_iter().map(|id| (id, Operation::ReadIndex)));
+    Some(())
+}
+
+// A saved index names the original allocation. Follow calls to helpers
+// that can replace it as well as direct changes in the selecting function.
+fn replaces_selection(tcx: TyCtxt<'_>, operations: &FxHashMap<HirId, Operation>) -> bool {
+    let mut selections = Vec::new();
+    let mut changes = Vec::new();
+    for (&id, &op) in operations {
+        match op {
+            Operation::SaveIndex { last } => {
+                selections.push((id.owner, tcx.hir_span(id).hi()..tcx.hir_span(last).hi()))
+            }
+            Operation::Allocate | Operation::Resize | Operation::Release => changes.push(id),
+            _ => {}
+        }
+    }
+    if selections.is_empty() {
+        return false;
+    }
+    let mut visited = FxHashSet::default();
+    while let Some(id) = changes.pop() {
+        if selections
+            .iter()
+            .any(|(owner, live)| *owner == id.owner && live.contains(&tcx.hir_span(id).lo()))
+        {
+            return true;
+        }
+        let def = id.owner.def_id;
+        if visited.insert(def) {
+            changes.extend(path_uses(tcx, Res::Def(tcx.def_kind(def), def.to_def_id())));
+        }
+    }
+    false
 }
 
 fn stores_in_pointer_table(tcx: TyCtxt<'_>, lhs: &Expr<'_>) -> bool {
@@ -255,7 +377,7 @@ impl Arrays {
         }
         let mut operations = FxHashMap::default();
         let mut writes = FxHashSet::default();
-        for path in utils::ir::path_uses(tcx, Res::Def(tcx.def_kind(id), id.to_def_id())) {
+        for path in path_uses(tcx, Res::Def(tcx.def_kind(id), id.to_def_id())) {
             let base = if let Some((_, field)) = array.field {
                 let Some(e) = parent_expr(tcx, path) else { return false };
                 let E::Field(_, f) = e.kind else { return false };
@@ -270,10 +392,13 @@ impl Arrays {
                 return false;
             }
         }
-        if !operations
-            .values()
-            .any(|op| matches!(op, Operation::Index | Operation::Cursor))
-            || !operations.values().any(|op| *op == Operation::Allocate)
+        if !operations.values().any(|op| {
+            matches!(
+                op,
+                Operation::Index | Operation::ReadIndex | Operation::Cursor
+            )
+        }) || !operations.values().any(|op| *op == Operation::Allocate)
+            || replaces_selection(tcx, &operations)
             || array.scopes.iter().any(|owner| {
                 !matches!(tcx.def_kind(*owner), DefKind::Fn)
                     || super::ty_contains_ref_or_raw_ptr(
@@ -389,12 +514,15 @@ impl Array {
             (tcx.typeck(owner).expr_ty(base).kind(), tcx.typeck(owner).expr_ty(e).kind()),
             (ty::RawPtr(a, _), ty::RawPtr(b, _)) if a == b
         );
+        if same_element && saved_index(tcx, base, e, operations).is_some() {
+            return true;
+        }
         if let hir::Node::LetStmt(local) = tcx.parent_hir_node(e.hir_id)
             && same_element
             && local.ty.is_none()
             && let hir::PatKind::Binding(_, binding, _, _) = local.pat.kind
         {
-            for path in utils::ir::path_uses(tcx, Res::Local(binding)) {
+            for path in path_uses(tcx, Res::Local(binding)) {
                 let Some(parent) = parent_expr(tcx, path) else { return false };
                 if offset_base(parent).hir_id == path
                     && let E::MethodCall(_, _, [offset], _) = parent.kind
@@ -419,17 +547,24 @@ impl Array {
         let mut target = parent.hir_id;
         let operation = match parent.kind {
             E::Unary(UnOp::Deref, _) if !matches!(e.kind, E::Cast(..)) => {
-                let mut place = parent;
-                while let Some(field) = parent_expr(tcx, place.hir_id)
-                    && matches!(field.kind, E::Field(..))
-                {
-                    place = field;
-                }
-                if matches!(
-                    parent_expr(tcx, place.hir_id).map(|p| p.kind),
-                    Some(E::AddrOf(..))
-                ) {
-                    return false;
+                if let Some(addr) = address_of_place(tcx, parent) {
+                    let E::AddrOf(kind, mutability, place) = addr.kind else { unreachable!() };
+                    if place.hir_id == parent.hir_id
+                        && saved_index(tcx, base, enclosing_casts(tcx, addr), operations).is_some()
+                    {
+                        return true;
+                    }
+                    if kind != hir::BorrowKind::Ref
+                        || mutability.is_mut()
+                        || !tcx.typeck(owner).expr_ty_adjusted(addr).is_ref()
+                        || !matches!(
+                            parent_expr(tcx, addr.hir_id).map(|p| p.kind),
+                            Some(E::Call(..))
+                        )
+                        || super::return_escape::borrow_stored_outside_statement(addr, tcx)
+                    {
+                        return false;
+                    }
                 }
                 if is_lhs(parent, tcx) {
                     writes.insert(root);
@@ -546,6 +681,49 @@ fn suffix(expr: &ast::Expr) -> String {
 }
 
 impl Arrays {
+    pub(super) fn rewrite_local(&mut self, id: HirId, local: &mut ast::Local) {
+        if let Some((_, Operation::IndexLocal { delayed })) = self.operations.remove(&id) {
+            local.ty = Some(P(utils::ty!("usize")));
+            if delayed {
+                local.kind = ast::LocalKind::Init(P(expr!("0")));
+            }
+        }
+    }
+
+    // Keep the original index AST so any nested static reads are still visited.
+    pub(super) fn select_index(&mut self, id: HirId, e: &mut ast::Expr) {
+        if !matches!(
+            self.operations.get(&id),
+            Some((_, Operation::SaveIndex { .. }))
+        ) {
+            return;
+        }
+        self.operations.remove(&id);
+        let mut pointer = unwrap_cast_and_paren(e);
+        if let A::AddrOf(_, _, place) = &pointer.kind {
+            let A::Unary(UnOp::Deref, p) = &unwrap_cast_and_paren(place).kind else {
+                unreachable!()
+            };
+            pointer = unwrap_cast_and_paren(p);
+        }
+        e.kind = if let A::MethodCall(call) = &pointer.kind {
+            A::Cast(call.args[0].clone(), P(utils::ty!("usize")))
+        } else {
+            expr!("0usize").kind
+        };
+    }
+
+    pub(super) fn index_base(&mut self, id: HirId) -> Option<(LocalDefId, String, String)> {
+        let &(owner, Operation::ReadIndex) = self.operations.get(&id)? else { return None };
+        self.operations.remove(&id);
+        let array = &self.owners[&owner];
+        let field = array
+            .field
+            .map(|(_, f)| format!(".{f}"))
+            .unwrap_or_default();
+        Some((owner, array.path.clone(), field))
+    }
+
     pub(super) fn rewrite(&mut self, id: HirId, e: &mut ast::Expr) {
         use Operation::*;
         let Some((owner, op)) = self.operations.remove(&id) else { return };

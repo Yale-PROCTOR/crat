@@ -70,6 +70,7 @@ struct Plan {
     globals: FxHashMap<LocalDefId, (Ty, Expr)>,
     omit: FxHashSet<HirId>,
     buffers: FxHashSet<HirId>,
+    words: FxHashSet<HirId>,
     returns: FxHashSet<LocalDefId>,
 }
 
@@ -122,11 +123,13 @@ impl MutVisitor for Types<'_> {
     }
 
     fn visit_local(&mut self, local: &mut Local) {
-        if let Some(id) = self.map.local_map.get(&local.pat.id)
-            && self.plan.buffers.contains(id)
-        {
-            local.ty = Some(P(utils::ty!("Box<[i8]>")));
-            local.kind = LocalKind::Init(P(expr!("Box::default()")));
+        if let Some(id) = self.map.local_map.get(&local.pat.id) {
+            if self.plan.buffers.contains(id) {
+                local.ty = Some(P(utils::ty!("Box<[i8]>")));
+                local.kind = LocalKind::Init(P(expr!("Box::default()")));
+            } else if self.plan.words.contains(id) {
+                local.ty = Some(P(utils::ty!("&[i8]")));
+            }
         }
         mut_visit::walk_local(self, local);
     }
@@ -161,7 +164,12 @@ fn extended_flags(tcx: TyCtxt<'_>, flags: &hir::Expr<'_>) -> Option<()> {
 }
 
 impl TransformVisitor<'_> {
-    pub(super) fn recover_owned_strings(&mut self, krate: &mut Crate, exports: &[String]) -> bool {
+    pub(super) fn recover_owned_strings(
+        &mut self,
+        krate: &mut Crate,
+        exports: &[String],
+        spawns: Option<&spawn::Plan>,
+    ) -> bool {
         let tcx = self.tcx;
         if !tcx.hir_crate_items(()).foreign_items().any(|i| {
             matches!(
@@ -195,8 +203,9 @@ impl TransformVisitor<'_> {
             let mut plan = Plan::default();
             let saved = (self.proctor_libc, self.bytemuck);
             if strings
+                && let Some(spawns) = spawns
                 && self
-                    .command_table(&sites, global, &uses, exports, &mut plan)
+                    .command_table(&sites, global, &uses, spawns, &mut plan)
                     .is_some()
             {
                 plan.globals.insert(
@@ -472,7 +481,7 @@ impl TransformVisitor<'_> {
         sites: &Sites<'_>,
         global: LocalDefId,
         uses: &[HirId],
-        exports: &[String],
+        spawns: &spawn::Plan,
         plan: &mut Plan,
     ) -> Option<()> {
         let tcx = self.tcx;
@@ -484,8 +493,14 @@ impl TransformVisitor<'_> {
         for &id in uses {
             let name = sites.text(tcx.hir_expect_expr(id))?;
             let parent = parent_expr(tcx, id)?;
+            let reader = spawns.reads_table(id.owner.def_id, global);
+            if let Some(&arg) = spawns.table_args.get(&id) {
+                borrowed = true;
+                plan.edits.insert(arg, expr!("&{name}[..]"));
+                continue;
+            }
             match parent.kind {
-                E::Assign(lhs, rhs, _) if lhs.hir_id == id => {
+                E::Assign(lhs, rhs, _) if !reader && lhs.hir_id == id => {
                     let call = peel(rhs);
                     let E::Call(_, [count, _]) = call.kind else { return None };
                     if foreign_name(tcx, call)?.as_str() != "calloc" {
@@ -497,17 +512,80 @@ impl TransformVisitor<'_> {
                         expr!("Vec::with_capacity({})", sites.text(count)?),
                     );
                 }
-                E::MethodCall(method, _, [], _) if method.ident.as_str() == "is_null" => {
+                E::MethodCall(method, _, [], _)
+                    if !reader && method.ident.as_str() == "is_null" =>
+                {
                     plan.drop_allocation_check(tcx, parent.hir_id)?;
                 }
                 E::MethodCall(method, _, [idx], _)
                     if matches!(method.ident.as_str(), "offset" | "add") =>
                 {
-                    let deref = parent_expr(tcx, parent.hir_id)?;
-                    let E::Unary(hir::UnOp::Deref, _) = deref.kind else { return None };
-                    let usage = parent_expr(tcx, deref.hir_id)?;
                     let index = sites.text(idx)?;
-                    if let E::Assign(dst, rhs, _) = usage.kind
+                    let deref = parent_expr(tcx, parent.hir_id)?;
+                    if reader && let E::Cast(..) = deref.kind {
+                        let call = parent_expr(tcx, deref.hir_id)?;
+                        let E::Call(_, [dst, src, _]) = call.kind else { return None };
+                        if !spawns.is_shell(dst)
+                            || src.hir_id != deref.hir_id
+                            || foreign_name(tcx, call)?.as_str() != "memcpy"
+                        {
+                            return None;
+                        }
+                        let [to, _, size] = sites.args(call)? else { return None };
+                        let (array, elem) = utils::ir::array_of_as_ptr(to, &self.ast_to_hir, tcx)?;
+                        let n = self.get_len_from_size(size, elem, id.owner.def_id)?;
+                        let dst = pprust::expr_to_string(array);
+                        let len = pprust::expr_to_string(&n);
+                        plan.edits.insert(call.hir_id, expr!("{{
+                            let ___count = {len};
+                            ({dst})[..___count].copy_from_slice(&___command[({index}) as usize..][..___count])
+                        }}"));
+                        continue;
+                    }
+                    let E::Unary(hir::UnOp::Deref, _) = deref.kind else { return None };
+                    let word = format!("___command[({index}) as usize]");
+                    if reader {
+                        if let Some((view, n)) =
+                            tcx.hir_parent_iter(deref.hir_id).find_map(|(_, node)| {
+                                let hir::Node::Expr(e) = node else { return None };
+                                let (table, n) = spawn::command_view(tcx, e)?;
+                                (global == table).then_some((e, n))
+                            })
+                        {
+                            let hir::Node::LetStmt(l) = tcx.parent_hir_node(view.hir_id) else {
+                                return None;
+                            };
+                            plan.words.insert(l.pat.hir_id);
+                            plan.edits.insert(view.hir_id, expr!("___command[{n}]"));
+                            continue;
+                        }
+                        if let hir::Node::Block(block) = tcx.parent_hir_node(deref.hir_id) {
+                            let tail = parent_expr(tcx, block.hir_id)?;
+                            let branch = parent_expr(tcx, tail.hir_id)?;
+                            let E::If(cond, yes, Some(no)) = branch.kind else { return None };
+                            let E::Block(body, _) = yes.kind else { return None };
+                            let assign = parent_expr(tcx, branch.hir_id)?;
+                            let E::Assign(dst, _, _) = assign.kind else { return None };
+                            if !block.stmts.is_empty()
+                                || !body.stmts.is_empty()
+                                || tail.hir_id != no.hir_id
+                                || !spawns.is_shell(dst)
+                            {
+                                return None;
+                            }
+                            let test = sites.text(utils::hir::unwrap_drop_temps(cond))?;
+                            let bytes = self.c_char_slice(sites.ast(body.expr?)?)?;
+                            let dst = sites.text(dst)?;
+                            plan.edits.insert(
+                                assign.hir_id,
+                                expr!("{dst} = if {test} {{ {bytes} }} else {{ {word} }}"),
+                            );
+                            continue;
+                        }
+                    }
+                    let usage = parent_expr(tcx, deref.hir_id)?;
+                    if !reader
+                        && let E::Assign(dst, rhs, _) = usage.kind
                         && dst.hir_id == deref.hir_id
                     {
                         let bytes = self.c_byte_slice(sites.ast(rhs)?)?;
@@ -523,6 +601,32 @@ impl TransformVisitor<'_> {
                             }}
                         }}");
                         plan.edits.insert(usage.hir_id, code);
+                    } else if reader
+                        && matches!(usage.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+                    {
+                        plan.edits.insert(usage.hir_id, expr!("{word}.is_empty()"));
+                    } else if reader
+                        && let E::Assign(dst, _, _) = usage.kind
+                        && spawns.is_shell(dst)
+                    {
+                        plan.edits
+                            .insert(usage.hir_id, expr!("{} = {word}", sites.text(dst)?));
+                    } else if let E::Call(_, [_, path, _, _, argv, _]) = usage.kind
+                        && path.hir_id == deref.hir_id
+                        && spawn::table_id(argv) == Some(global)
+                        && matches!(
+                            foreign_name(tcx, usage)?.as_str(),
+                            "posix_spawn" | "posix_spawnp"
+                        )
+                    {
+                        let value = if reader {
+                            expr!(
+                                "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice({word})).unwrap()"
+                            )
+                        } else {
+                            expr!("::std::ffi::CString::as_c_str(&{name}[({index}) as usize])")
+                        };
+                        plan.edits.insert(deref.hir_id, value);
                     } else if matches!(foreign_name(tcx, usage)?.as_str(), "err" | "errx")
                         && let [_, fmt, _] = sites.args(usage)?
                         && self.constant_c_string(fmt)? == b"%s"
@@ -538,15 +642,6 @@ impl TransformVisitor<'_> {
                     } else {
                         return None;
                     }
-                }
-                E::Cast(..) => {
-                    let call = parent_expr(tcx, parent.hir_id)?;
-                    let def = spawn::local_callee(tcx, call)?;
-                    if !spawn::borrowed_spawn(tcx, def, exports) {
-                        return None;
-                    }
-                    borrowed = true;
-                    plan.edits.insert(parent.hir_id, expr!("&{name}[..]"));
                 }
                 _ => return None,
             }

@@ -11,7 +11,7 @@ pub(super) struct View {
     returns: Vec<ReturnedView>,
 }
 
-struct ReturnedView {
+pub(super) struct ReturnedView {
     function: LocalDefId,
     input: usize,
     bindings: FxHashSet<HirId>,
@@ -23,7 +23,52 @@ pub(super) struct ArrayViews {
     pub(super) indexed_sources: FxHashMap<HirId, HirId>,
     pub(super) calls: FxHashMap<HirId, bool>,
     pub(super) c_strings: FxHashSet<HirId>,
-    pub(super) returned: FxHashMap<LocalDefId, usize>,
+    pub(super) returned: FxHashMap<LocalDefId, (usize, PtrKind)>,
+}
+
+// A C record copied into a lookup shares its allocation with the caller.
+// After promotion, moving the record would drop that allocation on return.
+pub(super) fn lookup_receiver(tcx: TyCtxt<'_>, field: HirId) -> Option<HirId> {
+    let hir::ExprKind::Field(base, _) = tcx.hir_expect_expr(field).kind else { return None };
+    let param = utils::hir::local_id(base)?;
+    let (did, _) = param_index_for_binding(tcx, param)?;
+    let typeck = tcx.typeck(did);
+    let ty::RawPtr(elem, _) = typeck.node_type(field).kind() else { return None };
+    let output = tcx
+        .fn_sig(did)
+        .instantiate_identity()
+        .skip_binder()
+        .output();
+    (typeck.node_type(param).is_adt() && matches!(output.kind(), ty::RawPtr(t, _) if t == elem))
+        .then_some(param)
+}
+
+fn indexed_owner(
+    tcx: TyCtxt<'_>,
+    value: &hir::Expr<'_>,
+    slot: StructFieldSlot,
+) -> Option<(HirId, HirId)> {
+    let ptr = hir_unwrap_addr_of_deref(hir_unwrap_casts(value));
+    let hir::ExprKind::MethodCall(m, field, [_], _) = ptr.kind else { return None };
+    let hir::ExprKind::Field(base, _) = field.kind else { return None };
+    if !matches!(m.ident.as_str(), "add" | "offset") || hir_struct_field_slot(tcx, field)? != slot {
+        return None;
+    }
+    Some((utils::hir::local_id(base)?, field.hir_id))
+}
+
+fn view_binding(tcx: TyCtxt<'_>, call: HirId) -> Option<HirId> {
+    match tcx.parent_hir_node(call) {
+        hir::Node::LetStmt(local) => {
+            let hir::PatKind::Binding(_, id, _, None) = local.pat.kind else { return None };
+            Some(id)
+        }
+        hir::Node::Expr(hir::Expr {
+            kind: hir::ExprKind::Assign(lhs, _, _),
+            ..
+        }) => utils::hir::local_id(lhs),
+        _ => None,
+    }
 }
 
 // A saved view can also come from a raw string in the other arm of
@@ -167,6 +212,139 @@ impl<'tcx> Visitor<'tcx> for Calls<'tcx> {
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    pub(super) fn shared_element_view(
+        &self,
+        param: HirId,
+        slot: StructFieldSlot,
+        exposed: &FxHashSet<String>,
+    ) -> Option<ReturnedView> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let (function, input) = param_index_for_binding(tcx, param)?;
+        let sig = self.sig_decs.data.get(&function)?;
+        if sig.signature_locked
+            || sig.output_dec != Some(PtrKind::Raw(false))
+            || tcx.codegen_fn_attrs(function).contains_extern_indicator()
+            || is_c_exposed_fn(tcx, function, exposed)
+            || byte_slice_arrays::captured(tcx, param)
+        {
+            return None;
+        }
+        let typeck = tcx.typeck(function);
+        let mut returned = FxHashSet::default();
+        for value in return_values(tcx, function)? {
+            if typeck.expr_ty(value).is_never() || hir_is_null_like_ptr_arg(tcx, value) {
+                continue;
+            }
+            let (base, field) = indexed_owner(tcx, value, slot)?;
+            if base != param {
+                return None;
+            }
+            returned.insert(field);
+        }
+        if returned.is_empty() {
+            return None;
+        }
+        for path in path_uses(tcx, Res::Local(param)) {
+            let field = parent_expr(tcx, path)?;
+            if !matches!(field.kind, E::Field(..))
+                || !matches!(self.expr_ctx(field), ExprCtx::Rvalue)
+            {
+                return None;
+            }
+            if returned.contains(&field.hir_id) || typeck.expr_ty(field).is_numeric() {
+                continue;
+            }
+            if hir_struct_field_slot(tcx, field)? != slot {
+                return None;
+            }
+            // C2Rust passes &mut *array.offset(i) even to read-only helpers.
+            let offset = parent_expr(tcx, field.hir_id)?;
+            let deref = parent_expr(tcx, offset.hir_id)?;
+            if !matches!(offset.kind, E::MethodCall(m, _, [_], _) if matches!(m.ident.as_str(), "add" | "offset"))
+                || !matches!(deref.kind, E::Unary(UnOp::Deref, _))
+            {
+                return None;
+            }
+            match self.expr_ctx(deref) {
+                ExprCtx::Rvalue => {}
+                ExprCtx::ImmediatelyAddrTaken
+                    if self.shared_call_arg(parent_expr(tcx, deref.hir_id)?.hir_id) => {}
+                _ => return None,
+            }
+        }
+
+        let mut bindings = FxHashSet::default();
+        for path in path_uses(tcx, Res::Def(DefKind::Fn, function.to_def_id())) {
+            let call = parent_expr(tcx, path)?;
+            let E::Call(callee, args) = call.kind else { return None };
+            let arg = args.get(input)?;
+            let owner = utils::hir::local_id(arg)?;
+            let id = view_binding(tcx, call.hir_id)?;
+            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id) else { return None };
+            if callee.hir_id != path
+                || byte_slice_arrays::captured(tcx, owner)
+                || byte_slice_arrays::captured(tcx, id)
+                || args
+                    .iter()
+                    .any(|a| a.hir_id != arg.hir_id && hir_local_ids_in_expr(a).contains(&owner))
+                || stmt
+                    .init
+                    .is_some_and(|e| e.hir_id != call.hir_id && !hir_is_null_like_ptr_arg(tcx, e))
+            {
+                return None;
+            }
+            let mut start = call.span.hi();
+            let mut end = start;
+            let uses = path_uses(tcx, Res::Local(id));
+            for &p in &uses {
+                // Source order cannot bound a borrow carried across iterations.
+                if tcx.hir_parent_iter(p).any(|(_, node)| {
+                    matches!(node, hir::Node::Expr(e) if matches!(e.kind, E::Loop(..))
+                        && !e.span.contains(stmt.span))
+                }) {
+                    return None;
+                }
+                let usage = parent_expr(tcx, p)?;
+                match usage.kind {
+                    E::Assign(lhs, rhs, _) if lhs.hir_id == p => {
+                        if rhs.hir_id != call.hir_id && indexed_owner(tcx, rhs, slot)?.0 != owner {
+                            return None;
+                        }
+                        start = start.min(rhs.span.hi());
+                    }
+                    E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null" => {}
+                    E::Unary(UnOp::Deref, _) if matches!(self.expr_ctx(usage), ExprCtx::Rvalue) => {
+                    }
+                    _ => return None,
+                }
+                end = end.max(usage.span.hi());
+            }
+            // A branch that returns without reading the result again can
+            // release the array before the successful path's last read.
+            for p in path_uses(tcx, Res::Local(owner)) {
+                let span = tcx.hir_span(p);
+                if (start..end).contains(&span.lo())
+                    && !call.span.contains(span)
+                    && !tcx.hir_parent_iter(p).any(|(_, node)| {
+                        let hir::Node::Block(block) = node else { return false };
+                        matches!(block.stmts.last().map(|s| s.kind),
+                            Some(hir::StmtKind::Semi(e)) if matches!(e.kind, E::Ret(_)))
+                            && !uses.iter().any(|&id| block.span.contains(tcx.hir_span(id)))
+                    })
+                {
+                    return None;
+                }
+            }
+            bindings.insert(id);
+        }
+        (!bindings.is_empty()).then_some(ReturnedView {
+            function,
+            input,
+            bindings,
+        })
+    }
+
     // A lookup returning the address of an element can lend it for the
     // lifetime of the input slice. All callers must use a single element.
     pub(super) fn infer_indexed_borrow(&mut self, did: LocalDefId) -> Option<()> {
@@ -672,17 +850,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             if callee.hir_id != path {
                 return None;
             }
-            let id = match tcx.parent_hir_node(site.hir_id) {
-                hir::Node::LetStmt(local) => {
-                    let hir::PatKind::Binding(_, id, _, None) = local.pat.kind else { return None };
-                    id
-                }
-                hir::Node::Expr(hir::Expr {
-                    kind: E::Assign(lhs, _, _),
-                    ..
-                }) => hir_unwrapped_local_id(lhs)?,
-                _ => return None,
-            };
+            let id = view_binding(tcx, site.hir_id)?;
             if !bindings.insert(id) {
                 continue;
             }
@@ -873,18 +1041,18 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some((write, Some(alias)))
     }
 
+    pub(super) fn install_returned_view(&mut self, returned: &ReturnedView, kind: PtrKind) {
+        self.array_views
+            .returned
+            .insert(returned.function, (returned.input, kind));
+        for &id in &returned.bindings {
+            self.set_ownership_binding(id, kind, DecisionReason::ReturnBorrowLifetimePlan);
+        }
+    }
+
     pub(super) fn install_view(&mut self, view: View) {
         for returned in &view.returns {
-            self.array_views
-                .returned
-                .insert(returned.function, returned.input);
-            for &id in &returned.bindings {
-                self.set_ownership_binding(
-                    id,
-                    PtrKind::Slice(true),
-                    DecisionReason::ReturnBorrowLifetimePlan,
-                );
-            }
+            self.install_returned_view(returned, PtrKind::Slice(true));
         }
         for &(call, write, alias) in &view.calls {
             self.array_views.calls.insert(call, write);

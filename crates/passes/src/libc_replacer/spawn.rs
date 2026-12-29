@@ -47,6 +47,18 @@ fn uncast<'a>(mut e: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
     e
 }
 
+pub(super) fn table_id(e: &hir::Expr<'_>) -> Option<LocalDefId> {
+    let E::Path(hir::QPath::Resolved(_, p)) = uncast(e).kind else { return None };
+    let Res::Def(DefKind::Static { .. }, d) = p.res else { return None };
+    d.as_local()
+}
+
+fn table_entry<'a>(e: &'a hir::Expr<'a>) -> Option<(LocalDefId, &'a hir::Expr<'a>)> {
+    let E::Unary(hir::UnOp::Deref, ptr) = e.kind else { return None };
+    let E::MethodCall(m, table, [idx], _) = ptr.kind else { return None };
+    matches!(m.ident.as_str(), "offset" | "add").then_some((table_id(table)?, idx))
+}
+
 pub(super) fn inherited(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
     matches!(uncast(e).kind, E::Path(hir::QPath::Resolved(_, p))
         if matches!(p.res, Res::Def(DefKind::Static { .. }, d)
@@ -74,7 +86,8 @@ pub(super) fn calls(tcx: TyCtxt<'_>, f: LocalDefId) -> Vec<&hir::Expr<'_>> {
 // helpers ending in a spawn with the current process's environment.
 pub(super) fn borrowed_spawn(tcx: TyCtxt<'_>, def: LocalDefId, exports: &[String]) -> bool {
     vector_parameter(tcx, def).is_some()
-        && Plan::collect(tcx, exports).is_some_and(|plan| plan.helpers.contains_key(&def))
+        && Plan::collect(tcx, exports)
+            .is_some_and(|plan| matches!(plan.helpers.get(&def), Some(Command::Parameter(_))))
 }
 
 // Peel the optional-borrow and slice views introduced by the pointer pass.
@@ -102,23 +115,44 @@ fn param(tcx: TyCtxt<'_>, id: HirId) -> Option<usize> {
 // Accept the pointer pass's null-checked view only when it borrows the
 // pointer that was tested and neither branch has other effects.
 pub(super) fn null_checked_slice(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(HirId, i32)> {
+    let (ptr, source, bound, mutable) = checked_view(tcx, e)?;
+    let id = local_id(ptr)?;
+    (!mutable && local_id(source) == Some(id)).then_some((id, bound))
+}
+
+fn checked_view<'a>(
+    tcx: TyCtxt<'_>,
+    e: &'a hir::Expr<'a>,
+) -> Option<(&'a hir::Expr<'a>, &'a hir::Expr<'a>, i32, bool)> {
     let E::If(test, yes, Some(no)) = e.kind else { return None };
     let E::MethodCall(m, ptr, [], _) = utils::hir::unwrap_drop_temps(test).kind else {
         return None;
     };
-    let id = local_id(ptr)?;
     let E::Block(empty, _) = yes.kind else { return None };
     let E::Block(view, _) = no.kind else { return None };
     let E::Call(f, [source, len]) = view.expr?.kind else { return None };
     let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind() else { return None };
+    let name = tcx.item_name(*def);
     (m.ident.as_str() == "is_null"
         && empty.stmts.is_empty()
         && matches!(empty.expr?.kind, E::AddrOf(_, _, a) if matches!(a.kind, E::Array([])))
         && view.stmts.is_empty()
         && tcx.crate_name(def.krate).as_str() == "core"
-        && tcx.item_name(*def).as_str() == "from_raw_parts"
-        && local_id(source) == Some(id))
-    .then_some((id, errno::eval_to_int(len, tcx)?))
+        && matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut"))
+    .then_some((
+        ptr,
+        source,
+        errno::eval_to_int(len, tcx)?,
+        name.as_str() == "from_raw_parts_mut",
+    ))
+}
+
+pub(super) fn command_view(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<(LocalDefId, i32)> {
+    let (ptr, source, 2_000_000, _) = checked_view(tcx, e)? else { return None };
+    let (table, index) = table_entry(ptr)?;
+    let (other, position) = table_entry(source)?;
+    let n = errno::eval_to_int(index, tcx)?;
+    (table == other && errno::eval_to_int(position, tcx)? == n).then_some((table, n))
 }
 
 // Borrow a whole local array only when neither it nor its contents can be
@@ -209,18 +243,70 @@ impl Role {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Parameter(usize),
+    Global(LocalDefId),
+}
+
 #[derive(Default)]
-struct Plan {
+pub(super) struct Plan {
     roles: FxHashMap<HirId, Role>,
     fixed_arguments: FxHashMap<HirId, Vec<String>>,
-    helpers: FxHashMap<LocalDefId, usize>,
+    helpers: FxHashMap<LocalDefId, Command>,
     sources: FxHashSet<HirId>,
+    pub(super) table_args: FxHashMap<HirId, HirId>,
 }
 
 impl Plan {
+    pub(super) fn is_shell(&self, dst: &hir::Expr<'_>) -> bool {
+        base(dst).is_some_and(|id| self.roles.get(&id) == Some(&Role::Shell))
+    }
+
+    pub(super) fn reads_table(&self, f: LocalDefId, table: LocalDefId) -> bool {
+        self.helpers.get(&f) == Some(&Command::Global(table))
+    }
+
+    fn source(&mut self, tcx: TyCtxt<'_>, argv: &hir::Expr<'_>) {
+        self.sources.insert(argv.hir_id);
+        if table_id(argv).is_some() {
+            self.table_args.insert(uncast(argv).hir_id, argv.hir_id);
+        } else if let Some((ptr, source, 2_000_000, _)) = checked_view(tcx, argv)
+            && table_id(ptr).is_some()
+            && table_id(ptr) == table_id(source)
+        {
+            self.table_args.insert(uncast(ptr).hir_id, argv.hir_id);
+            self.table_args.insert(uncast(source).hir_id, argv.hir_id);
+        }
+    }
+
+    // A search helper can read a shared command directly instead of receiving
+    // argv. Pass the same slice through each private reader, so neither the
+    // path nor a fallback vector needs to keep a borrow of a mutable static.
+    fn shared_command(&mut self, tcx: TyCtxt<'_>, f: LocalDefId, table: LocalDefId) -> Option<()> {
+        let command = Command::Global(table);
+        if let Some(previous) = self.helpers.insert(f, command) {
+            return (previous == command).then_some(());
+        }
+        let target = Res::Def(tcx.def_kind(table), table.to_def_id());
+        for id in utils::ir::path_uses(tcx, target) {
+            if let Some(offset) = parent_expr(tcx, id)
+                && let Some(word) = parent_expr(tcx, offset.hir_id)
+                && table_entry(word).is_some()
+                && let Some(test) = parent_expr(tcx, word.hir_id)
+                && matches!(test.kind, E::MethodCall(m, _, [], _) if m.ident.as_str() == "is_null")
+                && let Some(previous) = self.helpers.insert(id.owner.def_id, command)
+                && previous != command
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     // Trace the spawn objects back to their owner. Only functions forwarding
     // the object and command together need new parameter types.
-    fn collect(tcx: TyCtxt<'_>, exports: &[String]) -> Option<Self> {
+    pub(super) fn collect(tcx: TyCtxt<'_>, exports: &[String]) -> Option<Self> {
         if !tcx.hir_crate_items(()).foreign_items().any(|f| {
             matches!(
                 tcx.item_name(f.owner_id.to_def_id()).as_str(),
@@ -274,27 +360,40 @@ impl Plan {
             {
                 return None;
             }
-            base(path)?;
-            let vector = base(argv)?;
-            if let Some(args) = fixed_arguments(tcx, call) {
+            if let Some(table) = table_id(argv) {
+                if !inherited(tcx, env) {
+                    return None;
+                }
+                if table_entry(path).is_none_or(|(t, _)| t != table) {
+                    base(path)?;
+                    plan.shared_command(tcx, call.hir_id.owner.def_id, table)?;
+                }
+                plan.source(tcx, argv);
+            } else if let Some(args) = fixed_arguments(tcx, call) {
+                base(path)?;
                 if !inherited(tcx, env) {
                     plan.sources.insert(env.hir_id);
                 }
-                plan.fixed_arguments.insert(vector, args);
+                plan.fixed_arguments.insert(base(argv)?, args);
             } else {
                 if !inherited(tcx, env) {
                     return None;
                 }
                 let f = call.hir_id.owner.def_id;
-                let index = vector_parameter(tcx, f)?;
+                if !matches!(uncast(path).kind, E::Lit(lit) if matches!(lit.node, LitKind::ByteStr(..)))
+                {
+                    base(path)?;
+                }
+                let vector = base(argv)?;
                 if let Some(position) = param(tcx, vector) {
                     let source = match argv.kind {
                         E::MethodCall(m, p, [], _) if m.ident.as_str() == "as_ptr" => p,
                         _ => argv,
                     };
-                    if position != index || local_id(source) != Some(vector) {
+                    if position != vector_parameter(tcx, f)? || local_id(source) != Some(vector) {
                         return None;
                     }
+                    plan.helpers.insert(f, Command::Parameter(position));
                 } else {
                     let ty = tcx.typeck(f).node_type(vector);
                     if !ty.is_box()
@@ -323,15 +422,49 @@ impl Plan {
                 continue;
             };
             let f = id.owner.def_id;
+            if let std::collections::hash_map::Entry::Vacant(entry) = plan.helpers.entry(f) {
+                entry.insert(Command::Parameter(vector_parameter(tcx, f)?));
+            }
+            for site in variadic::direct_calls(tcx, f)? {
+                let E::Call(_, args) = tcx.hir_expect_expr(site).kind else { return None };
+                let owner = base(args.get(slot)?)?;
+                pending.push((owner, role));
+            }
+        }
+        for (f, command) in plan.helpers.clone() {
             if crate::exposed(tcx, f, exports) {
                 return None;
-            };
-            let command = vector_parameter(tcx, f)?;
-            plan.helpers.insert(f, command);
+            }
+            for site in variadic::direct_calls(tcx, f)? {
+                let caller = site.owner.def_id;
+                let Command::Parameter(position) = command else {
+                    let Command::Global(table) = command else { unreachable!() };
+                    if !tcx
+                        .visibility(table)
+                        .is_accessible_from(caller.to_def_id(), tcx)
+                    {
+                        return None;
+                    }
+                    continue;
+                };
+                let E::Call(_, args) = tcx.hir_expect_expr(site).kind else { return None };
+                let argv = args.get(position)?;
+                if let Some(Command::Parameter(index)) = plan.helpers.get(&caller) {
+                    let source = local_id(argv).or_else(|| {
+                        let (id, bound) = null_checked_slice(tcx, argv)?;
+                        (bound == 2_000_000).then_some(id)
+                    })?;
+                    if param(tcx, source)? != *index {
+                        return None;
+                    }
+                } else {
+                    plan.source(tcx, argv);
+                }
+            }
             for (i, p) in tcx.hir_body_owned_by(f).params.iter().enumerate() {
                 let hir::PatKind::Binding(_, binding, _, None) = p.pat.kind else { return None };
                 let ty = tcx.typeck(f).node_type(binding);
-                if i == command {
+                if command == Command::Parameter(i) {
                     plan.roles.insert(binding, Role::Command);
                 } else if matches!(ty.kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8)
                     || matches!(ty.kind(), TyKind::Adt(def, args) if utils::ir::is_option(def.did(), tcx)
@@ -339,23 +472,6 @@ impl Plan {
                 {
                     plan.roles.insert(binding, Role::String);
                 }
-            }
-            for site in variadic::direct_calls(tcx, f)? {
-                let E::Call(_, args) = tcx.hir_expect_expr(site).kind else { return None };
-                let owner = base(args.get(slot)?)?;
-                let argv = args.get(command)?;
-                if param(tcx, owner).is_none() {
-                    plan.sources.insert(argv.hir_id);
-                } else {
-                    let source = local_id(argv).or_else(|| {
-                        let (id, bound) = null_checked_slice(tcx, argv)?;
-                        (bound == 2_000_000).then_some(id)
-                    })?;
-                    if param(tcx, source)? != vector_parameter(tcx, owner.owner.def_id)? {
-                        return None;
-                    }
-                }
-                pending.push((owner, role));
             }
         }
         for (attr, defaults) in defaults {
@@ -365,9 +481,13 @@ impl Plan {
         }
         for call in &spawns {
             let E::Call(_, [_, _, _, _, argv, _]) = call.kind else { return None };
+            if table_id(argv).is_some() {
+                continue;
+            }
             let vector = base(argv)?;
             if !plan.fixed_arguments.contains_key(&vector) {
                 plan.roles.get(&vector)?;
+                plan.helpers.get(&call.hir_id.owner.def_id)?;
             }
         }
         Some(plan)
@@ -395,8 +515,7 @@ impl Visitor<'_> for Rewrite<'_, '_> {
 }
 
 impl TransformVisitor<'_> {
-    pub(super) fn recover_spawn(&mut self, krate: &mut Crate, exports: &[String]) {
-        let Some(plan) = Plan::collect(self.tcx, exports) else { return };
+    pub(super) fn recover_spawn(&mut self, krate: &mut Crate, exports: &[String], plan: Plan) {
         self.collect_child_environments(krate, exports);
         let mut rewrite = Rewrite {
             tcx: self.tcx,
@@ -472,6 +591,15 @@ fn receiver(e: &Expr) -> &Expr {
     }
 }
 
+fn borrowed_arguments(src: &str) -> Expr {
+    // Owned tables omit the NULL slot. Reintroduce it while indexing a
+    // borrowed table, including when a fallback copies the last element.
+    expr!(
+        "&({src}).iter().map(|s| ::bytemuck::cast_slice::<u8,i8>(s.as_bytes_with_nul()))
+        .chain([&[][..]]).collect::<Vec<_>>()"
+    )
+}
+
 impl Rewrite<'_, '_> {
     fn object_call(&self, name: &str, hargs: &[hir::Expr<'_>], args: &[P<Expr>]) -> Option<Expr> {
         let id = base(hargs.first()?)?;
@@ -524,7 +652,7 @@ impl Rewrite<'_, '_> {
     }
 
     fn spawn_call(&self, name: &str, hargs: &[hir::Expr<'_>], args: &[P<Expr>]) -> Option<Expr> {
-        let [pid, _, actions, attr, argv, env] = hargs else { return None };
+        let [pid, file, actions, attr, argv, env] = hargs else { return None };
         let [_, path, _, _, command, table] = args else { return None };
         let pid_name = self.tcx.hir_name(base(pid)?);
         let out = if matches!(pid.kind, E::AddrOf(..)) {
@@ -532,15 +660,28 @@ impl Rewrite<'_, '_> {
         } else {
             format!("*{pid_name}.as_deref_mut().unwrap()")
         };
-        let path = self.bytes(path)?;
-        let path = format!(
-            "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice({path})).unwrap()"
-        );
-        let id = base(argv)?;
-        let vector = if self.plan.fixed_arguments.contains_key(&id) {
+        let path = if let Some(word) = self.replacements.get(&file.hir_id) {
+            text(word)
+        } else {
+            let path = self.bytes(path)?;
+            format!(
+                "::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice({path})).unwrap()"
+            )
+        };
+        let vector = if let Some(table) = table_id(argv)
+            && !self.plan.reads_table(argv.hir_id.owner.def_id, table)
+        {
+            text(self.replacements.get(&argv.hir_id)?)
+        } else if let Some(id) = base(argv)
+            && self.plan.fixed_arguments.contains_key(&id)
+        {
             format!("&{}", self.tcx.hir_name(id))
         } else {
-            let vector = text(receiver(command));
+            let vector = if table_id(argv).is_some() {
+                "___command".to_owned()
+            } else {
+                text(receiver(command))
+            };
             format!(
                 "&({vector}).iter().take_while(|s| !s.is_empty()).map(|s|
               ::std::ffi::CStr::from_bytes_until_nul(::bytemuck::cast_slice(s)).unwrap()
@@ -579,21 +720,20 @@ impl Rewrite<'_, '_> {
         ))
     }
 
-    fn helper_call(&mut self, f: LocalDefId, call: &hir::Expr<'_>, args: &mut [P<Expr>]) {
+    fn helper_call(&mut self, f: LocalDefId, call: &hir::Expr<'_>, args: &mut ThinVec<P<Expr>>) {
         let E::Call(_, hargs) = call.kind else { return };
         for (i, p) in self.tcx.hir_body_owned_by(f).params.iter().enumerate() {
             let role = self.plan.roles.get(&p.pat.hir_id);
             let value = match role {
                 Some(Role::Command) => {
-                    if let Some(index) = self.plan.helpers.get(&call.hir_id.owner.def_id) {
+                    if let Some(Command::Parameter(index)) =
+                        self.plan.helpers.get(&call.hir_id.owner.def_id)
+                    {
                         let owner = self.tcx.hir_body_owned_by(call.hir_id.owner.def_id);
                         let src = self.tcx.hir_name(owner.params[*index].pat.hir_id);
                         expr!("{src}")
                     } else if let Some(src) = self.replacements.get(&hargs[i].hir_id) {
-                        // An owned command table excludes the NULL slot.
-                        let v = text(src);
-                        expr!("&({v}).iter().map(|s| ::bytemuck::cast_slice::<u8,i8>(s.as_bytes_with_nul()))
-                            .chain([&[][..]]).collect::<Vec<_>>()")
+                        borrowed_arguments(&text(src))
                     } else {
                         continue;
                     }
@@ -613,10 +753,27 @@ impl Rewrite<'_, '_> {
             };
             args[i] = P(value);
         }
+        if let Command::Global(table) = self.plan.helpers[&f] {
+            let argv = if self.plan.reads_table(call.hir_id.owner.def_id, table) {
+                expr!("___command")
+            } else {
+                borrowed_arguments(&format!("&crate::{}[..]", self.tcx.def_path_str(table)))
+            };
+            args.push(P(argv));
+        }
     }
 }
 
 impl MutVisitor for Rewrite<'_, '_> {
+    fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let StmtKind::Semi(e) = &stmt.kind
+            && let Some([storage, cursor]) = self.environment_assignment(e)
+        {
+            return smallvec::smallvec![storage, cursor];
+        }
+        mut_visit::walk_flat_map_stmt(self, stmt)
+    }
+
     fn visit_item(&mut self, item: &mut Item) {
         if let ItemKind::Fn(f) = &mut item.kind
             && let Some(def) = self.map.global_map.get(&item.id)
@@ -632,6 +789,12 @@ impl MutVisitor for Rewrite<'_, '_> {
                     Some(Role::String) => param.ty = P(utils::ty!("&[i8]")),
                     _ => {}
                 }
+            }
+            if matches!(self.plan.helpers[def], Command::Global(_)) {
+                f.sig
+                    .decl
+                    .inputs
+                    .push(utils::param!("___command: &[&[i8]]"));
             }
         }
         mut_visit::walk_item(self, item);
@@ -671,6 +834,9 @@ impl MutVisitor for Rewrite<'_, '_> {
 
     fn visit_expr(&mut self, e: &mut Expr) {
         if let Some(h) = self.map.get_expr(e.id, self.tcx) {
+            if self.replacements.contains_key(&h.hir_id) {
+                return;
+            }
             if let ExprKind::Call(_, args) = &mut e.kind
                 && let E::Call(_, hargs) = h.kind
             {
