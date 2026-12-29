@@ -9392,6 +9392,79 @@ unsafe fn write() {
 }
 
 #[test]
+fn reused_local_keeps_nullable_cursor_borrows() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Record { value: i32 }
+unsafe fn init(p: *mut Record, n: i32) -> *mut Record {
+    if n == 0 { return 0 as *mut Record; }
+    (*p).value = n;
+    p
+}
+unsafe fn update(i: isize, p: *mut Record) -> *mut Record {
+    if i < 0 { return std::ptr::null_mut(); }
+    *(p as *mut u8).offset(i) = 0;
+    p
+}
+unsafe fn byte(p: *const Record, i: isize) -> u8 {
+    *(p as *const u8).offset(i)
+}
+unsafe fn read(other: *mut Record, n: i32, i: isize) -> i32 {
+    let mut local = Record { value: 0 };
+    let mut current = init(&mut local, n);
+    if current.is_null() { return 0; }
+    let saved = byte(current, i);
+    current = update(i, other);
+    if current.is_null() { return 0; }
+    saved as i32 + (*current).value
+}
+"#,
+        &["current.is_empty()", "SliceCursor<'a, crate::Record>"],
+        &[
+            "*mut crate::Record",
+            "*const crate::Record",
+            "from_raw_parts",
+        ],
+    );
+}
+
+#[test]
+fn nullable_cursor_borrows_only_the_unchanged_input() {
+    run_test(
+        r#"
+unsafe fn check(p: *const u8) -> *const u8 {
+    if *p.offset(-1) == 0 { return std::ptr::null(); }
+    p
+}
+unsafe fn absent() -> bool {
+    let bytes = [1u8, 2];
+    check(bytes.as_ptr().offset(1)).is_null()
+}
+unsafe fn previous() -> u8 {
+    let bytes = [1u8, 2];
+    *check(bytes.as_ptr().offset(1)).offset(-1)
+}
+unsafe fn next(mut p: *const u8) -> *const u8 {
+    if *p.offset(-1) == 0 { return std::ptr::null(); }
+    p = p.offset(1);
+    p
+}
+"#,
+        &[
+            "fn check<'a>",
+            "SliceCursor<'a, u8>",
+            ".is_empty()",
+            "fn next(",
+            "-> *const u8",
+        ],
+        &[".is_null()", "fn next<'a>"],
+    );
+}
+
+#[test]
 fn return_borrowed_suffix_preserves_nulls_and_c_outputs() {
     let mut config = Config::default();
     config.c_exposed_fns.insert("external".into());
@@ -9495,6 +9568,21 @@ unsafe fn maybe(flag: bool, x: *mut i32) -> *mut i32 {
 unsafe fn absent(flag: bool, x: *mut i32) -> bool { maybe(flag, x).is_null() }
 "#,
         &[".is_none()"],
+        &[".is_null()"],
+    );
+}
+
+#[test]
+fn testing_a_nonnull_borrow_still_runs_the_call() {
+    run_test(
+        r#"
+unsafe fn increment(p: *mut i32) -> *mut i32 {
+    *p += 1;
+    p
+}
+unsafe fn absent(p: *mut i32) -> bool { increment(p).is_null() }
+"#,
+        &["let _ = increment(", "false"],
         &[".is_null()"],
     );
 }

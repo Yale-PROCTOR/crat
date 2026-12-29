@@ -1848,51 +1848,35 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 if seg.ident.name.as_str() == "is_null" =>
             {
                 let receiver = unwrap_paren(receiver);
-                let hir_receiver = self.ast_to_hir.get_expr(receiver.id, self.tcx);
-                if hir_receiver.is_some_and(|e| self.output_arrays.deref(e).is_some()) {
-                    seg.ident.name = Symbol::intern("is_none");
-                } else if let Some(field_kind) = hir_receiver
-                    .and_then(|hir_receiver| self.promoted_field_slot_for_hir_field(hir_receiver))
-                    .and_then(|field| self.field_ptr_kind(field))
-                {
-                    match field_kind {
-                        PtrKind::OptRef(_) | PtrKind::OptBox | PtrKind::OptBoxedSlice => {
-                            seg.ident.name = Symbol::intern("is_none");
-                        }
-                        PtrKind::Slice(_) | PtrKind::SliceCursor(_) => {
-                            seg.ident.name = Symbol::intern("is_empty");
-                        }
-                        PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice => {
-                            *expr = utils::expr!("false");
-                        }
-                        PtrKind::Raw(_) => {}
+                let Some(hir_receiver) = self.ast_to_hir.get_expr(receiver.id, self.tcx) else {
+                    return;
+                };
+                let Some(pe) = self.ptr_expr(receiver, hir_receiver) else { return };
+                let Some(kind) = self.ptr_source_kind(&pe) else { return };
+                if !pe.projs.is_empty() {
+                    if matches!(kind, PtrKind::OptRef(_)) {
+                        *expr = utils::expr!("({}).is_none()", pprust::expr_to_string(pe.base));
                     }
-                } else if let Some(hir_receiver) = hir_receiver
-                    && let Some(pe) = self.ptr_expr(receiver, hir_receiver)
-                    && matches!(self.ptr_source_kind(&pe), Some(PtrKind::OptRef(_)))
-                    && (!pe.projs.is_empty()
-                        || matches!(hir_receiver.kind, hir::ExprKind::Call(..)))
-                {
-                    *expr = utils::expr!("({}).is_none()", pprust::expr_to_string(pe.base));
-                } else if matches!(receiver.kind, ExprKind::Path(_, _))
-                    && let Some(hir_id) = self.hir_id_of_path(receiver.id)
-                    && let Some(ptr_kind) = self.effective_ptr_kind(hir_id)
-                {
-                    match ptr_kind {
-                        PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice => {
-                            *expr = utils::expr!("false");
-                        }
-                        PtrKind::OptRef(_) => {
-                            seg.ident.name = Symbol::intern("is_none");
-                        }
-                        PtrKind::OptBox | PtrKind::OptBoxedSlice => {
-                            seg.ident.name = Symbol::intern("is_none");
-                        }
-                        PtrKind::Slice(_) | PtrKind::SliceCursor(_) => {
-                            seg.ident.name = Symbol::intern("is_empty");
-                        }
-                        PtrKind::Raw(_) => {}
+                    return;
+                }
+                match kind {
+                    PtrKind::OptRef(_) | PtrKind::OptBox | PtrKind::OptBoxedSlice => {
+                        seg.ident.name = Symbol::intern("is_none");
                     }
+                    PtrKind::Slice(_) | PtrKind::SliceCursor(_) => {
+                        seg.ident.name = Symbol::intern("is_empty");
+                    }
+                    PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice => {
+                        *expr = if utils::ast::has_side_effects(receiver) {
+                            utils::expr!(
+                                "{{ let _ = {}; false }}",
+                                pprust::expr_to_string(receiver)
+                            )
+                        } else {
+                            utils::expr!("false")
+                        };
+                    }
+                    PtrKind::Raw(_) => {}
                 }
             }
             ExprKind::MethodCall(call) if call.seg.ident.as_str() == "copy_from_nonoverlapping" => {
@@ -2139,7 +2123,7 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     let hir_inner = hir_unwrap_addr_of_deref(hir_unwrap_cast(hir_e));
                     let pe = self.ptr_expr(inner, hir_inner);
                     if let Some(pe) = pe
-                        && self.ptr_expr_base_is_cursor(&pe)
+                        && matches!(self.ptr_source_kind(&pe), Some(PtrKind::SliceCursor(_)))
                         && let Some(offset) = combined_cursor_offset(&pe)
                         && !pe.addr_of
                         && !pe.as_ptr
@@ -2549,9 +2533,14 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 let sig = sig_decs.data.get_mut(&did).unwrap();
                 let before = sig.output_dec;
                 suffix_inputs.insert(did, index);
-                sig.set_input_dec(index, Some(PtrKind::Slice(m)));
+                let view = if matches!(sig.input_decs[index], Some(PtrKind::SliceCursor(_))) {
+                    PtrKind::SliceCursor
+                } else {
+                    PtrKind::Slice
+                };
+                sig.set_input_dec(index, Some(view(m)));
                 sig.input_lifetimes[index] = plan.output_lifetime;
-                sig.set_output_dec(Some(PtrKind::Slice(m && before.unwrap().is_mut())));
+                sig.set_output_dec(Some(view(m && before.unwrap().is_mut())));
                 sig.output_lifetime = plan.output_lifetime;
                 diagnostics.record(
                     DecisionSubject::Return { did },
@@ -4402,14 +4391,18 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         output_kind: PtrKind,
         lhs_inner_ty: ty::Ty<'tcx>,
     ) {
-        if matches!(output_kind, PtrKind::Slice(_))
+        if matches!(output_kind, PtrKind::Slice(_) | PtrKind::SliceCursor(_))
             && let Some(id) = hir_unwrapped_local_id(hir_rhs)
             && self.effective_ptr_kind(id) == Some(PtrKind::SliceCursor(true))
         {
-            *rhs = utils::expr!(
-                "({}).into_slice_mut()",
-                pprust::expr_to_string(unwrap_cast_and_paren(rhs))
-            );
+            let cursor = unwrap_cast_and_paren(rhs);
+            *rhs = match output_kind {
+                PtrKind::SliceCursor(false) => {
+                    utils::expr!("({}).as_deref()", pprust::expr_to_string(cursor))
+                }
+                PtrKind::SliceCursor(true) => cursor.clone(),
+                _ => utils::expr!("({}).into_slice_mut()", pprust::expr_to_string(cursor)),
+            };
             return;
         }
         let PtrKind::Raw(m) = output_kind else {
@@ -7166,13 +7159,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     let base = self.projected_expr(&pe, m, false);
                     let mut result =
                         self.cursor_from_slice_or_cursor(&base, &pe, m, lhs_inner_ty, rhs_inner_ty);
-                    if !m && m1 && pe.projs.is_empty() && lhs_inner_ty == rhs_inner_ty {
-                        result = utils::expr!("({}).as_shared()", pprust::expr_to_string(&result));
-                    }
-                    // need fork only for identity copy (no projections, no cast)
-                    if pe.projs.is_empty() && lhs_inner_ty == rhs_inner_ty && m1 && m {
-                        result =
-                            utils::expr!("({}).as_deref_mut()", pprust::expr_to_string(&result));
+                    if m1 && pe.projs.is_empty() && lhs_inner_ty == rhs_inner_ty {
+                        let call = matches!(pe.hir_base.kind, hir::ExprKind::Call(..));
+                        result = match (m, call) {
+                            (true, true) => result,
+                            (false, true) => {
+                                utils::expr!("({}).as_deref()", pprust::expr_to_string(&result))
+                            }
+                            (true, false) => {
+                                utils::expr!("({}).as_deref_mut()", pprust::expr_to_string(&result))
+                            }
+                            (false, false) => {
+                                utils::expr!("({}).as_shared()", pprust::expr_to_string(&result))
+                            }
+                        };
                     }
                     *ptr = result;
                     return PtrKind::SliceCursor(m);
@@ -7498,19 +7498,6 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             return self.sig_decs.data.get(&def_id).and_then(|sd| sd.output_dec);
         }
         None
-    }
-
-    fn ptr_expr_base_is_cursor(&self, pe: &PtrExpr<'_, 'tcx>) -> bool {
-        match pe.base_kind {
-            PtrExprBaseKind::Path(Res::Local(hir_id)) => matches!(
-                self.effective_ptr_kind(hir_id),
-                Some(PtrKind::SliceCursor(_))
-            ),
-            _ => self
-                .promoted_field_slot_for_hir_field(pe.hir_base)
-                .and_then(|field| self.field_ptr_kind(field))
-                .is_some_and(|kind| matches!(kind, PtrKind::SliceCursor(_))),
-        }
     }
 
     fn allocator_root<'a>(&self, expr: &'a Expr) -> Option<AllocatorRoot<'a>> {
@@ -11700,6 +11687,23 @@ fn borrowed_suffix(
         || !matches!(ty.inputs()[index].kind(), ty::RawPtr(input, _) if elem == input)
     {
         return None;
+    }
+    // Preserve the cursor position on success. Only an unchanged input
+    // can share the empty cursor sentinel with null, since an offset may
+    // produce a non-null pointer just past the last element.
+    if let PtrKind::SliceCursor(m) = sig.input_decs[index]? {
+        if !self_returns::writes(tcx, param).is_empty() {
+            return None;
+        }
+        let mut returns_input = false;
+        for value in return_values(tcx, did)? {
+            if hir_unwrapped_local_id(value) == Some(param) {
+                returns_input = true;
+            } else if !hir_is_null_like_ptr_arg(tcx, value) {
+                return None;
+            }
+        }
+        return returns_input.then_some((index, m, FxHashSet::default()));
     }
     let mut value = sole_return_value(tcx, did)?;
     if let hir::ExprKind::Call(_, args) = value.kind {

@@ -28,7 +28,7 @@ pub(super) fn rewrite_update(tcx: TyCtxt<'_>, rhs: &mut Expr, original: &hir::Ex
     *rhs = utils::expr!("{{ {init} if ({call}).is_some() {{ {name} }} else {{ None }} }}");
 }
 
-fn writes(tcx: TyCtxt<'_>, id: HirId) -> Vec<&hir::Expr<'_>> {
+pub(super) fn writes(tcx: TyCtxt<'_>, id: HirId) -> Vec<&hir::Expr<'_>> {
     let mut values = Vec::new();
     if let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(id)
         && let Some(init) = stmt.init
