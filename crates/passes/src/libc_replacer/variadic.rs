@@ -1,6 +1,7 @@
 //! Replace a local printf-style variadic interface as a unit. Every call
 //! supplies a checked format, and every list copy must end up in a formatter.
 use rustc_hir::ExprKind as E;
+use rustc_middle::ty;
 use rustc_span::Symbol;
 
 use super::*;
@@ -111,7 +112,8 @@ impl<'tcx> TransformVisitor<'tcx> {
                     .tcx
                     .typeck(e.hir_id.owner)
                     .expr_ty_adjusted(e)
-                    .is_mutable_ptr()
+                    .walk()
+                    .any(|a| a.as_type().is_some_and(|t| t.is_mutable_ptr()))
             {
                 hir::intravisit::Visitor::visit_expr(&mut mutable, e);
             }
@@ -171,17 +173,28 @@ impl<'tcx> TransformVisitor<'tcx> {
                 continue;
             }
             let sig = tcx.fn_sig(f).instantiate_identity().skip_binder();
-            if crate::exposed(tcx, f, names)
-                || tcx.generics_of(f).count() != 0
-                || sig
-                    .output()
-                    .walk()
-                    .any(|a| a.as_type().is_some_and(|t| t.is_ref()))
-            {
+            if crate::exposed(tcx, f, names) || tcx.generics_of(f).count() != 0 {
                 return None;
             }
             let body = tcx.hir_body_owned_by(f);
             let [fixed @ .., fmt, list] = body.params else { return None };
+            // Keep an explicit return lifetime tied only to fixed inputs.
+            // If the format was already a distinct reference the result
+            // cannot have depended on single-input lifetime elision.
+            let (kept, changed) = sig.inputs().split_at(fixed.len());
+            for part in sig.output().walk().filter_map(|a| a.as_type()) {
+                let ty::Ref(region, ..) = *part.kind() else { continue };
+                let ty::ReBound(_, bound) = region.kind() else { return None };
+                let uses_region =
+                    |input: &ty::Ty<'tcx>| input.walk().any(|a| a.as_region() == Some(region));
+                if !matches!(bound.kind, ty::BoundRegionKind::Named(..))
+                    || !changed.first()?.is_ref()
+                    || !kept.iter().any(uses_region)
+                    || changed.iter().any(uses_region)
+                {
+                    return None;
+                }
+            }
             let (fmt, format) = binding(fmt)?;
             let (list, _) = binding(list)?;
             if f == root {
@@ -302,13 +315,20 @@ impl<'tcx> TransformVisitor<'tcx> {
         pending: &mut Vec<LocalDefId>,
     ) -> Option<Action> {
         let tcx = self.tcx;
-        let E::Call(callee, _) = parent.kind else { return None };
+        let E::Call(callee, original) = parent.kind else { return None };
         let action = match foreign_name(tcx, parent).as_ref().map(|s| s.as_str()) {
             Some("vsnprintf") => {
                 let [dst, n, _, _] = arguments else { return None };
 
                 if self.null_offset(dst) && self.null_offset(n) {
                     Action::Print(format, values, "sink")
+                } else if matches!(
+                    utils::ast::unwrap_paren(n).kind,
+                    ExprKind::Path(..) | ExprKind::Lit(..)
+                ) && let Some(bytes) = self.conditional_bytes(dst, true)
+                    && !self.overlaps_mutable_input(original.get(1)?, &arguments[..1])
+                {
+                    Action::Write(format, values, bytes)
                 } else {
                     // We evaluate the size before taking the mutable borrow.
                     let ExprKind::MethodCall(method) = &utils::ast::unwrap_cast_and_paren(dst).kind

@@ -51,6 +51,26 @@ fn scalar_slot(ty: Ty<'_>) -> Option<Slot> {
     })
 }
 
+// Byte strings passed to a signed slice parameter may already be converted.
+pub fn literal_format<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut arg: &'tcx hir::Expr<'tcx>,
+) -> Option<&'tcx [u8]> {
+    if let hir::ExprKind::Call(func, [bytes]) = arg.kind {
+        let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
+        let Res::Def(DefKind::Fn, def) = path.res else { return None };
+        if tcx.crate_name(def.krate).as_str() != "bytemuck"
+            || tcx.item_name(def).as_str() != "cast_slice"
+        {
+            return None;
+        }
+        arg = bytes;
+    }
+    let hir::ExprKind::Lit(lit) = arg.kind else { return None };
+    let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+    Some(bytes)
+}
+
 // A private helper may forward a format parameter. Use one literal for
 // target inference only if all callers agree on the conversion requirements.
 fn forwarded_format<'tcx>(
@@ -65,10 +85,22 @@ fn forwarded_format<'tcx>(
     }
     let params = tcx.hir_body_owned_by(owner).params;
     let index = params.iter().position(|p| p.pat.hir_id == id)?;
-    let hir::PatKind::Binding(hir::BindingMode::NONE, _, ident, None) = params[index].pat.kind
-    else {
+    let hir::PatKind::Binding(mode, _, ident, None) = params[index].pat.kind else {
         return None;
     };
+    // C2Rust marks even read-only parameters mut. A single use here rules
+    // out assigning a different format or taking the binding's address.
+    if mode != hir::BindingMode::NONE
+        && (mode != hir::BindingMode::MUT
+            || path_uses(tcx, path.res) != [receiver.hir_id]
+            || tcx
+                .typeck(owner)
+                .closure_min_captures
+                .items()
+                .any(|(_, vars)| vars.contains_key(&id)))
+    {
+        return None;
+    }
     let ty = tcx.typeck(owner).node_type(id);
     let TyKind::Slice(elem) = ty.peel_refs().kind() else { return None };
     let signed = *elem == tcx.types.i8;
@@ -82,19 +114,7 @@ fn forwarded_format<'tcx>(
         if callee.hir_id != use_id {
             return None;
         }
-        let mut arg = args.get(index)?;
-        if let hir::ExprKind::Call(func, [bytes]) = arg.kind {
-            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
-            let Res::Def(DefKind::Fn, def) = path.res else { return None };
-            if tcx.crate_name(def.krate).as_str() != "bytemuck"
-                || tcx.item_name(def).as_str() != "cast_slice"
-            {
-                return None;
-            }
-            arg = bytes;
-        }
-        let hir::ExprKind::Lit(lit) = arg.kind else { return None };
-        let LitKind::ByteStr(bytes, _) = &lit.node else { return None };
+        let bytes = literal_format(tcx, args.get(index)?)?;
         if let Some(previous) = sample
             && !Format::requirements(previous).eq(Format::requirements(bytes))
         {

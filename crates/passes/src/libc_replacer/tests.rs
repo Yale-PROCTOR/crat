@@ -657,6 +657,63 @@ unsafe fn report(active: bool, p: *const i8) {
 }
 
 #[test]
+fn print_uses_the_original_format_selection_for_compatible_slices() {
+    let code = r#"
+extern "C" { fn sprintf(dst: *mut i8, fmt: *const i8, ...) -> i32; }
+unsafe fn print(dst: &mut [i8], mut flag: bool, value: i32) -> i32 {
+    let mut fmt: &[i8] = if flag {
+        bytemuck::cast_slice(b"%d\0")
+    } else {
+        bytemuck::cast_slice(b"v=%d\0")
+    };
+    flag = !flag;
+    sprintf(dst.as_mut_ptr(), fmt.as_ptr(), value)
+}
+"#;
+    run_test(
+        code,
+        &["Argument::Long", "let mut fmt", "&*(fmt)"],
+        &["sprintf(dst."],
+    );
+    for unsupported in [
+        code.replace("v=%d", "v=%s"),
+        code.replace("flag = !flag;", r#"fmt = bytemuck::cast_slice(b"%s\0");"#),
+    ] {
+        run_test(&unsupported, &["sprintf(dst."], &["Argument::"]);
+    }
+}
+
+#[test]
+fn scan_allows_a_single_use_mutable_format_parameter() {
+    let code = r#"
+extern "C" { fn sscanf(input: *const i8, fmt: *const i8, ...) -> i32; }
+unsafe fn scan(input: &[i8], mut fmt: &[i8], out: &mut [i8]) -> i32 {
+    sscanf(input.as_ptr(), fmt.as_ptr(), out.as_mut_ptr())
+}
+pub unsafe fn run(input: &[i8], out: &mut [i8]) -> i32 {
+    scan(input, bytemuck::cast_slice(b"%s\0"), out)
+}
+"#;
+    run_test(code, &["::xj_scanf::sscanf("], &["sscanf(input."]);
+    run_test(
+        &code.replace(
+            "    sscanf(",
+            r#"    fmt = bytemuck::cast_slice(b"%d\0"); sscanf("#,
+        ),
+        &["sscanf(input."],
+        &["::xj_scanf::sscanf("],
+    );
+    run_test(
+        &code.replace(
+            "    sscanf(",
+            r#"    (|| fmt = bytemuck::cast_slice(b"%d\0"))(); sscanf("#,
+        ),
+        &["sscanf(input."],
+        &["::xj_scanf::sscanf("],
+    );
+}
+
+#[test]
 fn conditional_message_formats_require_matching_arguments() {
     let code = r#"
     extern "C" { fn error(code:i32,num:i32,fmt:*const i8,...); }
@@ -738,6 +795,61 @@ pub unsafe fn fail(code: i32) -> ! {
         ],
         &["last_os_error", "errx(code,", "os error "],
     );
+}
+
+#[test]
+fn sort_recovers_an_owned_array_after_pointer_promotion() {
+    let input = r#"
+use core::ffi::c_void as V;
+type Cmp = unsafe extern "C" fn(*const V, *const V) -> i32;
+extern "C" { fn qsort(p: *mut V, n: usize, width: usize, cmp: Option<Cmp>); }
+struct Entry { key: i32 }
+unsafe extern "C" fn compare(a: *const V, b: *const V) -> i32 {
+    (*(a as *const Entry)).key.wrapping_sub((*(b as *const Entry)).key)
+}
+unsafe fn reorder(mut data: Box<[Entry]>, used: usize) {
+    qsort((&mut data[..]).as_mut_ptr() as *mut _, used,
+        core::mem::size_of::<Entry>(), Some(compare as Cmp));
+}
+"#;
+    run_test(
+        input,
+        &["sort_unstable_by", "let ___n = used", "a: &crate::Entry"],
+        &["qsort(("],
+    );
+    for unsupported in [
+        input.replace("data[..]", "data[1..]"),
+        input.replace("size_of::<Entry>", "size_of::<i32>"),
+        input.replace(
+            "unsafe extern \"C\" fn compare",
+            "#[no_mangle] unsafe extern \"C\" fn compare",
+        ),
+    ] {
+        run_test(&unsupported, &["qsort(("], &["sort_unstable_by"]);
+    }
+}
+
+#[test]
+fn copy_selects_between_borrowed_bytes_and_an_owned_buffer() {
+    let code = r#"
+extern "C" { fn memcpy(out: *mut i8, src: *const i8, n: usize) -> *mut i8; }
+unsafe fn copy(dst: &mut [i8], opt: Option<Box<[i8]>>, bytes: &[i8], n: usize) {
+    memcpy(dst.as_mut_ptr(), if opt.is_some() {
+        opt.as_deref().unwrap_or(&[]).as_ptr()
+    } else { bytes.as_ptr() }, n);
+}
+"#;
+    run_test(
+        code,
+        &["if opt.is_some()", "copy_from_slice"],
+        &["memcpy(dst."],
+    );
+    for unsupported in [
+        code.replace("bytes.as_ptr()", "dst.as_ptr()"),
+        code.replace("memcpy(dst", "let address = memcpy(dst"),
+    ] {
+        run_test(&unsupported, &["memcpy(dst."], &["copy_from_slice"]);
+    }
 }
 
 #[test]
@@ -2921,6 +3033,45 @@ fn stay_raw_for_mixed_offset_units_and_cast_away_const() {
     "#,
         &["memmove(a.as_ptr()", "memmove(a.as_mut_ptr()"],
         &["copy_within", "copy_from_slice"],
+    );
+}
+
+#[test]
+fn variadic_forwarding_keeps_a_named_return_borrow_of_a_fixed_input() {
+    let code = r#"
+#![feature(c_variadic)]
+extern "C" { fn vsnprintf(s:*mut i8,n:usize,fmt:*const i8,ap:core::ffi::VaList)->i32; }
+unsafe fn write<'a>(s:Option<&'a mut i32>, fmt:&[i8], ap:core::ffi::VaList)->Option<&'a mut i32> {
+    let mut stack = [0i8;8];
+    let mut other: Option<Box<[i8]>> = None;
+    let mut copy = ap.clone();
+    let n = 8;
+    vsnprintf(if !other.is_none() {
+        other.as_deref_mut().unwrap_or(&mut []).as_mut_ptr()
+    } else { stack.as_mut_ptr() }, n, fmt.as_ptr(), copy.as_va_list());
+    s
+}
+unsafe extern "C" fn print<'a>(s:Option<&'a mut i32>,fmt:&[i8],mut args:...)->Option<&'a mut i32> {
+    write(s,fmt,args.as_va_list())
+}
+pub unsafe fn run(p: &mut i32) { print(Some(p),bytemuck::cast_slice(b"%d\0"),3); }
+"#;
+    run_test(
+        code,
+        &["Argument::Long", "copy_from_slice", "if !other.is_none()"],
+        &["args: ...", "VaListImpl", ".as_va_list()"],
+    );
+    run_test(
+        &code.replace("fmt:&[i8]", "fmt:&'a [i8]"),
+        &["args: ...", "args.as_va_list()"],
+        &["Argument::Long"],
+    );
+    run_test(
+        &code
+            .replace("let n = 8;", "let mut n = 8;")
+            .replace("stack.as_mut_ptr()", "{ n = 1; &mut stack }.as_mut_ptr()"),
+        &["args: ...", "args.as_va_list()"],
+        &["Argument::Long"],
     );
 }
 

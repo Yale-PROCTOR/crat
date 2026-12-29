@@ -310,8 +310,16 @@ fn sort(tcx: TyCtxt<'_>, callee: HirId, names: &[String], plan: &mut Plan) -> Op
         }
         _ => return None,
     };
+    // The pointer pass reborrows an owned array as (&mut owner[..]).
+    // Keep arbitrary receivers out since the rewrite evaluates n first.
+    let local_view = matches!(receiver.kind,
+        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, view)
+            if matches!(view.kind, E::Index(owner, index, _)
+                if local(owner).is_some() && types.expr_ty(owner).is_box()
+                    && matches!(types.expr_ty(index).kind(), ty::Adt(def, _)
+                        if tcx.is_lang_item(def.did(), hir::LangItem::RangeFull))));
     if f.hir_id != callee
-        || local(receiver).is_none()
+        || (local(receiver).is_none() && !local_view)
         || m.ident.as_str() != "as_mut_ptr"
         || !tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *def)
         || args.type_at(0) != elem
@@ -384,7 +392,7 @@ pub(super) fn rewrite_sort(call: &mut ast::Expr) {
     );
 }
 
-pub(super) fn collect(tcx: TyCtxt<'_>, names: &[String], plan: &mut Plan) {
+pub(super) fn collect_sorts(tcx: TyCtxt<'_>, names: &[String], plan: &mut Plan) {
     for item in tcx.hir_crate_items(()).foreign_items() {
         let id = item.owner_id.to_def_id();
         if tcx.def_kind(id) == DefKind::Fn && tcx.item_name(id).as_str() == "qsort" {
@@ -393,6 +401,10 @@ pub(super) fn collect(tcx: TyCtxt<'_>, names: &[String], plan: &mut Plan) {
             }
         }
     }
+}
+
+pub(super) fn collect(tcx: TyCtxt<'_>, names: &[String], plan: &mut Plan) {
+    collect_sorts(tcx, names, plan);
     let mut groups = FxHashMap::default();
     for id in functions(tcx) {
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();

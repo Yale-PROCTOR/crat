@@ -1256,8 +1256,7 @@ unsafe fn cleanup(b: *mut Buffer) {
 
 #[test]
 fn field_resize_through_temporary_checks_failure_before_handoff() {
-    run_test(
-        r#"
+    let code = r#"
 #![feature(derive_clone_copy)]
 use core::ffi::c_void;
 unsafe extern "C" {
@@ -1285,13 +1284,47 @@ unsafe fn grow(t: *mut Table, n: usize) -> bool {
 unsafe fn cleanup(t: *mut Table) {
     free((*t).slots as *mut c_void);
 }
-"#,
+"#;
+    run_test(
+        code,
         &[
             "Option<Box<[crate::Slot]>>",
             "try_reserve_exact",
             ".resize_with(",
         ],
         &["slots: *mut Slot", "MaybeUninit", "slots.is_null()"],
+    );
+    let tagged = code.replace(
+        "union Payload { value: u32, entry: Entry }",
+        "enum Payload { Value(u32), Entry(Entry) }",
+    );
+    run_test(
+        &format!(
+            r#"{tagged}
+unsafe fn visit(t: *mut Table, i: usize) {{
+    let mut slot = &mut *(*t).slots.offset(i as isize) as *mut Slot;
+    if (*slot).next == i {{ return; }}
+    (*slot).next = i;
+    if let Payload::Entry(e) = (*slot).payload {{
+        visit(t, e.first);
+        visit(t, e.second);
+    }}
+}}
+"#
+        ),
+        &[
+            "Option<Box<[crate::Slot]>>",
+            "Payload::Value(Default::default())",
+            "slot: &mut",
+            "visit(t,",
+        ],
+        &[
+            "slots: *mut Slot",
+            "MaybeUninit",
+            "slots.is_null()",
+            "(*slot)",
+            ".offset(",
+        ],
     );
 }
 
@@ -2535,6 +2568,24 @@ fn argument_array_can_advance_and_read_flag_bytes() {
         &code.replace("return atoi", "**words = 0; return atoi"),
         &[".into_raw()"],
         &["words: &[&[i8]]"],
+    );
+}
+
+#[test]
+fn sprintf_keeps_the_entire_selected_format() {
+    run_test(
+        r#"
+extern "C" { fn sprintf(output: *mut i8, fmt: *const i8, ...) -> i32; }
+pub unsafe fn write(output: *mut i8, flag: bool, num: i32) -> i32 {
+    let mut fmt: *mut i8 = (if flag {
+        b"%d\0" as *const u8 as *const i8
+    } else {
+        b"n=%d\0" as *const u8 as *const i8
+    }) as *mut i8;
+    sprintf(output, fmt, num)
+}"#,
+        &["fmt: &[i8]", "(fmt).as_ptr()"],
+        &[".first()"],
     );
 }
 

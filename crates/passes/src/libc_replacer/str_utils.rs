@@ -92,6 +92,35 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         self.byte_slice(s, false, true)
     }
 
+    // A pointer conditional can instead select a view, preserving which
+    // arm runs as well as its actual length. Coerce arrays of different
+    // lengths to slices before joining the branches.
+    pub(super) fn conditional_bytes(&mut self, s: &Expr, mutable: bool) -> Option<String> {
+        let ExprKind::If(cond, yes, Some(no)) = &utils::ast::unwrap_cast_and_paren(s).kind else {
+            return None;
+        };
+        let ExprKind::Block(no, None) = &no.kind else { return None };
+        let mut arm = |block: &Block| {
+            let [stmt] = block.stmts.as_slice() else { return None };
+            let StmtKind::Expr(arg) = &stmt.kind else { return None };
+            let ExprKind::MethodCall(method) = &utils::ast::unwrap_cast_and_paren(arg).kind else {
+                return None;
+            };
+            if mutable && method.seg.ident.as_str() != "as_mut_ptr" {
+                return None;
+            }
+            let view = self.byte_slice(arg, false, mutable)?;
+            let borrow = if mutable { "&mut" } else { "&" };
+            Some(format!("{borrow} ({view})[..]"))
+        };
+        let condition = pprust::expr_to_string(cond);
+        Some(format!(
+            "if {condition} {{ {} }} else {{ {} }}",
+            arm(yes)?,
+            arm(no)?
+        ))
+    }
+
     fn byte_slice(&mut self, s: &Expr, signed: bool, mutable: bool) -> Option<String> {
         // A const-to-mut pointer cast does not change a read-only byte view.
         let s = if !mutable

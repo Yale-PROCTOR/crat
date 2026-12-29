@@ -101,10 +101,10 @@ pub fn libc_call<'tcx>(
             let dest_vars = place_vars(destination, local_decls, locals, struct_fields);
             assert!(!dest_vars.is_empty());
         }
-        // first arg is a fat buffer, rest are printf-like
+        // Both the destination and the format are byte buffers.
         "sprintf" => {
             mark_args_bottom(
-                &args[..1.min(args.len())],
+                &args[..2.min(args.len())],
                 local_decls,
                 locals,
                 struct_fields,

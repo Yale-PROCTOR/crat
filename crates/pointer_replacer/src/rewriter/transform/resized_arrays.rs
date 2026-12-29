@@ -76,8 +76,21 @@ pub(super) fn array_pointer<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
         && tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), elem)
 }
 
+// A fresh slot has no active payload to preserve. An enum produced by
+// tagged union recovery can use a scalar variant until the first store.
+pub(super) fn scalar_variant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Option<Symbol> {
+    adt.variants().iter().find_map(|variant| {
+        let [field] = variant.fields.raw.as_slice() else { return None };
+        (variant.ctor.is_some() && field.ty(tcx, args).is_numeric()).then_some(variant.name)
+    })
+}
+
 // A pool can also contain plain data records with nested records, numeric
-// union payloads or raw pointer fields. Borrowed references and owning fields
+// payloads or raw pointer fields. Borrowed references and owning fields
 // cannot be duplicated this way.
 fn storage_pointer<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
     fn plain<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
@@ -87,7 +100,7 @@ fn storage_pointer<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
         let ty::Adt(adt, args) = ty.kind() else { return false };
         adt.did().is_local()
             && args.is_empty()
-            && !adt.is_enum()
+            && (!adt.is_enum() || scalar_variant(tcx, *adt, args).is_some())
             && adt.repr().pack.is_none()
             && tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), ty)
             && adt.all_fields().all(|f| plain(tcx, f.ty(tcx, args)))

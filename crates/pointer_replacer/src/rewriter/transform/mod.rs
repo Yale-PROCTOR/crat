@@ -7278,8 +7278,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     .join(", ");
                 utils::expr!("{} {{ {} }}", ty_name, fields)
             }
-            ty::TyKind::Adt(adt_def, _) if adt_def.did().is_local() && adt_def.is_enum() => {
+            ty::TyKind::Adt(adt_def, args) if adt_def.did().is_local() && adt_def.is_enum() => {
                 let ty_name = self.anonymous_ty_name(ty);
+                if growing
+                    && let Some(variant) = resized_arrays::scalar_variant(self.tcx, *adt_def, args)
+                {
+                    return utils::expr!("{ty_name}::{variant}(Default::default())");
+                }
                 let variant_name = fieldless_enum_zero_variant(self.tcx, *adt_def).unwrap();
                 utils::expr!("{}::{}", ty_name, variant_name)
             }

@@ -120,6 +120,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     };
     visitor.collect_descriptors(&krate);
     visitor.collect_forwarders(&krate, exports);
+    crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
     if bytemuck_derive {
@@ -535,6 +536,29 @@ impl MutVisitor for TransformVisitor<'_> {
                     let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
                     if let Some(e) = self.transform_memcpy(arg1, arg2, arg3) {
                         *expr = e;
+                    } else if let ExprKind::MethodCall(ptr) =
+                        &utils::ast::unwrap_cast_and_paren(arg1).kind
+                        && ptr.seg.ident.as_str() == "as_mut_ptr"
+                        && matches!(
+                            unwrap_paren(arg3).kind,
+                            ExprKind::Path(..) | ExprKind::Lit(..)
+                        )
+                        && let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+                        && foreign_name(self.tcx, call).is_some()
+                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
+                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
+                        && let Some(src) = self.conditional_bytes(arg2, false)
+                        && let Some(dst) = self.c_byte_slice_mut(arg1)
+                        && let Some(input) = self.ast_to_hir.get_expr(arg2.id, self.tcx)
+                        && !self.overlaps_mutable_input(input, &args[..1])
+                    {
+                        let n = pprust::expr_to_string(arg3);
+                        *expr = expr!(
+                            "{{
+                            let (___out, ___in, ___n) = ({dst}, {src}, ({n}) as usize);
+                            ___out[..___n].copy_from_slice(&___in[..___n]);
+                        }}"
+                        );
                     }
                 }
                 "memmove" => {

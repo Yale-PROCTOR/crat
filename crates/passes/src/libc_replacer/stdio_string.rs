@@ -10,11 +10,11 @@ use utils::{
     expr,
     file::{
         fprintf::{Conversion, FlagChar, LengthMod, Width, try_parse_specs},
-        scan::Scan,
+        scan::{Scan, literal_format},
     },
 };
 
-impl super::TransformVisitor<'_> {
+impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn constant_c_string(&self, arg: &Expr) -> Option<Vec<u8>> {
         let mut value = unwrap_cast_and_paren(arg);
         if let ExprKind::MethodCall(call) = &value.kind
@@ -49,6 +49,27 @@ impl super::TransformVisitor<'_> {
     }
 
     fn print_arguments(&mut self, fmt: &Expr, args: &[P<Expr>]) -> Option<(String, String)> {
+        // Keep the original selection point and read the chosen slice at
+        // the call. Infer argument types only when every literal agrees.
+        if let Some((receiver, _)) = utils::ir::array_of_as_ptr(fmt, &self.ast_to_hir, self.tcx)
+            && let Some(local) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
+            && let Some(id) = super::local_id(local)
+            && self.uses.get(&id)?.as_slice() == [local.hir_id]
+            && let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(id)
+            && let Some(init) = stmt.init
+            && let hir::ExprKind::If(_, a, Some(b)) = init.kind
+        {
+            let mut infer = |arm: &'tcx hir::Expr<'tcx>| {
+                let hir::ExprKind::Block(block, _) = arm.kind else { return None };
+                let lit = literal_format(self.tcx, block.expr?)?;
+                self.typed_values(&lit[..lit.iter().position(|&b| b == 0)?], args, None)
+            };
+            let values = infer(a)?;
+            if values != infer(b)? {
+                return None;
+            }
+            return Some((self.c_char_slice(fmt)?, values));
+        }
         // Different literal messages may use the same sequence of conversions.
         if let ExprKind::If(cond, yes, Some(no)) = &unwrap_cast_and_paren(fmt).kind
             && let ExprKind::Block(no, None) = &no.kind
@@ -90,6 +111,16 @@ impl super::TransformVisitor<'_> {
             fmt
         };
         let format = self.constant_c_string(fmt)?;
+        let values = self.typed_values(&format, args, fixed)?;
+        Some((self.c_char_slice(fmt)?, values))
+    }
+
+    fn typed_values(
+        &mut self,
+        format: &[u8],
+        args: &[P<Expr>],
+        fixed: Option<&[P<Expr>]>,
+    ) -> Option<String> {
         // Positional arguments (including *m$ widths) need a different
         // argument order. Ordinary dollar signs in the text are literals.
         let mut bytes = format.iter().copied();
@@ -100,7 +131,7 @@ impl super::TransformVisitor<'_> {
         }
         let mut args = args.iter();
         let mut values = Vec::new();
-        for spec in try_parse_specs(&format)? {
+        for spec in try_parse_specs(format)? {
             if spec.flags.contains(&FlagChar::Apostrophe)
                 || spec.length == Some(LengthMod::LongDouble)
             {
@@ -194,7 +225,7 @@ impl super::TransformVisitor<'_> {
         }) {
             return None;
         }
-        Some((self.c_char_slice(fmt)?, values.join(", ")))
+        Some(values.join(", "))
     }
 
     pub(super) fn transform_perror(&mut self, arg: &Expr) -> Option<Expr> {

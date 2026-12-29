@@ -1,4 +1,6 @@
-//! Recover enums from complete tagged literals without tracing their storage.
+//! Recover enums from complete tagged constructors.
+
+mod indexed;
 
 use rustc_abi::FieldIdx;
 use rustc_ast::LitKind;
@@ -82,8 +84,9 @@ fn guarded_read<'tcx>(
     payload: Symbol,
     mapping: &FxHashMap<u128, Symbol>,
     name: Ident,
+    guarded: &mut FxHashSet<HirId>,
     edits: &mut AstSuggestions<'tcx>,
-) -> Option<HirId> {
+) -> Option<()> {
     let source = |span| tcx.sess.source_map().span_to_snippet(span).ok();
     let ExprKind::Field(base, _) = field.kind else { return None };
     let Node::Expr(test) = tcx.parent_hir_node(field.hir_id) else { return None };
@@ -102,22 +105,26 @@ fn guarded_read<'tcx>(
     let ExprKind::If(_, then, _) = branch.kind else { return None };
     let ExprKind::Block(block, _) = then.kind else { return None };
     let stmt = block.stmts.first()?;
-    let StmtKind::Let(local) = stmt.kind else { return None };
-    let read = local.init?;
-    let ExprKind::Field(inner, variant) = read.kind else { return None };
-    let ExprKind::Field(obj, slot) = inner.kind else { return None };
-    let ExprKind::Path(QPath::Resolved(_, a)) = obj.kind else { return None };
-    let ExprKind::Path(QPath::Resolved(_, b)) = base.kind else { return None };
-    if slot.name != payload || variant.name != *member || a.res != b.res || local.ty.is_some() {
-        return None;
-    }
-    let pat = source(local.pat.span)?;
-    let place = source(inner.span)?;
+    let (pat, place) = if let StmtKind::Let(local) = stmt.kind {
+        let read = local.init?;
+        let ExprKind::Field(inner, variant) = read.kind else { return None };
+        let ExprKind::Field(obj, slot) = inner.kind else { return None };
+        let ExprKind::Path(QPath::Resolved(_, a)) = obj.kind else { return None };
+        let ExprKind::Path(QPath::Resolved(_, b)) = base.kind else { return None };
+        if slot.name != payload || variant.name != *member || a.res != b.res || local.ty.is_some() {
+            return None;
+        }
+        guarded.insert(read.hir_id);
+        edits.add(stmt.span, RemoveStmt);
+        (source(local.pat.span)?, source(inner.span)?)
+    } else {
+        let pat = indexed::guarded_calls(tcx, block, base, payload, *member, guarded, edits)?;
+        (pat, format!("({}).{payload}", source(base.span)?))
+    };
     let condition = expr!("if let {name}::{member}({pat}) = {place} {{}}");
     let rustc_ast::ExprKind::If(cond, ..) = condition.kind else { return None };
     edits.add(test.span, ReplaceExpr(*cond));
-    edits.add(stmt.span, RemoveStmt);
-    Some(read.hir_id)
+    Some(())
 }
 
 pub(super) fn plan<'tcx>(
@@ -139,13 +146,13 @@ pub(super) fn plan<'tcx>(
     let variants = data.fields();
     let source = |span| tcx.sess.source_map().span_to_snippet(span).ok();
     let mut constructors = Vec::new();
-    for &expr in uses.literals.get(&parent)? {
+    for &expr in uses.literals.get(&parent).into_iter().flatten() {
         let ExprKind::Struct(_, members, _) = expr.kind else { return None };
         let init = members.iter().find(|f| f.ident.name == payload)?.expr;
         let ExprKind::Struct(_, [active], _) = init.kind else { return None };
         constructors.push((expr, members, init, active));
     }
-    if constructors.len() != uses.literals.get(&union)?.len() {
+    if constructors.len() != uses.literals.get(&union).map_or(0, Vec::len) {
         return None;
     }
 
@@ -168,10 +175,23 @@ pub(super) fn plan<'tcx>(
             && mapping.values().collect::<FxHashSet<_>>().len() == variants.len())
         .then_some((tag, mapping))
     });
-    let (tag, mapping) = tags.next()?;
-    if tags.next().is_some() {
-        return None;
-    }
+    let mut initialized = FxHashSet::default();
+    let (tag, mapping) = if constructors.is_empty() {
+        let (name, mapping) =
+            indexed::plan(uses, parent, union, candidates, &mut initialized, edits)?;
+        if mapping.len() != variants.len()
+            || mapping.values().collect::<FxHashSet<_>>().len() != variants.len()
+        {
+            return None;
+        }
+        (fields.iter().find(|f| f.ident.name == name)?, mapping)
+    } else {
+        let result = tags.next()?;
+        if tags.next().is_some() {
+            return None;
+        }
+        result
+    };
     let mut declarations = String::new();
     for field in variants {
         declarations.push_str(&format!("{}({}),", field.ident, source(field.ty.span)?));
@@ -200,10 +220,10 @@ pub(super) fn plan<'tcx>(
         {
             return None;
         }
-        if id.name != tag.ident.name {
+        if id.name != tag.ident.name || initialized.contains(&field.hir_id) {
             continue;
         }
-        guarded.insert(guarded_read(tcx, field, payload, &mapping, name, edits)?);
+        guarded_read(tcx, field, payload, &mapping, name, &mut guarded, edits)?;
     }
     if guarded.is_empty() {
         return None;
@@ -212,6 +232,14 @@ pub(super) fn plan<'tcx>(
     for &access in uses.fields.get(&union)? {
         let ExprKind::Field(base, member) = access.kind else { return None };
         if guarded.contains(&access.hir_id) {
+            continue;
+        }
+        // A recursive visit that also writes payloads cannot rely on a
+        // snapshot of the active member across calls.
+        if !initialized.is_empty() && guarded.iter().any(|read| read.owner == access.hir_id.owner) {
+            return None;
+        }
+        if initialized.contains(&access.hir_id) {
             continue;
         }
         // Updating a subfield preserves the variant. Check that it is
@@ -290,6 +318,82 @@ mod tree {
             Some(super::super::render_edits(tcx, edits).0.pop()?.1)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn indexed_constructor_preserves_initializers_and_copies_before_recursive_calls() {
+        let src = r#"
+mod pool {
+    const DATA: u32 = 2;
+    const LINK: u32 = 7;
+    #[derive(Clone, Copy)]
+    pub struct Link { pub left: usize, pub right: usize }
+    pub union Data { pub number: i32, pub link: Link }
+    pub struct Node { pub used: u8, pub data: Data, pub kind: u32 }
+    pub struct Pool { pub nodes: *mut Node, pub next: usize }
+    unsafe fn reserve(pool: *mut Pool, kind: u32) -> usize {
+        let idx = (*pool).next;
+        let n = &mut *(*pool).nodes.offset(idx as isize) as *mut Node;
+        (*n).kind = kind;
+        (*n).used = 0;
+        (*pool).next += 1;
+        return idx;
+    }
+    unsafe fn leaf(p: *mut Pool) {
+        let i = reserve(p, DATA);
+        (*(*p).nodes.add(i)).data.number = 1;
+    }
+    unsafe fn edge(p: *mut Pool, take: fn() -> usize) {
+        let j = reserve(p, LINK);
+        (*(*p).nodes.add(j)).data.link.right = take();
+        (*(*p).nodes.add(j)).data.link.left = take();
+    }
+    unsafe fn walk(p: *mut Pool, ix: usize) {
+        let item = (*p).nodes.add(ix);
+        if (*item).kind == LINK {
+            walk(p, (*item).data.link.left);
+            walk(p, (*item).data.link.right);
+        }
+    }
+    unsafe fn update(p: *mut Pool, ix: usize) {
+        (*(*p).nodes.add(ix)).data.link.right = ix;
+    }
+}
+"#;
+        let code = rewrite(src).unwrap();
+        run_compiler_on_str(&code, utils::type_check).expect(&code);
+        for expected in [
+            "enum Data",
+            "Data::number(1)",
+            "Data::link(crate::pool::Link",
+            "if let Data::link(",
+            "__crat_payload.left",
+            "match &mut",
+        ] {
+            assert!(code.contains(expected), "{code}");
+        }
+        assert!(code.find("right: take()").unwrap() < code.find("left: take()").unwrap());
+        assert!(!code.contains(".kind"), "{code}");
+        for unsupported in [
+            src.replace("reserve(p, LINK)", "reserve(p, DATA)"),
+            src.replace(".add(j)", ".add(j + 1)"),
+            src.replace("return idx;", "return idx + 1;"),
+            src.replace(".left = take()", ".right = take()"),
+            src.replace("(*item).kind == LINK", "(*item).kind == DATA"),
+            src.replace(
+                "walk(p, (*item).data.link.right);",
+                "walk(p, (*(*p).nodes.add(0)).data.link.right);",
+            ),
+            src.replace("let i = reserve", "let other = reserve; let i = reserve"),
+            src.replace("(*n).used = 0;", "(*n).used = 0; (*n).kind = 3;"),
+            src.replace(
+                "if (*item).kind",
+                "(*item).data.link.left = 0; if (*item).kind",
+            ),
+            src.replace("(*n).kind = kind;", "let _seen = kind; (*n).kind = kind;"),
+        ] {
+            assert!(rewrite(&unsupported).is_none(), "{unsupported}");
+        }
     }
 
     #[test]

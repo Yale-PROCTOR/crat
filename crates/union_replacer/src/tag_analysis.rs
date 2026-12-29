@@ -288,7 +288,7 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         }
     }
 
-    // Complete literals expose the tag and active member together, even
+    // Complete constructors expose the tag and active member together, even
     // when the enclosing value subsequently travels through a collection.
     let mut edits = AstSuggestions::new(source_map);
     if unions.iter().all(|u| {
@@ -300,7 +300,10 @@ pub fn analyze(conf: &Config, verbose: bool, tcx: TyCtxt<'_>) -> Statistics {
         stat.tagged_unions = unions.len();
         stat.tagged_structs = structs.len();
         if verbose {
-            println!("{} tagged unions identified from literals", unions.len());
+            println!(
+                "{} tagged unions identified from constructors",
+                unions.len()
+            );
         }
         render_edits(tcx, edits).apply();
         return stat;

@@ -45,6 +45,21 @@ fn functions(tcx: TyCtxt<'_>) -> impl Iterator<Item = LocalDefId> {
         .filter(move |&id| tcx.def_kind(id) == DefKind::Fn)
 }
 
+// The libc pass can finish a sort whose backing slice was still a raw
+// allocation during void recovery. Use the same checks on its typed AST.
+pub(super) fn recover_sorts(
+    tcx: TyCtxt<'_>,
+    names: &[String],
+    map: &AstToHir,
+    krate: &mut ast::Crate,
+) {
+    let mut plan = Plan::default();
+    callbacks::collect_sorts(tcx, names, &mut plan);
+    if !plan.sorts.is_empty() {
+        Apply { map, plan }.visit_crate(krate);
+    }
+}
+
 pub fn recover(tcx: TyCtxt<'_>, names: &[String]) -> Option<String> {
     let mut krate = utils::ast::expanded_ast(tcx);
     let mut plan = Plan {
