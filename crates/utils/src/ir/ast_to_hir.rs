@@ -2173,6 +2173,16 @@ impl AstToHir {
         get_const_arg: hir::Node::ConstArg => hir::ConstArg<'tcx>,
     }
 
+    pub fn constant_int(&self, arg: &Expr, tcx: TyCtxt<'_>) -> Option<i32> {
+        let e = self.get_expr(crate::ast::unwrap_paren(arg).id, tcx)?;
+        crate::hir::eval_to_int(e, tcx)
+    }
+
+    pub fn is_null(&self, expr: &Expr, tcx: TyCtxt<'_>) -> bool {
+        self.get_expr(crate::ast::unwrap_cast_and_paren(expr).id, tcx)
+            .is_some_and(|e| crate::hir::is_null_pointer(tcx, e))
+    }
+
     pub fn get_global_node<'tcx>(
         &self,
         node_id: NodeId,

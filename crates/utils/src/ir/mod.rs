@@ -1,5 +1,6 @@
 //! utils for working with HIR and MIR
 
+pub mod bytes;
 pub mod callbacks;
 
 use rustc_ast as ast;

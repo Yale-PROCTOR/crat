@@ -24,8 +24,6 @@ use crate::libc_replacer::errno::ErrorCode;
 mod errno;
 mod getopt;
 mod mem_utils;
-mod resolver;
-mod socket;
 mod stdio_string;
 mod str_utils;
 mod strto;
@@ -42,12 +40,9 @@ pub struct TransformationResult {
     pub proctor_libc: bool,
     pub xj_scanf: bool,
     pub nix: bool,
-    pub nix_fs: bool,
     pub nix_signal: bool,
     pub rustix_features: Vec<&'static str>,
     pub fastrand: bool,
-    pub socket2: bool,
-    pub dns_lookup: bool,
 }
 
 pub fn replace_libc(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -66,47 +61,16 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         source_nums.entry(source).or_insert(num);
     }
 
-    #[derive(Default)]
-    struct Uses<'tcx> {
-        locals: FxHashMap<HirId, Vec<HirId>>,
-        fields: Vec<&'tcx hir::Expr<'tcx>>,
-    }
-    impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses<'tcx> {
-        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
-            if let Some(binding) = local_id(e) {
-                self.locals.entry(binding).or_default().push(e.hir_id);
-            } else if matches!(e.kind, hir::ExprKind::Field(..)) {
-                self.fields.push(e);
-            }
-            hir::intravisit::walk_expr(self, e);
-        }
-    }
-    let mut uses = Uses::default();
-    for owner in tcx.hir_body_owners() {
-        hir::intravisit::Visitor::visit_body(&mut uses, tcx.hir_body_owned_by(owner));
-    }
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
-        uses: uses.locals,
-        field_accesses: uses.fields,
-        sockets: FxHashSet::default(),
-        socket_constructors: FxHashSet::default(),
-        address_lists: FxHashSet::default(),
-        address_cursors: FxHashSet::default(),
-        socket_addresses: FxHashMap::default(),
-        files: FxHashSet::default(),
-        file_params: FxHashSet::default(),
-        socket_returns: FxHashSet::default(),
-        stream_params: FxHashMap::default(),
-        unused_socket_stores: FxHashSet::default(),
+        uses: utils::hir::Uses::collect(tcx),
         replacements: FxHashMap::default(),
         option_views: FxHashMap::default(),
         end_views: FxHashMap::default(),
         command_envs: FxHashMap::default(),
         env_captures: FxHashMap::default(),
         nix: false,
-        nix_fs: false,
         nix_signal: false,
         rustix_features: Default::default(),
         fastrand: false,
@@ -120,7 +84,6 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         current_fn_has_raw_deref: false,
         forwarding: Default::default(),
     };
-    visitor.collect_descriptors(&krate);
     visitor.collect_forwarders(&krate, exports);
     visitor.recover_getopt(&mut krate, exports);
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
@@ -140,37 +103,22 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         proctor_libc: visitor.proctor_libc,
         xj_scanf: visitor.xj_scanf,
         nix: visitor.nix,
-        nix_fs: visitor.nix_fs,
         nix_signal: visitor.nix_signal,
         rustix_features: visitor.rustix_features.into_iter().collect(),
         fastrand: visitor.fastrand,
-        socket2: !visitor.sockets.is_empty() || !visitor.socket_addresses.is_empty(),
-        dns_lookup: !visitor.address_lists.is_empty(),
     }
 }
 
 struct TransformVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
-    uses: FxHashMap<HirId, Vec<HirId>>,
-    field_accesses: Vec<&'tcx hir::Expr<'tcx>>,
-    sockets: FxHashSet<HirId>,
-    socket_constructors: FxHashSet<HirId>,
-    address_lists: FxHashSet<HirId>,
-    address_cursors: FxHashSet<HirId>,
-    socket_addresses: FxHashMap<HirId, String>,
-    files: FxHashSet<HirId>,
-    file_params: FxHashSet<LocalDefId>,
-    socket_returns: FxHashSet<LocalDefId>,
-    stream_params: FxHashMap<LocalDefId, bool>,
-    unused_socket_stores: FxHashSet<HirId>,
+    uses: utils::hir::Uses<'tcx>,
     replacements: FxHashMap<HirId, Expr>,
     option_views: FxHashMap<HirId, String>,
     end_views: FxHashMap<HirId, strto::EndView>,
     command_envs: FxHashMap<HirId, String>,
     env_captures: FxHashMap<HirId, Stmt>,
     nix: bool,
-    nix_fs: bool,
     nix_signal: bool,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
@@ -193,20 +141,10 @@ impl MutVisitor for TransformVisitor<'_> {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
             if self.forwarding.copies.contains(&binding) {
                 local.ty = Some(P(utils::ty!("&[::proctor_libc::Argument<'_>]")));
-            } else if self.sockets.contains(&binding) {
-                local.ty = Some(P(utils::ty!("Option<::socket2::Socket>")));
-            } else if self.address_lists.contains(&binding) {
-                local.ty = Some(P(utils::ty!(
-                    "Option<::std::iter::Flatten<::dns_lookup::AddrInfoIter>>"
-                )));
-            } else if self.address_cursors.contains(&binding) {
-                local.ty = Some(P(utils::ty!("Option<::dns_lookup::AddrInfo>")));
-            } else if self.files.contains(&binding) {
-                local.ty = Some(P(utils::ty!("Option<::std::fs::File>")));
             }
             if let TyKind::RawPtr(inner, _) = ty.kind()
                 && *inner == self.tcx.types.i8
-                && let Some(uses) = self.uses.remove(&binding)
+                && let Some(uses) = self.uses.locals.remove(&binding)
                 && let Some(view) = self.collect_end_view(stmt, &uses)
             {
                 let (ty, init) = match view {
@@ -219,7 +157,7 @@ impl MutVisitor for TransformVisitor<'_> {
             }
             if let TyKind::Adt(adt, _) = ty.kind()
                 && utils::ir::is_option(adt.did(), self.tcx)
-                && let Some(uses) = self.uses.remove(&binding)
+                && let Some(uses) = self.uses.locals.remove(&binding)
                 && let Some(name) = self.account_type(stmt, &uses)
             {
                 local.ty = Some(P(utils::ty!("Option<::nix::unistd::{name}>")));
@@ -240,15 +178,6 @@ impl MutVisitor for TransformVisitor<'_> {
         for stmt in &mut stmts {
             replace_assert_stmt(stmt);
         }
-        stmts.retain(|stmt| {
-            if let StmtKind::Semi(expr) = &stmt.kind
-                && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
-            {
-                !self.unused_socket_stores.contains(hir_id)
-            } else {
-                true
-            }
-        });
         stmts
     }
 
@@ -263,27 +192,13 @@ impl MutVisitor for TransformVisitor<'_> {
             && let Some(body) = &f.body
         {
             self.current_fn_has_raw_deref = fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx);
-            if let Some(did) = self.ast_to_hir.global_map.get(&item.id) {
-                if self.forwarding.functions.contains(did) {
-                    let [.., format, args] = f.sig.decl.inputs.as_mut_slice() else {
-                        unreachable!()
-                    };
-                    f.sig.header.ext = Extern::None;
-                    format.ty = P(utils::ty!("&[i8]"));
-                    args.ty = P(utils::ty!("&[::proctor_libc::Argument<'_>]"));
-                }
-                if self.socket_returns.contains(did) {
-                    f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
-                }
-                if self.file_params.contains(did) {
-                    f.sig.decl.inputs[0].ty = P(utils::ty!("&::std::fs::File"));
-                } else if let Some(&owned) = self.stream_params.get(did) {
-                    f.sig.decl.inputs[0].ty = P(if owned {
-                        utils::ty!("::std::net::TcpStream")
-                    } else {
-                        utils::ty!("&::std::net::TcpStream")
-                    });
-                }
+            if let Some(did) = self.ast_to_hir.global_map.get(&item.id)
+                && self.forwarding.functions.contains(did)
+            {
+                let [.., format, args] = f.sig.decl.inputs.as_mut_slice() else { unreachable!() };
+                f.sig.header.ext = Extern::None;
+                format.ty = P(utils::ty!("&[i8]"));
+                args.ty = P(utils::ty!("&[::proctor_libc::Argument<'_>]"));
             }
         }
 
@@ -317,20 +232,11 @@ impl MutVisitor for TransformVisitor<'_> {
             *expr = replacement;
             return;
         }
-        if matches!(expr.kind, ExprKind::Ret(None))
-            && let Some(replacement) = self.early_stream_return(expr)
-        {
-            *expr = replacement;
-            return;
-        }
         if let Some(presence) = self.environment_presence(expr) {
             *expr = presence;
             return;
         }
         mut_visit::walk_expr(self, expr);
-        if self.rewrite_socket_call(expr) {
-            return;
-        }
         if let Some(action) = self
             .ast_to_hir
             .local_map
@@ -678,27 +584,7 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 }
 
-fn local_id(expr: &hir::Expr<'_>) -> Option<HirId> {
-    if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
-        && let Res::Local(id) = path.res
-    {
-        return Some(id);
-    }
-    None
-}
-
-fn parent_expr(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
-    let hir::Node::Expr(expr) = tcx.parent_hir_node(id) else { return None };
-    Some(expr)
-}
-
-fn foreign_name(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
-    let hir::ExprKind::Call(func, _) = call.kind else { return None };
-    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind else { return None };
-    let Res::Def(DefKind::Fn, def) = path.res else { return None };
-    tcx.is_foreign_item(def).then(|| tcx.item_name(def))
-}
-
+use utils::hir::{foreign_name, local_id, parent_expr};
 fn is_cstr_from_ptr(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> bool {
     let hir::ExprKind::Call(func, [_]) = call.kind else { return false };
     let ty = tcx.typeck(call.hir_id.owner);
@@ -856,17 +742,6 @@ impl TransformVisitor<'_> {
                 ));
             }
             "uname" => return self.system_name(args),
-            "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fstatfs"
-            | "fcntl" | "posix_fadvise" | "copy_file_range" => {
-                let call = self.ast_to_hir.get_expr(id, self.tcx)?;
-                let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
-                return self.descriptor_call(name, args, ty);
-            }
-            "send" | "recv" => {
-                let stream = self.descriptor_borrow(args.first()?, "std::net::TcpStream")?;
-                let call = self.ast_to_hir.get_expr(id, self.tcx)?;
-                return self.stream_io(call.hir_id, &stream, name, args);
-            }
             "sleep" => {
                 let [seconds] = args else { return None };
                 let call = self.ast_to_hir.get_expr(id, self.tcx)?;

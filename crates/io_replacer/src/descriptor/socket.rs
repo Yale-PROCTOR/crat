@@ -66,7 +66,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     else {
                         continue;
                     };
-                    if errno::eval_to_int(flags, self.tcx) != Some(0) {
+                    if utils::hir::eval_to_int(flags, self.tcx) != Some(0) {
                         continue;
                     }
                     let Some(bytes) = self.c_byte_slice(path) else { continue };
@@ -189,7 +189,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             edits.replacements.push((init.hir_id, expr!("None")));
         }
         edits.bindings.push(binding);
-        let uses = self.uses.get(&binding)?.clone();
+        let uses = self.uses.locals.get(&binding)?.clone();
         for &id in &uses {
             if Some(id) == assigned {
                 continue;
@@ -343,7 +343,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     let TyKind::FnDef(def, substs) = typeck.expr_ty(f).kind() else { return None };
                     if !tcx.is_diagnostic_item(rustc_span::sym::mem_size_of, *def)
                         || substs.type_at(0) != ty
-                        || self.uses.get(&id)?.len() != 1
+                        || self.uses.locals.get(&id)?.len() != 1
                     {
                         return None;
                     }
@@ -389,7 +389,9 @@ impl<'tcx> TransformVisitor<'tcx> {
 
     pub(super) fn file_operation(&self, file: &str, op: &str, args: &[P<Expr>]) -> Option<Expr> {
         match (op, args) {
-            ("fstat", [dst]) => self.metadata_output(dst, &format!("{file}.metadata()")),
+            ("fstat", [dst]) => self
+                .metadata()
+                .output(dst, &format!("{file}.metadata()"), |_| true),
             ("ftruncate", [len]) => {
                 let len = pprust::expr_to_string(len);
                 Some(expr!(
@@ -401,7 +403,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     .ast_to_hir
                     .get_expr(unwrap_paren(whence).id, self.tcx)?;
                 let offset = pprust::expr_to_string(offset);
-                let whence = match errno::eval_to_int(mode, self.tcx) {
+                let whence = match utils::hir::eval_to_int(mode, self.tcx) {
                     Some(0) => "SeekSet",
                     Some(1) => "SeekCur",
                     Some(2) => "SeekEnd",
@@ -466,7 +468,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         if tcx.typeck(did).node_type(binding) != tcx.types.i32 {
             return None;
         }
-        let uses = self.uses.get(&binding)?.clone();
+        let uses = self.uses.locals.get(&binding)?.clone();
         let mut closed = false;
         for &id in &uses {
             let parent = parent_expr(tcx, id)?;
@@ -528,7 +530,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         }
         let param = tcx.hir_body_owned_by(owner).params.first()?;
         let hir::PatKind::Binding(_, id, name, _) = param.pat.kind else { return None };
-        let close = tcx.hir_expect_expr(*self.uses.get(&id)?.last()?);
+        let close = tcx.hir_expect_expr(*self.uses.locals.get(&id)?.last()?);
         (ret.span.lo() < close.span.lo())
             .then(|| expr!("{{ let _ = {name}.shutdown(::std::net::Shutdown::Write); return; }}"))
     }
@@ -566,7 +568,10 @@ impl<'tcx> TransformVisitor<'tcx> {
             && let Some(call) = self.ast_to_hir.get_expr(unwrap_paren(len).id, self.tcx)
             && foreign_name(self.tcx, call).is_some_and(|n| n.as_str() == "strlen")
         {
-            pprust::expr_to_string(&self.transform_strlen(s))
+            format!(
+                "::std::ffi::CStr::from_bytes_until_nul({}).unwrap().count_bytes()",
+                self.c_byte_slice(s)?
+            )
         } else {
             pprust::expr_to_string(len)
         };
@@ -634,7 +639,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             return Some(());
         }
         let hir::ExprKind::AddrOf(_, _, dst) = expr.kind else { return None };
-        for &id in self.uses.get(&local_id(dst)?)? {
+        for &id in self.uses.locals.get(&local_id(dst)?)? {
             if id == dst.hir_id {
                 continue;
             }
@@ -674,7 +679,13 @@ impl<'tcx> TransformVisitor<'tcx> {
 
     fn bind_address(&self, addr: &Expr, len: &Expr) -> Option<String> {
         if let Some((id, ty)) = self.ipv4_record(addr, false) {
-            if !self.size_matches_type(len, ty, id.owner.def_id) {
+            if !utils::ir::bytes::size_matches_type(
+                &self.ast_to_hir,
+                self.tcx,
+                len,
+                ty,
+                id.owner.def_id,
+            ) {
                 return None;
             }
             let name = self.tcx.hir_name(id);
@@ -709,7 +720,15 @@ impl<'tcx> TransformVisitor<'tcx> {
         let ExprKind::AddrOf(_, _, value) = &unwrap_cast_and_paren(val).kind else { return None };
         let arg = self.ast_to_hir.get_expr(value.id, self.tcx)?;
         let ty = self.tcx.typeck(arg.hir_id.owner).expr_ty(arg);
-        if ty != self.tcx.types.i32 || !self.size_matches_type(len, ty, arg.hir_id.owner.def_id) {
+        if ty != self.tcx.types.i32
+            || !utils::ir::bytes::size_matches_type(
+                &self.ast_to_hir,
+                self.tcx,
+                len,
+                ty,
+                arg.hir_id.owner.def_id,
+            )
+        {
             return None;
         }
         let constant = |expr: &Expr| {

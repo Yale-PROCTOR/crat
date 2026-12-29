@@ -34,7 +34,7 @@ fn entry_field(e: &hir::Expr<'_>, cursor: HirId, field: &str) -> bool {
 fn is_next(tcx: TyCtxt<'_>, e: &hir::Expr<'_>, cursor: HirId) -> bool {
     let mut next = peel(e);
     if let E::MethodCall(map, recv, [fallback, convert], _) = next.kind {
-        if map.ident.as_str() != "map_or" || !unix::is_null_pointer(tcx, peel(fallback)) {
+        if map.ident.as_str() != "map_or" || !utils::hir::is_null_pointer(tcx, peel(fallback)) {
             return false;
         }
         let E::Closure(closure) = convert.kind else { return false };
@@ -84,7 +84,7 @@ fn resolver_hints(tcx: TyCtxt<'_>, list: HirId, hints: &hir::Expr<'_>) -> Option
 
 impl<'tcx> TransformVisitor<'tcx> {
     fn resolver_string(&mut self, arg: &Expr) -> Option<String> {
-        if self.null_offset(arg) {
+        if self.ast_to_hir.is_null(arg, self.tcx) {
             return Some("None".into());
         }
         // The pointer pass maps an empty slice back to null for the
@@ -95,7 +95,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             && test.args.is_empty()
             && let [yes] = yes.stmts.as_slice()
             && let StmtKind::Expr(null) = &yes.kind
-            && self.null_offset(null)
+            && self.ast_to_hir.is_null(null, self.tcx)
             && let ExprKind::Block(no, None) = &no.kind
             && let [no] = no.stmts.as_slice()
             && let StmtKind::Expr(ptr) = &no.kind
@@ -132,7 +132,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         let mut addresses = Vec::new();
         let mut start = None;
         let block = statement_block(tcx, call.hir_id)?;
-        for &id in self.uses.get(&list)? {
+        for &id in self.uses.locals.get(&list)? {
             if id == head.hir_id {
                 continue;
             }
@@ -183,7 +183,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             if let Some(init) = stmt.init
                 && init.hir_id != seed
             {
-                if !unix::is_null_pointer(tcx, peel(init)) {
+                if !utils::hir::is_null_pointer(tcx, peel(init)) {
                     return None;
                 }
                 edits.push((init.hir_id, expr!("None")));
@@ -193,7 +193,7 @@ impl<'tcx> TransformVisitor<'tcx> {
         let mut next_reads = 0;
         let mut advances = 0;
         edits.push((seed, advance.clone()));
-        for &id in self.uses.get(&cursor)? {
+        for &id in self.uses.locals.get(&cursor)? {
             let parent = parent_expr(tcx, id)?;
             match parent.kind {
                 E::Assign(dst, rhs, _) if dst.hir_id == id => {

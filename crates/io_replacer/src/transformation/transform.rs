@@ -44,6 +44,11 @@ pub struct Dependencies {
     pub tempfile: Cell<bool>,
     pub bytemuck: Cell<bool>,
     pub xj_scanf: Cell<bool>,
+    pub nix: bool,
+    pub nix_fs: bool,
+    pub socket2: bool,
+    pub rustix_features: Vec<&'static str>,
+    pub bytemuck_derive: bool,
 }
 
 pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
@@ -536,16 +541,20 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
     };
     visitor.visit_crate(&mut krate);
 
-    let transformation_time = start.elapsed().as_millis();
-
     let TransformVisitor {
-        dependencies,
+        mut dependencies,
+        ast_to_hir,
         bounds,
         bound_num,
         unsupported_reasons,
         lib_items,
         ..
     } = visitor;
+    // Reuse the stream pass's AST and HIR mapping. Descriptor calls use the
+    // same byte views and can occur inside a rewritten stream expression.
+    crate::descriptor::rewrite(tcx, ast_to_hir, &mut krate, &mut dependencies);
+    let transformation_time = start.elapsed().as_millis();
+
     let mut lib_items = lib_items.into_inner();
 
     if bounds

@@ -218,7 +218,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     continue;
                 }
                 let values = tcx.hir_name(local);
-                for id in self.uses.get(&local)?.clone() {
+                for id in self.uses.locals.get(&local)?.clone() {
                     if id.owner.def_id != f {
                         return None;
                     }
@@ -274,7 +274,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             if writes != assignments {
                 return None;
             }
-            for &id in self.uses.get(&fmt)? {
+            for &id in self.uses.locals.get(&fmt)? {
                 if reads.contains(&id) {
                     continue;
                 }
@@ -320,7 +320,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             Some("vsnprintf") => {
                 let [dst, n, _, _] = arguments else { return None };
 
-                if self.null_offset(dst) && self.null_offset(n) {
+                if self.ast_to_hir.is_null(dst, self.tcx) && self.ast_to_hir.is_null(n, self.tcx) {
                     Action::Print(format, values, "sink")
                 } else if matches!(
                     utils::ast::unwrap_paren(n).kind,

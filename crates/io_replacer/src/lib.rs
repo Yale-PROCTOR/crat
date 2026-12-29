@@ -13,6 +13,7 @@ extern crate rustc_middle;
 extern crate rustc_span;
 extern crate smallvec;
 
+mod descriptor;
 mod error_analysis;
 mod file_analysis;
 mod likely_lit;

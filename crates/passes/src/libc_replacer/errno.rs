@@ -4,8 +4,9 @@ use rustc_hir::{
     def::{DefKind, Res},
     *,
 };
-use rustc_middle::{hir::nested_filter, mir, mir::Location, ty::TyCtxt};
+use rustc_middle::{hir::nested_filter, mir::Location, ty::TyCtxt};
 use rustc_span::Symbol;
+pub(super) use utils::hir::eval_to_int;
 
 use crate::rustc_hir::intravisit::Visitor as _;
 
@@ -136,29 +137,6 @@ fn hir_id_to_location(
     let expr_id = hir_to_thir.exprs.get(&hir_id)?;
     let locs = thir_to_mir.expr_to_locs.get(expr_id)?;
     locs.first().copied()
-}
-
-pub(super) fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
-    match &expr.kind {
-        ExprKind::Lit(lit) => match &lit.node {
-            rustc_ast::LitKind::Int(value, _) => Some(value.0 as i32),
-            _ => None,
-        },
-        ExprKind::Path(QPath::Resolved(_, path)) => {
-            if let Res::Def(DefKind::Const, def_id) = path.res
-                && let Ok(v) = tcx.const_eval_poly(def_id)
-                && let mir::ConstValue::Scalar(scalar) = v
-                && let mir::interpret::Scalar::Int(int) = scalar
-            {
-                Some(int.to_int(int.size()) as i32)
-            } else {
-                None
-            }
-        }
-        ExprKind::Cast(e, _) => eval_to_int(e, tcx),
-        ExprKind::DropTemps(e) => eval_to_int(e, tcx),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

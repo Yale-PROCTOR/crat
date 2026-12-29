@@ -312,6 +312,27 @@ fn publish_library_dependencies(
     }
 }
 
+fn publish_unix_dependencies(dir: &Path, nix: bool, features: &[&str], rustix: &[&str]) {
+    if nix || !features.is_empty() {
+        utils::dependency::ensure_crates_io_dependency_with_features(
+            &dir.join("Cargo.toml"),
+            "nix",
+            "0.31.3",
+            features,
+        )
+        .unwrap();
+    }
+    if !rustix.is_empty() {
+        utils::dependency::ensure_crates_io_dependency_with_features(
+            &dir.join("Cargo.toml"),
+            "rustix",
+            "1",
+            rustix,
+        )
+        .unwrap();
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -624,46 +645,20 @@ fn main() {
                     libc_replacer::replace_libc_with_exports(tcx, &config.c_exposed_fns)
                 })
                 .unwrap();
-                publish_library_dependencies(&dir, res.proctor_libc, res.xj_scanf, res.dns_lookup);
-                if res.nix || res.nix_fs || res.nix_signal {
-                    let mut features = vec!["user"];
-                    if res.nix_fs {
-                        features.push("fs");
-                    }
-                    if res.nix_signal {
-                        features.push("signal");
-                    }
-                    utils::dependency::ensure_crates_io_dependency_with_features(
-                        &dir.join("Cargo.toml"),
-                        "nix",
-                        "0.31.3",
-                        &features,
-                    )
-                    .unwrap();
+                publish_library_dependencies(&dir, res.proctor_libc, res.xj_scanf, false);
+                let mut features = vec![];
+                if res.nix {
+                    features.push("user");
                 }
-                if !res.rustix_features.is_empty() {
-                    utils::dependency::ensure_crates_io_dependency_with_features(
-                        &dir.join("Cargo.toml"),
-                        "rustix",
-                        "1",
-                        &res.rustix_features,
-                    )
-                    .unwrap();
+                if res.nix_signal {
+                    features.push("signal");
                 }
+                publish_unix_dependencies(&dir, res.nix, &features, &res.rustix_features);
                 if res.fastrand {
                     utils::dependency::ensure_crates_io_dependency(
                         &dir.join("Cargo.toml"),
                         "fastrand",
                         "2",
-                    )
-                    .unwrap();
-                }
-                if res.socket2 {
-                    utils::dependency::ensure_crates_io_dependency_with_features(
-                        &dir.join("Cargo.toml"),
-                        "socket2",
-                        "0.6.3",
-                        &["all"],
                     )
                     .unwrap();
                 }
@@ -730,10 +725,30 @@ fn main() {
                     res.dependencies.dns_lookup.get(),
                 );
                 std::fs::write(&file, res.code).unwrap();
+                let deps = &res.dependencies;
+                publish_unix_dependencies(
+                    &dir,
+                    deps.nix,
+                    if deps.nix_fs { &["fs"] } else { &[] },
+                    &deps.rustix_features,
+                );
+                if deps.socket2 {
+                    utils::dependency::ensure_crates_io_dependency_with_features(
+                        &dir.join("Cargo.toml"),
+                        "socket2",
+                        "0.6.3",
+                        &["all"],
+                    )
+                    .unwrap();
+                }
                 if res.dependencies.tempfile.get() {
                     utils::add_dependency(&dir, "tempfile", "3.19.1");
                 }
-                if res.dependencies.bytemuck.get() && !utils::has_dependency(&dir, "bytemuck") {
+                if deps.bytemuck_derive {
+                    utils::bytemuck::ensure_bytemuck_with_derive(&dir);
+                } else if res.dependencies.bytemuck.get()
+                    && !utils::has_dependency(&dir, "bytemuck")
+                {
                     utils::add_dependency(&dir, "bytemuck", "1.24.0");
                 }
             }

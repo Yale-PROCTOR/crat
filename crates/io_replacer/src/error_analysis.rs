@@ -698,10 +698,8 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'_, 'tcx> {
             ExprKind::Path(QPath::Resolved(_, path)) => {
                 let Res::Def(DefKind::Fn, def_id) = path.res else { return };
                 let def_id = some_or!(def_id.as_local(), return);
-                let mut parents = self.tcx.hir_parent_iter(expr.hir_id);
-                let (_, parent) = parents.next().unwrap();
-                let Node::Expr(parent) = parent else { panic!() };
-                if let ExprKind::Call(callee, _) = parent.kind
+                if let Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id)
+                    && let ExprKind::Call(callee, _) = parent.kind
                     && callee.hir_id == expr.hir_id
                 {
                     return;

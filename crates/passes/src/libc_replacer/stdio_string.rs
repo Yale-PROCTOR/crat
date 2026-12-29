@@ -54,7 +54,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         if let Some((receiver, _)) = utils::ir::array_of_as_ptr(fmt, &self.ast_to_hir, self.tcx)
             && let Some(local) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
             && let Some(id) = super::local_id(local)
-            && self.uses.get(&id)?.as_slice() == [local.hir_id]
+            && self.uses.locals.get(&id)?.as_slice() == [local.hir_id]
             && let hir::Node::LetStmt(stmt) = self.tcx.parent_hir_node(id)
             && let Some(init) = stmt.init
             && let hir::ExprKind::If(_, a, Some(b)) = init.kind
@@ -297,7 +297,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     ) -> Option<Expr> {
         let [status, fmt, args @ ..] = args else { return None };
         let status = pprust::expr_to_string(status);
-        let (body, separator) = if with_errno && args.is_empty() && self.null_offset(fmt) {
+        let (body, separator) = if with_errno
+            && args.is_empty()
+            && self.ast_to_hir.is_null(fmt, self.tcx)
+        {
             (String::new(), "")
         } else {
             let (fmt, values) = self.print_arguments(fmt, args)?;

@@ -1,26 +1,10 @@
 use rustc_ast::{
-    token,
     visit::{self, Visitor},
     *,
 };
 use rustc_ast_pretty::pprust;
-use rustc_hir::{
-    self as hir,
-    def::{DefKind, Res},
-};
+use rustc_hir::{self as hir};
 use rustc_middle::ty;
-
-fn byte_literal(expr: &Expr) -> Option<String> {
-    let lit = utils::ast::unwrap_cast_and_paren(expr);
-    matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
-        .then(|| pprust::expr_to_string(lit))
-}
-
-fn literal_block(block: &Block) -> Option<String> {
-    let [stmt] = block.stmts.as_slice() else { return None };
-    let StmtKind::Expr(expr) = &stmt.kind else { return None };
-    byte_literal(expr)
-}
 
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn environment_presence(&mut self, expr: &Expr) -> Option<Expr> {
@@ -135,140 +119,15 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             self.bytemuck = true;
             return Some(format!("::bytemuck::cast_slice::<_, u8>({view})"));
         }
-        // A const-to-mut pointer cast does not change a read-only byte view.
-        let s = if !mutable
-            && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind
-            && call.seg.ident.as_str() == "cast_mut"
-            && call.args.is_empty()
-            && let Some(receiver) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
-            && self
-                .tcx
-                .typeck(receiver.hir_id.owner)
-                .expr_ty(receiver)
-                .is_raw_ptr()
-        {
-            &call.receiver
-        } else {
-            s
-        };
-        let (slice, ty) = if let Some((array, ty)) =
-            utils::ir::array_of_as_ptr(s, &self.ast_to_hir, self.tcx)
-        {
-            if expr_has_with_borrow_call(array)
-                || (mutable && expr_is_static_path(array, &self.ast_to_hir, self.tcx))
-            {
-                return None;
-            }
-            let code = pprust::expr_to_string(array);
-            let borrow = if mutable { "&mut " } else { "&" };
-            let deref = if self.expr_is_ref(array) { "*" } else { "" };
-            let borrow = format!("{borrow}{deref}({code})");
-            (borrow, ty)
-        } else if let Some(cursor) = self.slice_cursor_of_as_ptr(s, mutable) {
-            cursor
-        } else if !mutable
-            && let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind
-            && call.seg.ident.as_str() == "as_ptr"
-            && let Some(receiver) = self.ast_to_hir.get_expr(call.receiver.id, self.tcx)
-            && let ty = self.tcx.typeck(receiver.hir_id.owner).expr_ty(receiver)
-            && let Some(method) = utils::ir::c_string_bytes_method(self.tcx, ty)
-        {
-            let code = pprust::expr_to_string(&call.receiver);
-            (format!("({code}).{method}()"), self.tcx.types.u8)
-        } else if !mutable && let Some(lit) = byte_literal(s) {
-            (lit, self.tcx.types.u8)
-        } else if !mutable
-            && let ExprKind::If(cond, yes, Some(no)) = &utils::ast::unwrap_cast_and_paren(s).kind
-            && let ExprKind::Block(no, None) = &no.kind
-        {
-            // The two byte strings can have different array lengths.
-            let cond = pprust::expr_to_string(cond);
-            let yes = literal_block(yes)?;
-            let no = literal_block(no)?;
-            (
-                format!("(if {cond} {{ &{yes}[..] }} else {{ &{no}[..] }})"),
-                self.tcx.types.u8,
-            )
-        } else {
-            return None;
-        };
-        if ty != self.tcx.types.u8 && ty != self.tcx.types.i8 {
-            return None;
-        }
-        if signed == (ty == self.tcx.types.i8) {
-            return Some(slice);
-        }
-        self.bytemuck = true;
-        let cast = if mutable {
-            "cast_slice_mut"
-        } else {
-            "cast_slice"
-        };
-        let elem = if signed { "i8" } else { "u8" };
-        Some(format!("bytemuck::{cast}::<_, {elem}>({slice})"))
-    }
 
-    fn expr_is_ref(&self, expr: &Expr) -> bool {
-        self.ast_to_hir
-            .get_expr(expr.id, self.tcx)
-            .is_some_and(|hir_expr| {
-                let typeck = self.tcx.typeck(hir_expr.hir_id.owner);
-                matches!(typeck.expr_ty(hir_expr).kind(), ty::TyKind::Ref(..))
-            })
-    }
-
-    pub(super) fn slice_cursor_of_as_ptr(
-        &self,
-        s: &Expr,
-        mutable: bool,
-    ) -> Option<(String, ty::Ty<'tcx>)> {
-        let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind else {
-            return None;
-        };
-        let method_name = call.seg.ident.name.as_str();
-        if mutable {
-            if method_name != "as_mut_ptr" {
-                return None;
-            }
-        } else if method_name != "as_ptr" && method_name != "as_mut_ptr" {
-            return None;
-        }
-        let receiver = &call.receiver;
-        if expr_has_with_borrow_call(receiver) {
-            return None;
-        }
-        let (elem_ty, is_mut_cursor) = self.slice_cursor_elem_ty(receiver)?;
-        let is_offset_by = is_offset_by_call(receiver);
-        let receiver = pprust::expr_to_string(receiver);
-        let slice = if mutable {
-            format!("({receiver}).as_slice_mut()")
-        } else if is_mut_cursor && is_offset_by {
-            format!("({receiver}).as_deref().as_slice()")
-        } else {
-            format!("({receiver}).as_slice()")
-        };
-        Some((slice, elem_ty))
-    }
-
-    fn slice_cursor_elem_ty(&self, e: &Expr) -> Option<(ty::Ty<'tcx>, bool)> {
-        let hir_e = self.ast_to_hir.get_expr(e.id, self.tcx)?;
-        let typeck = self.tcx.typeck(hir_e.hir_id.owner);
-        let ty = typeck.expr_ty(hir_e).peel_refs();
-        let ty::TyKind::Adt(adt_def, generic_args) = ty.kind() else {
-            return None;
-        };
-        let item_name = self.tcx.item_name(adt_def.did());
-        let is_mut_cursor = item_name.as_str() == "SliceCursorMut";
-        if item_name.as_str() != "SliceCursor" && !is_mut_cursor {
-            return None;
-        }
-        generic_args.iter().find_map(|arg| {
-            if let ty::GenericArgKind::Type(ty) = arg.kind() {
-                Some((ty, is_mut_cursor))
-            } else {
-                None
-            }
-        })
+        utils::ir::bytes::byte_slice(
+            s,
+            signed,
+            mutable,
+            &self.ast_to_hir,
+            self.tcx,
+            &mut self.bytemuck,
+        )
     }
 
     pub fn transform_strlen(&mut self, s: &Expr) -> Expr {
@@ -379,7 +238,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 if self.found {
                     return;
                 }
-                if expr_is_static_path(expr, self.ast_to_hir, self.tcx) {
+                if utils::ir::bytes::expr_is_static_path(expr, self.ast_to_hir, self.tcx) {
                     self.found = true;
                     return;
                 }
@@ -395,51 +254,6 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         finder.visit_expr(expr);
         finder.found
     }
-}
-
-fn expr_is_static_path(expr: &Expr, ast_to_hir: &utils::ir::AstToHir, tcx: ty::TyCtxt<'_>) -> bool {
-    ast_to_hir.get_expr(expr.id, tcx).is_some_and(|hir_expr| {
-        matches!(
-            hir_expr.kind,
-            hir::ExprKind::Path(hir::QPath::Resolved(
-                _,
-                hir::Path {
-                    res: Res::Def(DefKind::Static { .. }, _),
-                    ..
-                }
-            ))
-        )
-    })
-}
-
-fn is_offset_by_call(e: &Expr) -> bool {
-    matches!(
-        &utils::ast::unwrap_cast_and_paren(e).kind,
-        ExprKind::MethodCall(call) if call.seg.ident.name.as_str() == "offset_by"
-    )
-}
-
-fn expr_has_with_borrow_call(expr: &Expr) -> bool {
-    struct Finder(bool);
-
-    impl<'ast> Visitor<'ast> for Finder {
-        fn visit_expr(&mut self, expr: &'ast Expr) {
-            if self.0 {
-                return;
-            }
-            if let ExprKind::MethodCall(call) = &expr.kind
-                && matches!(call.seg.ident.as_str(), "with_borrow" | "with_borrow_mut")
-            {
-                self.0 = true;
-                return;
-            }
-            visit::walk_expr(self, expr);
-        }
-    }
-
-    let mut finder = Finder(false);
-    finder.visit_expr(expr);
-    finder.0
 }
 
 fn same_ptr_receiver_root(s1: &Expr, s2: &Expr) -> bool {

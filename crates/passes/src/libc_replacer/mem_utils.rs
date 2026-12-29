@@ -212,7 +212,13 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             && super::local_id(value).is_some()
             && let ty = self.tcx.typeck(value.hir_id.owner).expr_ty(value)
             && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
-            && self.size_matches_type(n, ty, value.hir_id.owner.def_id)
+            && utils::ir::bytes::size_matches_type(
+                &self.ast_to_hir,
+                self.tcx,
+                n,
+                ty,
+                value.hir_id.owner.def_id,
+            )
         {
             if self.bytemuck_derives.require_type(
                 self.tcx,
@@ -356,7 +362,13 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let hir_pointee = self.ast_to_hir.get_expr(pointee.id, self.tcx)?;
         let typeck = self.tcx.typeck(hir_pointee.hir_id.owner);
         let pointee_ty = typeck.expr_ty(hir_pointee);
-        if !self.size_matches_type(n, pointee_ty, hir_pointee.hir_id.owner.def_id) {
+        if !utils::ir::bytes::size_matches_type(
+            &self.ast_to_hir,
+            self.tcx,
+            n,
+            pointee_ty,
+            hir_pointee.hir_id.owner.def_id,
+        ) {
             return None;
         }
 
@@ -385,32 +397,6 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         Some(utils::expr!(
             "{{ let ___src = bytemuck::bytes_of(&({src})); ({dst})[..___src.len()].copy_from_slice(___src); }}"
         ))
-    }
-
-    pub(super) fn size_matches_type(
-        &self,
-        size_expr: &Expr,
-        ty: rustc_middle::ty::Ty<'tcx>,
-        def_id: LocalDefId,
-    ) -> bool {
-        if let ExprKind::Call(func, args) = &unwrap_cast_and_paren(size_expr).kind
-            && let ExprKind::Path(_, call_path) = &func.kind
-            && let Some(func_name) = get_fn_name_from_expr(func)
-            && func_name == sym::size_of
-            && args.is_empty()
-            && let Some(last_seg) = call_path.segments.last()
-            && let Some(box GenericArgs::AngleBracketed(AngleBracketedArgs { args, .. })) =
-                &last_seg.args
-            && let Some(AngleBracketedArg::Arg(GenericArg::Type(box ty_generic))) = args.first()
-            && let Some(ty_generic) = self.ast_to_hir.get_ty(ty_generic.id, self.tcx)
-        {
-            let typeck = self.tcx.typeck(ty_generic.hir_id.owner);
-            let ty_generic = typeck.node_type(ty_generic.hir_id);
-            utils::ir::ty_size(ty_generic, def_id, self.tcx)
-                == utils::ir::ty_size(ty, def_id, self.tcx)
-        } else {
-            false
-        }
     }
 
     // An explicit (*s).field and an auto-dereferenced s.field denote the
@@ -488,7 +474,9 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         }
 
         let ExprKind::MethodCall(call) = &unwrap_cast_and_paren(expr).kind else { return None };
-        if let Some((slice, ty)) = self.slice_cursor_of_as_ptr(expr, mutable) {
+        if let Some((slice, ty)) =
+            utils::ir::bytes::slice_cursor_of_as_ptr(expr, mutable, &self.ast_to_hir, self.tcx)
+        {
             return Some(ArrayPtr {
                 array: &call.receiver,
                 ty,
