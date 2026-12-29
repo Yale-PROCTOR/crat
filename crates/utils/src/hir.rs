@@ -4,10 +4,7 @@ use rustc_hir::{
     def::{DefKind, Res},
     *,
 };
-use rustc_middle::{
-    mir,
-    ty::{TyCtxt, TyKind},
-};
+use rustc_middle::ty::{TyCtxt, TyKind};
 
 pub fn unwrap_drop_temps<'a, 'tcx>(expr: &'a Expr<'tcx>) -> &'a Expr<'tcx> {
     if let ExprKind::DropTemps(e) = expr.kind {
@@ -64,6 +61,12 @@ pub fn foreign_name(tcx: TyCtxt<'_>, call: &Expr<'_>) -> Option<rustc_span::Symb
     tcx.is_foreign_item(def).then(|| tcx.item_name(def))
 }
 
+fn constant_integer(tcx: TyCtxt<'_>, res: Res) -> Option<i128> {
+    let Res::Def(DefKind::Const, def_id) = res else { return None };
+    let int = tcx.const_eval_poly(def_id).ok()?.try_to_scalar_int()?;
+    Some(int.to_int(int.size()))
+}
+
 pub fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
     match &expr.kind {
         ExprKind::Lit(lit) => match &lit.node {
@@ -71,15 +74,7 @@ pub fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
             _ => None,
         },
         ExprKind::Path(QPath::Resolved(_, path)) => {
-            if let Res::Def(DefKind::Const, def_id) = path.res
-                && let Ok(v) = tcx.const_eval_poly(def_id)
-                && let mir::ConstValue::Scalar(scalar) = v
-                && let mir::interpret::Scalar::Int(int) = scalar
-            {
-                Some(int.to_int(int.size()) as i32)
-            } else {
-                None
-            }
+            constant_integer(tcx, path.res).map(|value| value as i32)
         }
         ExprKind::Cast(e, _) => eval_to_int(e, tcx),
         ExprKind::DropTemps(e) => eval_to_int(e, tcx),
@@ -87,7 +82,19 @@ pub fn eval_to_int(expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<i32> {
     }
 }
 
+// C2Rust can retain NULL as a named pointer constant. Compare all
+// pointer bits before narrowing, even on targets with 32-bit C ints.
+pub fn is_null_constant(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
+    let ExprKind::Path(QPath::Resolved(_, path)) = e.kind else { return false };
+    let Res::Def(DefKind::Const, def) = path.res else { return false };
+    let ty = tcx.type_of(def).instantiate_identity();
+    (ty.is_raw_ptr() || ty.is_integral()) && constant_integer(tcx, path.res) == Some(0)
+}
+
 pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
+    if is_null_constant(tcx, e) {
+        return true;
+    }
     if let ExprKind::Call(f, []) = e.kind
         && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
     {
@@ -95,6 +102,31 @@ pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
             && matches!(tcx.item_name(*def).as_str(), "null_mut" | "null");
     }
     matches!(e.kind, ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
+}
+
+/// Recover the original option behind a nullable pointer reborrow.
+/// Only absorb an identity conversion with a null fallback.
+pub fn optional_reborrow<'a>(tcx: TyCtxt<'_>, e: &'a Expr<'a>) -> Option<&'a Expr<'a>> {
+    fn strip<'a>(mut expr: &'a Expr<'a>) -> &'a Expr<'a> {
+        while let ExprKind::Cast(inner, _) = expr.kind {
+            expr = inner;
+        }
+        expr
+    }
+    let ExprKind::MethodCall(map, recv, [fallback, convert], _) = strip(e).kind else {
+        return None;
+    };
+    if map.ident.as_str() != "map_or" || !is_null_pointer(tcx, strip(fallback)) {
+        return None;
+    }
+    let ExprKind::Closure(closure) = convert.kind else { return None };
+    let body = tcx.hir_body(closure.body);
+    let [param] = body.params else { return None };
+    if local_id(strip(body.value)) != Some(param.pat.hir_id) {
+        return None;
+    }
+    let ExprKind::MethodCall(method, owner, [], _) = recv.kind else { return None };
+    matches!(method.ident.as_str(), "as_deref_mut" | "as_deref").then_some(owner)
 }
 
 pub struct LocalValue<'tcx> {

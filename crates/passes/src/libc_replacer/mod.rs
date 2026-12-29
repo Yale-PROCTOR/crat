@@ -103,8 +103,8 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     };
     visitor.collect_forwarders(&krate, exports);
     visitor.signal_dispositions(&mut krate);
-    visitor.recover_getopt(&mut krate, exports);
-    let spawns = spawn::Plan::collect(tcx, exports);
+    let spawns = spawn::Plan::collect(&visitor, &krate, exports);
+    visitor.recover_getopt(&mut krate, exports, spawns.as_ref());
     let regex = visitor.recover_owned_strings(&mut krate, exports, spawns.as_ref());
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
     if let Some(plan) = spawns {
@@ -801,6 +801,14 @@ impl TransformVisitor<'_> {
             "kill" | "raise" | "pause" => return self.signal_call(name, args),
             "waitpid" => return self.wait_for_child(args),
             "wait3" => return self.wait_with_usage(args),
+            "getrusage" => {
+                let [who, out] = args else { return None };
+                if self.ast_to_hir.constant_int(who, self.tcx)? != -1 {
+                    return None;
+                }
+                let usage = self.child_usage(out, "0i32")?;
+                return Some(expr!("{usage}"));
+            }
             "clock_gettime" | "gettimeofday" | "nanosleep" => return self.clock_call(name, args),
             "clock" if args.is_empty() => {
                 self.rustix_features.insert("time");

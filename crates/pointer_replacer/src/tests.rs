@@ -3550,6 +3550,59 @@ pub unsafe fn total() -> usize { read(FIRST.as_ptr()) + read(OTHER.as_ptr()) }
 }
 
 #[test]
+fn inline_literal_table_follows_forwarding_and_null_checks() {
+    let code = r#"
+unsafe extern "C" { fn fprintf(out: i32, format: *const i8, ...) -> i32; }
+unsafe fn print(out: i32, rows: *const *const i8, n: usize) {
+    if n > 1 {
+        fprintf(out, b"%s %s\0" as *const u8 as *const i8, *rows, *rows.offset(1));
+    }
+}
+unsafe fn show(out: i32, items: *const *const i8) {
+    let mut i = 0usize;
+    while !(*items.offset(i as isize)).is_null() { i += 1; }
+    print(out, items, i);
+}
+pub unsafe fn run() {
+    show(1, [b"\0" as *const u8 as *const i8, b"two words\0" as *const u8 as *const i8, 0 as *const i8].as_ptr());
+}
+"#;
+    run_test(
+        code,
+        &[
+            "items: &[&[u8]]",
+            "rows: &[&[u8]]",
+            "items[i as usize].is_empty()",
+            "rows[1].as_ptr()",
+            r#"&[b"\0", b"two words\0", &[]]"#,
+        ],
+        &["*const *const i8", ".is_null()", "from_raw_parts"],
+    );
+    let named = format!(
+        r#"{code}
+static mut FIRST: [*const i8; 1] = [0 as *const i8];
+pub unsafe fn named() {{
+    let other = [b"x\0" as *const u8 as *const i8, std::ptr::null()];
+    show(2, other.as_ptr());
+    show(3, FIRST.as_ptr());
+}}"#
+    );
+    run_test(
+        &named,
+        &[
+            "static FIRST: &[&[u8]]",
+            "other: &[&[u8]]",
+            "show(2, other)",
+        ],
+        &["*const *const i8"],
+    );
+    let mixed = format!("{code} pub unsafe fn other(raw: *const *const i8) {{ show(2, raw) }}");
+    run_test(&mixed, &[], &["&[&[u8]]"]);
+    let unterminated = code.replace(r"two words\0", "two words");
+    run_test(&unterminated, &[], &["&[&[u8]]"]);
+}
+
+#[test]
 fn literal_table_static_alias_with_mutable_cast_is_read_only() {
     let code = r#"
 unsafe extern "C" { fn strlen(s: *const i8) -> usize; }
@@ -5211,6 +5264,26 @@ pub unsafe fn last_node(count: i32) -> i32 {
             "let mut end_ptr: crate::slice_cursor::SliceCursor",
             "let mut end_ptr: &mut crate::Node",
         ],
+    );
+}
+
+#[test]
+fn time_record_output_is_borrowed_only_for_the_clock_call() {
+    run_test(
+        r#"
+#[repr(C)] pub struct timeval { sec: i64, usec: i64 }
+struct Sample { begin: timeval, end: timeval }
+extern "C" { fn gettimeofday(out: *mut timeval, zone: *mut i8) -> i32; }
+unsafe fn stamp(out: *mut timeval) {
+    gettimeofday(out, std::ptr::null_mut());
+}
+unsafe fn call(mut sample: Sample) {
+    stamp(&mut sample.begin);
+    stamp(&mut sample.end);
+}
+"#,
+        &["Option<&mut crate::timeval>", "stamp(Some("],
+        &["out: *mut crate::timeval"],
     );
 }
 

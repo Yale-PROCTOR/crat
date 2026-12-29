@@ -79,7 +79,14 @@ impl Rewrite<'_, '_> {
         let h = self.map.get_expr(unwrap_paren(e).id, self.tcx)?;
         match self.role(h) {
             Some(Role::String) => Some(self.tcx.hir_name(base(h)?).to_string()),
-            Some(Role::Buffer) => Some(format!("&{}[..]", self.tcx.hir_name(base(h)?))),
+            Some(Role::Alias(buffer)) => Some(format!(
+                "{}.unwrap_or(&{}[..])",
+                self.tcx.hir_name(base(h)?),
+                self.tcx.hir_name(buffer)
+            )),
+            Some(Role::Buffer | Role::Cursor) => {
+                Some(format!("&{}[..]", self.tcx.hir_name(base(h)?)))
+            }
             _ if matches!(
                 self.tcx.typeck(h.hir_id.owner).expr_ty(h).kind(),
                 TyKind::Array(..) | TyKind::Slice(..)
@@ -97,6 +104,12 @@ impl Rewrite<'_, '_> {
         if self.plan.roles.get(&id) == Some(&Role::Shell) {
             if matches!(ty.kind(), TyKind::Adt(def, _) if utils::ir::is_option(def.did(), tcx)) {
                 l.ty = Some(P(utils::ty!("Option<Box<[&[i8]]>>")));
+            } else if matches!(ty.kind(), TyKind::Adt(def, _) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+                && let LocalKind::Init(value) = &mut l.kind
+                && let ExprKind::Call(_, args) = &mut value.kind
+            {
+                l.ty = Some(P(utils::ty!("Vec<&[i8]>")));
+                args[0] = P(expr!("&[]"));
             } else if let LocalKind::Init(value) = &l.kind
                 && let Some(init) = table(value, false)
             {
@@ -106,7 +119,42 @@ impl Rewrite<'_, '_> {
         } else if let TyKind::RawPtr(b, m) = ty.kind()
             && *b == tcx.types.i8
         {
-            if m.is_mut() {
+            let init = match tcx.parent_hir_node(id) {
+                hir::Node::LetStmt(decl) => decl.init,
+                _ => None,
+            };
+            if let Some(buf) = init.and_then(local_id)
+                && self.plan.roles.get(&buf) == Some(&Role::Buffer)
+                && m.is_mut()
+            {
+                self.plan.roles.insert(id, Role::Cursor);
+                l.ty = Some(P(utils::ty!("&mut [i8]")));
+                l.kind = LocalKind::Init(P(expr!("&mut {}[..]", tcx.hir_name(buf))));
+            } else if init.and_then(|e| self.role(e)) == Some(Role::Command) {
+                // The command name can be redirected to a writable array before
+                // it is filled. Borrow that array at each read, after the writes.
+                let buffer = utils::ir::path_uses(tcx, Res::Local(id))
+                    .into_iter()
+                    .find_map(|use_id| {
+                        let E::Assign(dst, src, _) = parent_expr(tcx, use_id)?.kind else {
+                            return None;
+                        };
+                        let E::MethodCall(m, array, [], _) = src.kind else { return None };
+                        (dst.hir_id == use_id && m.ident.as_str() == "as_mut_ptr")
+                            .then_some(local_id(array)?)
+                    });
+                if let Some(buffer) = buffer
+                    && let LocalKind::Init(value) = &l.kind
+                    && let Some(bytes) = self.bytes(value)
+                {
+                    self.plan.roles.insert(id, Role::Alias(buffer));
+                    l.ty = Some(P(utils::ty!("Option<&[i8]>")));
+                    l.kind = LocalKind::Init(P(expr!("Some({bytes})")));
+                } else {
+                    self.plan.roles.insert(id, Role::String);
+                    l.ty = Some(P(utils::ty!("&[i8]")));
+                }
+            } else if m.is_mut() {
                 self.plan.roles.insert(id, Role::Buffer);
                 l.ty = Some(P(utils::ty!("Vec<i8>")));
             } else {
@@ -222,7 +270,16 @@ impl Rewrite<'_, '_> {
                 Some(Role::Shell) if local_id(lhs).is_some() => {
                     return Some(expr!("{dst} = {}", text(&table(src, true)?)));
                 }
+                Some(Role::Shell) if is_null_pointer(tcx, uncast(rhs)) => {
+                    return Some(expr!("{dst} = &[]"));
+                }
                 Some(Role::Shell) => return Some(expr!("{dst} = {}", self.bytes(src)?)),
+                Some(Role::Alias(buffer))
+                    if matches!(rhs.kind, E::MethodCall(m, array, [], _)
+                    if local_id(array) == Some(buffer) && m.ident.as_str() == "as_mut_ptr") =>
+                {
+                    return Some(expr!("{dst} = None"));
+                }
                 Some(Role::String) if self.role(rhs) == Some(Role::Buffer) => {
                     return Some(expr!("{dst} = {}", self.bytes(src)?));
                 }
@@ -236,7 +293,7 @@ impl Rewrite<'_, '_> {
         if let ExprKind::Unary(UnOp::Deref, ptr) = &e.kind
             && matches!(
                 self.role(h),
-                Some(Role::Buffer | Role::String | Role::Command)
+                Some(Role::Buffer | Role::Cursor | Role::String | Role::Command)
             )
         {
             let (root, n) =
@@ -279,8 +336,20 @@ impl Rewrite<'_, '_> {
                         text(index)
                     ));
                 }
+                ("offset" | "add", [index]) if self.role(h) == Some(Role::Cursor) => {
+                    return Some(expr!("&mut ({})[({}) as usize..]", text(recv), text(index)));
+                }
                 _ => {}
             }
+        }
+        if self.role(h) == Some(Role::Command)
+            && matches!(tcx.typeck(h.hir_id.owner).expr_ty(h).kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8)
+            && parent_expr(tcx, h.hir_id)
+                .and_then(|p| foreign_name(tcx, p))
+                .is_some()
+            && !self.views.contains_key(&h.hir_id)
+        {
+            self.views.insert(h.hir_id, self.bytes(e)?);
         }
         let (inner, explicit_bound) = self.search_result(e)?;
         // A caller-specified extent must not silently become a full C string.
@@ -289,6 +358,18 @@ impl Rewrite<'_, '_> {
         }
         let ExprKind::Call(_, args) = &inner.kind else { return None };
         let call = self.map.get_expr(inner.id, tcx)?;
+        // Clearing the table frees its storage without extending the borrow
+        // of a candidate path beyond the iteration in which it was used.
+        if let E::Call(f, [take]) = call.kind
+            && let E::MethodCall(m, table, [], _) = take.kind
+            && m.ident.as_str() == "take"
+            && let Some(id) = local_id(table)
+            && self.plan.is_shell(table)
+            && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
+            && tcx.is_diagnostic_item(rustc_span::Symbol::intern("mem_drop"), *def)
+        {
+            return Some(expr!("{} = None", tcx.hir_name(id)));
+        }
         if is_cstr_from_ptr(tcx, call) {
             let bytes = self.bytes(args.first()?)?;
             return Some(expr!(
@@ -350,17 +431,25 @@ impl Rewrite<'_, '_> {
                 // Use the original slice when pointer already recovered the
                 // destination, including offsets applied before as_mut_ptr.
                 let E::Call(_, [dst, source, ..]) = call.kind else { return None };
-                let (dst, start) = if self.role(dst) == Some(Role::Buffer) {
+                let src = self.bytes(from)?;
+                if let Some((dst, n)) = self.plan.slot_copies.get(&call.hir_id) {
+                    return Some(expr!(
+                        "{{let ___src = {src}; let ___count = {n}; ({dst})[..___count].copy_from_slice(&___src[..___count])}}"
+                    ));
+                }
+                let (dst, start) = if matches!(self.role(dst), Some(Role::Buffer | Role::Cursor)) {
                     offset(to).map_or_else(
                         || (text(receiver(to)), "0".to_owned()),
                         |(dst, i)| (text(dst), text(i)),
                     )
-                } else if matches!(self.role(source), Some(Role::String | Role::Buffer)) {
+                } else if matches!(
+                    self.role(source),
+                    Some(Role::String | Role::Buffer | Role::Command)
+                ) {
                     (text(writable_slice(to)?), "0".to_owned())
                 } else {
                     return None;
                 };
-                let src = self.bytes(from)?;
                 let n = args.get(2).map_or_else(
                     || "___src.iter().position(|&b| b == 0).unwrap() + 1".to_owned(),
                     |count| text(count),

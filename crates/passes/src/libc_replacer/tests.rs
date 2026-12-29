@@ -110,6 +110,62 @@ unsafe fn replace(n: i32) {
 }
 
 #[test]
+fn clock_query_reuses_the_nullable_record_borrow() {
+    let code = r#"
+#[repr(C)] struct timeval { tv_sec: i64, tv_usec: i64 }
+extern "C" { fn gettimeofday(time: *mut timeval, zone: *mut i8) -> i32; }
+unsafe fn sample(mut t: Option<&mut timeval>) {
+    gettimeofday(t.as_deref_mut().map_or(std::ptr::null_mut(), |x| x), std::ptr::null_mut());
+}
+"#;
+    run_test(
+        code,
+        &["ClockId::Realtime", "(*t.as_deref_mut().unwrap()).tv_sec"],
+        &["gettimeofday(t."],
+    );
+    run_test(
+        &code.replace("|x| x", "|_| std::ptr::null_mut()"),
+        &["gettimeofday(t."],
+        &["ClockId::Realtime"],
+    );
+}
+
+#[test]
+fn child_usage_query_and_named_timezone_constants() {
+    let input = r#"
+#[repr(C)] struct timeval { tv_sec: i64, tv_usec: i64 }
+#[repr(C)] struct rusage { ru_utime: timeval, ru_minflt: i64 }
+extern "C" {
+    fn gettimeofday(time: *mut timeval, zone: *mut i8) -> i32;
+    fn getrusage(who: i32, usage: *mut rusage) -> i32;
+}
+const CHILDREN: i32 = -1;
+const ZONE: *mut i8 = 0 as *mut i8;
+const ADDRESS: *mut i8 = 0x100000000_u64 as *mut i8;
+unsafe fn sample(out: &mut rusage) -> i32 {
+    gettimeofday(&raw mut out.ru_utime, ZONE);
+    getrusage(CHILDREN, &raw mut *out)
+}
+unsafe fn other(out: &mut rusage) -> i32 {
+    gettimeofday(&raw mut out.ru_utime, ADDRESS);
+    getrusage(0, &raw mut *out)
+}
+"#;
+    let result = run_test(
+        input,
+        &[
+            "ClockId::Realtime",
+            "getrusage(UsageWho::RUSAGE_CHILDREN)",
+            "___usage.ru_minflt",
+            "getrusage(0,",
+            "out.ru_utime, ADDRESS)",
+        ],
+        &["getrusage(CHILDREN", "out.ru_utime, ZONE)"],
+    );
+    assert!(result.nix_resource);
+}
+
+#[test]
 fn wait_copies_the_single_child_status_and_counters_to_nested_outputs() {
     let input = r#"
 #[repr(C)] struct timeval { tv_sec: i64, tv_usec: i64 }
@@ -1948,6 +2004,34 @@ unsafe fn f(dst: &mut [i8], n: i32) {
 }
 
 #[test]
+fn snprintf_preserves_dynamic_precision_and_a_conditional_separator() {
+    let code = r#"
+extern "C" { fn snprintf(dst: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
+unsafe fn join(prefix: &[i8], n: usize, name: &[i8]) -> i32 {
+    let mut out = [0i8; 64];
+    snprintf(out.as_mut_ptr(), out.len(), b"%.*s%s%s\0" as *const u8 as *const i8,
+        n as i32, prefix.as_ptr(),
+        if n != 0 { b"/\0" as *const u8 as *const i8 } else { b"\0" as *const u8 as *const i8 },
+        name.as_ptr())
+}
+"#;
+    for input in [code.to_owned(), code.replace(" as *const u8", ".as_ptr()")] {
+        let result = run_test(
+            &input,
+            &[
+                "Argument::Int",
+                "&*(prefix)",
+                "if n != 0",
+                "&*(name)",
+                "copy_from_slice",
+            ],
+            &["snprintf(out.", "from_ptr"],
+        );
+        assert_eq!(result.code.matches("Argument::String").count(), 3);
+    }
+}
+
+#[test]
 fn snprintf_measures_then_writes_with_each_assigned_format() {
     let code = r#"
 extern "C" { fn snprintf(p: *mut i8, n: usize, fmt: *const i8, ...) -> i32; }
@@ -3181,6 +3265,23 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
         ],
         &["___arg_ptrs", "from_raw_parts", "*end", "rest[0].is_null()"],
     );
+    let read_only = code
+        .replace("count(words: &[*mut i8]", "count(words: &[*const i8]")
+        .replace("rest: &[*mut i8]", "rest: &[*const i8]")
+        .replace(
+            "count(words) }",
+            "count(std::slice::from_raw_parts(words.as_ptr() as *const *const i8, 2_000_000)) }",
+        );
+    run_test(
+        &read_only,
+        &["count(words)", "rest: &[&[i8]]"],
+        &["from_raw_parts("],
+    );
+    run_test(
+        &read_only.replace("*const *const i8, 2_000_000", "*const *const i8, 1"),
+        &["from_raw_parts(", "___arg_ptrs"],
+        &["&'___slots"],
+    );
 }
 
 #[test]
@@ -3925,6 +4026,93 @@ unsafe fn entry() -> i32 {
     invoke(Some(&actions), WORDS as *const *mut i8)
 }
 "#;
+
+#[test]
+fn spawn_follows_the_pid_and_borrows_only_complete_argument_slots() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    static mut environ: *mut *mut i8;
+    fn posix_spawn(pid: *mut i32, file: *const i8, actions: *const (), attr: *const (),
+        argv: *const *mut i8, env: *const *mut i8) -> i32;
+    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+}
+unsafe fn scan(n: i32, v: &mut [*mut i8]) -> *mut *const i8 {
+    getopt(n, v.as_ptr(), b"\0" as *const u8 as *const i8);
+    return v.as_mut_ptr().add(optind as usize) as *mut *const i8;
+}
+unsafe fn script(mut pid: Option<&mut i32>, path: Option<&mut i8>, words: &[*mut i8]) -> i32 {
+    let mut n = 1usize;
+    while !words[n].is_null() { n += 1; }
+    let mut args: Vec<*mut i8> = std::vec::from_elem(std::ptr::null_mut(), n + 2);
+    args[0] = b"sh\0" as *const u8 as *mut i8;
+    args[1] = path.map_or(std::ptr::null_mut(), |p| p);
+    memcpy(args[2..].as_mut_ptr() as *mut u8, words[1..].as_ptr() as *const u8,
+        n.wrapping_mul(std::mem::size_of::<*mut i8>()));
+    posix_spawn(pid.as_deref_mut().map_or(std::ptr::null_mut(), |p| p), args[0],
+        std::ptr::null(), std::ptr::null(), args.as_ptr(), environ)
+}
+unsafe fn search(pid: Option<&mut i32>, words: &[*mut i8]) -> i32 {
+    let mut buf = [0i8; 128];
+    let mut path = words[0];
+    if *words[0] != 0 {
+        path = buf.as_mut_ptr();
+        strcpy(buf.as_mut_ptr(), words[0]);
+    }
+    script(pid, path.as_mut(), words)
+}
+unsafe fn run(words: &[*mut i8]) -> i32 {
+    let mut child = 0;
+    search(Some(&mut child), words)
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let mut args: *mut *const i8 = std::ptr::null_mut();
+    args = scan(n, v);
+    run(if args.is_null() { &[] } else { std::slice::from_raw_parts(args as *const _, 2_000_000) })
+}
+"#,
+    );
+    run_test(
+        &code,
+        &[
+            "words: &[&[i8]]",
+            "Vec<&[i8]>",
+            "path.unwrap_or(&buf[..])",
+            "let ___count = n;",
+            "::nix::spawn::posix_spawn(",
+        ],
+        &[
+            "___arg_ptrs",
+            "from_raw_parts(",
+            "memcpy(args",
+            "strcpy(buf",
+        ],
+    );
+    let direct = code.replace(
+        "search(Some(&mut child), words)",
+        r#"
+        let rc = posix_spawn(&mut child, words[0], std::ptr::null(), std::ptr::null(),
+            words.as_ptr(), environ);
+        if rc == 8 { search(Some(&mut child), words) } else { rc }
+    "#,
+    );
+    run_test(
+        &direct,
+        &["child = ___pid.as_raw()"],
+        &["words.as_ptr()", "from_raw_parts("],
+    );
+    for unsupported in [
+        code.replace("n.wrapping_mul(std::mem::size_of::<*mut i8>())", "n"),
+        code.replace("2_000_000", "1"),
+        code.replace(
+            "script(pid, path.as_mut(), words)",
+            "script(pid, path.as_mut(), &words[1..])",
+        ),
+    ] {
+        run_test(&unsupported, &["from_raw_parts("], &["::nix::spawn::"]);
+    }
+}
 
 #[test]
 fn spawn_preserves_path_offsets_and_requires_whole_command_views() {

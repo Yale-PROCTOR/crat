@@ -615,7 +615,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         program: &RustProgram<'tcx>,
         exposed: &FxHashSet<String>,
     ) {
-        self.infer_static_tables(exposed);
+        self.infer_literal_tables(program, exposed);
         for &did in &program.functions {
             if self.tcx.item_name(did.to_def_id()).as_str() == "main" {
                 self.try_argument_vector(did);

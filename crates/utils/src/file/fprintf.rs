@@ -5,7 +5,7 @@ use rustc_span::sym;
 
 use crate::hir::{Uses, parent_expr};
 
-// A private, fixed-arity helper can measure and write with the same parameter.
+// A private, fixed-arity helper can forward a format parameter to printf calls.
 // Use a caller's literal only for inference. The formatter reads the actual
 // parameter, since other callers may supply different literal text.
 pub fn forwarded_formats<'tcx>(
@@ -26,7 +26,8 @@ pub fn forwarded_formats<'tcx>(
                 }
                 let hir::ExprKind::Call(f, args) = call.kind else { return None };
                 let index = match crate::hir::foreign_name(tcx, call)?.as_str() {
-                    "sprintf" => 1,
+                    "printf" => 0,
+                    "fprintf" | "sprintf" => 1,
                     "snprintf" => 2,
                     _ => return None,
                 };

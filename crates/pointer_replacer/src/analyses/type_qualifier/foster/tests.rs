@@ -56,6 +56,40 @@ pub unsafe fn call(addr: *const i8, text: *const i8) -> i32 {
 }
 
 #[test]
+fn forwarded_print_calls_require_compatible_format_literals() {
+    let input = r#"
+extern "C" {
+    fn printf(fmt: *const i8, ...) -> i32;
+    fn fprintf(out: *mut core::ffi::c_void, fmt: *const i8, ...) -> i32;
+}
+unsafe fn emit(mut fmt: *const i8, text: *const i8, addr: *const i8) {
+    printf(fmt, text, addr);
+    fprintf(std::ptr::null_mut(), fmt, text, addr);
+}
+pub unsafe fn call(text: *const i8, addr: *const i8) {
+    emit(b"first %s %p\0" as *const u8 as *const i8, text, addr);
+    emit(b"other %s %p\0" as *const u8 as *const i8, text, addr);
+}
+"#;
+    for (second, compatible) in [("other %s %p", true), ("other %p %s", false)] {
+        let source = input.replace("other %s %p", second);
+        utils::compilation::run_compiler_on_str(&source, |tcx| {
+            let program = crate::rewriter::collect_input(tcx);
+            let fatness = fatness_analysis(&program);
+            for &function in &program.functions {
+                let mut facts = fatness.function_facts(function, tcx).skip(1);
+                if tcx.item_name(function.to_def_id()).as_str() == "emit" {
+                    assert_eq!(facts.next().unwrap()[0].is_arr(), compatible);
+                }
+                assert_eq!(facts.next().unwrap()[0].is_arr(), compatible);
+                assert!(facts.next().unwrap()[0].is_ptr());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn array_cast_requires_matching_elements_and_nonempty_dimensions() {
     utils::compilation::run_compiler_on_str(
         r#"

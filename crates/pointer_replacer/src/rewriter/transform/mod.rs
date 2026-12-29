@@ -6031,7 +6031,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
 
         if is_null_ptr_constructor(&original_expr)
             || (matches!(ctx, PtrCtx::Rhs(kind) if !matches!(kind, PtrKind::Raw(_)))
-                && hir_is_null_constant(self.tcx, hir_e))
+                && utils::hir::is_null_constant(self.tcx, hir_unwrap_casts(hir_e)))
         {
             match ctx {
                 PtrCtx::Rhs(PtrKind::Ref(_) | PtrKind::Box | PtrKind::BoxedSlice) => {
@@ -11448,44 +11448,8 @@ fn ty_contains_param(ty: ty::Ty<'_>) -> bool {
     }
 }
 
-fn hir_is_null_ptr_constructor(expr: &hir::Expr<'_>) -> bool {
-    let hir::ExprKind::Call(callee, args) = hir_unwrap_casts(expr).kind else {
-        return false;
-    };
-    if !args.is_empty() {
-        return false;
-    }
-    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = hir_unwrap_casts(callee).kind else {
-        return false;
-    };
-    path.segments
-        .last()
-        .is_some_and(|seg| matches!(seg.ident.name.as_str(), "null" | "null_mut"))
-}
-
-fn hir_is_null_constant(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> bool {
-    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = hir_unwrap_casts(expr).kind else {
-        return false;
-    };
-    let Res::Def(DefKind::Const, did) = path.res else { return false };
-    let ty = tcx.type_of(did).instantiate_identity();
-    (ty.is_raw_ptr() || ty.is_integral())
-        && tcx
-            .const_eval_poly(did)
-            .ok()
-            .and_then(|v| v.try_to_scalar_int())
-            .is_some_and(|v| v.to_bits(v.size()) == 0)
-}
-
 fn hir_is_null_like_ptr_arg(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> bool {
-    let expr = hir_unwrap_casts(expr);
-    if hir_is_null_ptr_constructor(expr) {
-        return true;
-    }
-    match expr.kind {
-        hir::ExprKind::Lit(lit) => matches!(lit.node, LitKind::Int(n, _) if n == 0),
-        _ => hir_is_null_constant(tcx, expr),
-    }
+    utils::hir::is_null_pointer(tcx, hir_unwrap_casts(expr))
 }
 
 fn hir_supports_scalar_box_allocator_root<'tcx>(
@@ -12229,7 +12193,11 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
                 .collect();
             let arg_whole_local_struct_roots = args
                 .iter()
-                .map(|arg| hir_whole_ptr_root_for_local_struct_arg(self.tcx, self.typeck, arg))
+                .enumerate()
+                .map(|(i, arg)| {
+                    let root = hir_whole_ptr_root_for_local_struct_arg(self.tcx, self.typeck, arg)?;
+                    (!is_borrowed_record_output(self.tcx, expr, i)).then_some(root)
+                })
                 .collect();
             let arg_points_to_any = args
                 .iter()
@@ -14439,6 +14407,16 @@ fn forwards_resolver_string(tcx: TyCtxt<'_>, callee: LocalDefId, index: usize) -
             && hir_call_matches_foreign_name(tcx, call, "getaddrinfo"))
 }
 
+// These calls write one caller-owned record without keeping its address.
+fn is_borrowed_record_output(tcx: TyCtxt<'_>, call: &hir::Expr<'_>, index: usize) -> bool {
+    utils::hir::foreign_name(tcx, call).is_some_and(|name| {
+        matches!(
+            (name.as_str(), index),
+            ("gettimeofday", 0) | ("clock_gettime" | "getrusage", 1) | ("wait3", 2)
+        )
+    })
+}
+
 fn hir_is_borrow_only_foreign_buffer_arg(
     tcx: TyCtxt<'_>,
     expr: &hir::Expr<'_>,
@@ -14459,7 +14437,7 @@ fn hir_is_borrow_only_foreign_buffer_arg(
         "read" | "write" | "recv" | "send" => arg_index == 1,
         "fread" | "fwrite" | "fread_unlocked" | "fwrite_unlocked" => arg_index == 0,
         "setgroups" => arg_index == 1,
-        _ => false,
+        _ => is_borrowed_record_output(tcx, expr, arg_index),
     }
 }
 

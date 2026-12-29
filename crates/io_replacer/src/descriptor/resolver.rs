@@ -32,23 +32,7 @@ fn entry_field(e: &hir::Expr<'_>, cursor: HirId, field: &str) -> bool {
 // The pointer pass can turn an ai_next load into a conversion from
 // Option<&mut addrinfo>. Only absorb the null fallback and identity cast.
 fn is_next(tcx: TyCtxt<'_>, e: &hir::Expr<'_>, cursor: HirId) -> bool {
-    let mut next = peel(e);
-    if let E::MethodCall(map, recv, [fallback, convert], _) = next.kind {
-        if map.ident.as_str() != "map_or" || !utils::hir::is_null_pointer(tcx, peel(fallback)) {
-            return false;
-        }
-        let E::Closure(closure) = convert.kind else { return false };
-        let body = tcx.hir_body(closure.body);
-        let [param] = body.params else { return false };
-        if local_id(peel(body.value)) != Some(param.pat.hir_id) {
-            return false;
-        }
-        let E::MethodCall(method, field, [], _) = recv.kind else { return false };
-        if !matches!(method.ident.as_str(), "as_deref_mut" | "as_deref") {
-            return false;
-        }
-        next = field;
-    }
+    let next = utils::hir::optional_reborrow(tcx, e).unwrap_or(e);
     entry_field(next, cursor, "ai_next")
 }
 

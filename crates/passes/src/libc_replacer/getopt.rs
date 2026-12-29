@@ -12,6 +12,7 @@ mod stored;
 
 #[derive(Default)]
 struct Sites<'a> {
+    spawns: Option<&'a spawn::Plan>,
     scans: Vec<HirId>,
     globals: FxHashMap<LocalDefId, Vec<(HirId, Symbol)>>,
     state_paths: FxHashMap<NodeId, Symbol>,
@@ -587,7 +588,12 @@ impl MutVisitor for Apply<'_> {
 }
 
 impl TransformVisitor<'_> {
-    pub(super) fn recover_getopt(&mut self, krate: &mut Crate, exports: &[String]) {
+    pub(super) fn recover_getopt(
+        &mut self,
+        krate: &mut Crate,
+        exports: &[String],
+        spawns: Option<&spawn::Plan>,
+    ) {
         if !self.tcx.hir_crate_items(()).foreign_items().any(|i| {
             matches!(
                 self.tcx.item_name(i.owner_id.to_def_id()).as_str(),
@@ -600,7 +606,10 @@ impl TransformVisitor<'_> {
             let mut find = Collect {
                 tcx: self.tcx,
                 map: &self.ast_to_hir,
-                sites: Sites::default(),
+                sites: Sites {
+                    spawns,
+                    ..Sites::default()
+                },
             };
             find.visit_crate(krate);
             let sites = find.sites;

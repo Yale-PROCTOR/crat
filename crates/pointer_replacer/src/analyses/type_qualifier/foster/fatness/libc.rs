@@ -235,6 +235,10 @@ pub(super) fn call_printf<'tcx>(
     if let Some(place) = fmt.node.place()
         && let Some(lit) = string_literals.get(&place.local)
     {
+        // A forwarded format still reads the caller's entire string at runtime.
+        if let Some(var) = place_vars(&place, local_decls, locals, struct_fields).next() {
+            database.bottom(var);
+        }
         let lit = lit.split(|&b| b == 0).next().unwrap();
         let Some(specs) = fprintf::try_parse_specs(lit) else { return };
         let mut args = args.iter();

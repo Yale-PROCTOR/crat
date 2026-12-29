@@ -15,22 +15,34 @@ pub(super) fn inherited_environment() -> &'static str {
     }).collect::<Vec<_>>()"#
 }
 
+pub(super) fn is_vector<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'tcx>) -> bool {
+    let pointee = match ty.kind() {
+        TyKind::RawPtr(inner, _) => inner,
+        TyKind::Ref(_, inner, _) => {
+            let TyKind::Slice(elem) = inner.kind() else { return false };
+            elem
+        }
+        _ => return false,
+    };
+    matches!(pointee.kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8)
+}
+
 fn vector_parameter(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<usize> {
     if tcx.def_kind(def) != DefKind::Fn || tcx.is_foreign_item(def) {
         return None;
     }
     let sig = tcx.fn_sig(def).instantiate_identity().skip_binder();
-    sig.inputs().iter().position(|ty| {
-        let pointee = match ty.kind() {
-            TyKind::RawPtr(inner, _) => inner,
-            TyKind::Ref(_, inner, _) => {
-                let TyKind::Slice(elem) = inner.kind() else { return false };
-                elem
-            }
-            _ => return false,
-        };
-        matches!(pointee.kind(), TyKind::RawPtr(b, _) if *b == tcx.types.i8)
-    })
+    sig.inputs().iter().position(|&ty| is_vector(tcx, ty))
+}
+
+pub(super) fn null_fill(tcx: TyCtxt<'_>, table: HirId) -> Option<HirId> {
+    let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(table) else { return None };
+    let E::Call(f, [init, _]) = stmt.init?.kind else { return None };
+    let TyKind::FnDef(def, _) = tcx.typeck(table.owner).expr_ty(f).kind() else { return None };
+    (tcx.crate_name(def.krate).as_str() == "alloc"
+        && tcx.item_name(*def).as_str() == "from_elem"
+        && is_null_pointer(tcx, init))
+    .then_some(init.hir_id)
 }
 
 pub(super) fn local_callee(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<LocalDefId> {
@@ -82,14 +94,6 @@ pub(super) fn calls(tcx: TyCtxt<'_>, f: LocalDefId) -> Vec<&hir::Expr<'_>> {
     calls.0
 }
 
-// Argument owners can lend the command strings through a chain of local
-// helpers ending in a spawn with the current process's environment.
-pub(super) fn borrowed_spawn(tcx: TyCtxt<'_>, def: LocalDefId, exports: &[String]) -> bool {
-    vector_parameter(tcx, def).is_some()
-        && Plan::collect(tcx, exports)
-            .is_some_and(|plan| matches!(plan.helpers.get(&def), Some(Command::Parameter(_))))
-}
-
 // Peel the optional-borrow and slice views introduced by the pointer pass.
 pub(super) fn base(mut e: &hir::Expr<'_>) -> Option<HirId> {
     loop {
@@ -130,17 +134,24 @@ pub(super) fn checked_view<'a>(
     };
     let E::Block(empty, _) = yes.kind else { return None };
     let E::Block(view, _) = no.kind else { return None };
-    let E::Call(f, [source, len]) = view.expr?.kind else { return None };
-    let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind() else { return None };
-    let name = tcx.item_name(*def);
+    let (source, len, mutable) = slice_view(tcx, view.expr?)?;
     (m.ident.as_str() == "is_null"
         && empty.stmts.is_empty()
         && matches!(empty.expr?.kind, E::AddrOf(_, _, a) if matches!(a.kind, E::Array([])))
-        && view.stmts.is_empty()
-        && tcx.crate_name(def.krate).as_str() == "core"
+        && view.stmts.is_empty())
+    .then_some((ptr, source, len, mutable))
+}
+
+pub(super) fn slice_view<'a>(
+    tcx: TyCtxt<'_>,
+    e: &'a hir::Expr<'a>,
+) -> Option<(&'a hir::Expr<'a>, i32, bool)> {
+    let E::Call(f, [source, len]) = e.kind else { return None };
+    let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind() else { return None };
+    let name = tcx.item_name(*def);
+    (tcx.crate_name(def.krate).as_str() == "core"
         && matches!(name.as_str(), "from_raw_parts" | "from_raw_parts_mut"))
     .then_some((
-        ptr,
         source,
         errno::eval_to_int(len, tcx)?,
         name.as_str() == "from_raw_parts_mut",
@@ -224,13 +235,16 @@ fn fixed_arguments(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<Vec<String>>
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
+    Pid,
     Actions,
     Attributes,
     Defaults,
     Command,
     Shell,
     String,
+    Alias(HirId),
     Buffer,
+    Cursor,
 }
 
 impl Role {
@@ -252,6 +266,7 @@ enum Command {
 #[derive(Default)]
 pub(super) struct Plan {
     roles: FxHashMap<HirId, Role>,
+    pub(super) slot_copies: FxHashMap<HirId, (String, String)>,
     fixed_arguments: FxHashMap<HirId, Vec<String>>,
     helpers: FxHashMap<LocalDefId, Command>,
     sources: FxHashSet<HirId>,
@@ -259,6 +274,22 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn borrows(&self, arg: HirId) -> bool {
+        self.sources.contains(&arg)
+    }
+
+    // A consumer can launch directly as well as reading words for diagnostics.
+    // Leave the launch operands intact for the spawn rewrite.
+    pub(super) fn command_use(&self, tcx: TyCtxt<'_>, root: HirId, use_id: HirId) -> bool {
+        self.roles.get(&root) == Some(&Role::Command)
+            && tcx.hir_parent_iter(use_id).any(|(_, node)| {
+                let hir::Node::Expr(e) = node else { return false };
+                local_callee(tcx, e).is_some_and(|f| self.helpers.contains_key(&f))
+                    || foreign_name(tcx, e)
+                        .is_some_and(|s| matches!(s.as_str(), "posix_spawn" | "posix_spawnp"))
+            })
+    }
+
     pub(super) fn is_shell(&self, dst: &hir::Expr<'_>) -> bool {
         base(dst).is_some_and(|id| self.roles.get(&id) == Some(&Role::Shell))
     }
@@ -304,9 +335,14 @@ impl Plan {
         Some(())
     }
 
-    // Trace the spawn objects back to their owner. Only functions forwarding
-    // the object and command together need new parameter types.
-    pub(super) fn collect(tcx: TyCtxt<'_>, exports: &[String]) -> Option<Self> {
+    // Trace the PID output, actions and attributes back to their owners. Only
+    // functions forwarding the object and command together need new parameter types.
+    pub(super) fn collect(
+        visitor: &TransformVisitor<'_>,
+        krate: &Crate,
+        exports: &[String],
+    ) -> Option<Self> {
+        let tcx = visitor.tcx;
         if !tcx.hir_crate_items(()).foreign_items().any(|f| {
             matches!(
                 tcx.item_name(f.owner_id.to_def_id()).as_str(),
@@ -319,6 +355,7 @@ impl Plan {
         let mut spawns = vec![];
         let mut pending = vec![];
         let mut defaults = vec![];
+        let mut copies = vec![];
         let mut initialized = FxHashSet::default();
         for call in tcx
             .hir_body_owners()
@@ -329,6 +366,7 @@ impl Plan {
             let E::Call(_, args) = call.kind else { continue };
             match (name.as_str(), args) {
                 ("posix_spawn" | "posix_spawnp", _) => spawns.push(call),
+                ("memcpy", [dst, source, _]) => copies.push((call, dst, source)),
                 ("posix_spawnattr_setsigdefault", [attr, set]) => {
                     defaults.push((base(attr)?, base(set)?))
                 }
@@ -386,9 +424,9 @@ impl Plan {
                 }
                 let vector = base(argv)?;
                 if let Some(position) = param(tcx, vector) {
-                    let source = match argv.kind {
+                    let source = match uncast(argv).kind {
                         E::MethodCall(m, p, [], _) if m.ident.as_str() == "as_ptr" => p,
-                        _ => argv,
+                        _ => uncast(argv),
                     };
                     if position != vector_parameter(tcx, f)? || local_id(source) != Some(vector) {
                         return None;
@@ -397,12 +435,16 @@ impl Plan {
                 } else {
                     let ty = tcx.typeck(f).node_type(vector);
                     if !ty.is_box()
+                        && null_fill(tcx, vector).is_none()
                         && !matches!(ty.kind(), TyKind::Adt(def, args)
                         if utils::ir::is_option(def.did(), tcx) && args.type_at(0).is_box())
                     {
                         return None;
                     }
                     plan.roles.insert(vector, Role::Shell);
+                }
+                if !matches!(pid.kind, E::AddrOf(..)) && param(tcx, out).is_some() {
+                    pending.push((out, Role::Pid));
                 }
             }
             for (value, role) in [(actions, Role::Actions), (attr, Role::Attributes)] {
@@ -416,7 +458,7 @@ impl Plan {
                 continue;
             }
             let Some(slot) = param(tcx, id) else {
-                if !initialized.contains(&id) {
+                if role != Role::Pid && !initialized.contains(&id) {
                     return None;
                 }
                 continue;
@@ -479,6 +521,28 @@ impl Plan {
                 plan.roles.insert(defaults, Role::Defaults);
             }
         }
+        // A byte count is a number of slots only when the original copy
+        // covers whole pointers. Keep the sentinel if the caller copied it.
+        let mut args = None;
+        for (call, dst, source) in copies {
+            if !plan.is_shell(dst) {
+                continue;
+            }
+            let owner = call.hir_id.owner.def_id;
+            if !is_vector(tcx, tcx.typeck(owner).expr_ty(uncast(source)))
+                || matches!(plan.helpers.get(&owner), Some(Command::Parameter(_)))
+                    && plan.roles.get(&base(source)?) != Some(&Role::Command)
+            {
+                return None;
+            }
+            let args =
+                args.get_or_insert_with(|| variadic::call_arguments(krate, &visitor.ast_to_hir));
+            let [to, _, size] = *args.get(&call.hir_id)? else { return None };
+            let (array, elem) = utils::ir::array_of_as_ptr(to, &visitor.ast_to_hir, tcx)?;
+            let n = visitor.get_len_from_size(size, elem, owner)?;
+            plan.slot_copies
+                .insert(call.hir_id, (text(array), text(&n)));
+        }
         for call in &spawns {
             let E::Call(_, [_, _, _, _, argv, _]) = call.kind else { return None };
             if table_id(argv).is_some() {
@@ -496,6 +560,7 @@ impl Plan {
 
 struct Rewrite<'a, 'tcx> {
     replacements: &'a FxHashMap<HirId, Expr>,
+    views: &'a mut FxHashMap<HirId, String>,
     tcx: TyCtxt<'tcx>,
     map: &'a utils::ir::AstToHir,
     plan: Plan,
@@ -521,6 +586,7 @@ impl TransformVisitor<'_> {
             tcx: self.tcx,
             map: &self.ast_to_hir,
             replacements: &self.replacements,
+            views: &mut self.option_views,
             plan,
             unresolved: false,
         };

@@ -524,18 +524,11 @@ impl TransformVisitor<'_> {
                     let deref = parent_expr(tcx, parent.hir_id)?;
                     if reader && let E::Cast(..) = deref.kind {
                         let call = parent_expr(tcx, deref.hir_id)?;
-                        let E::Call(_, [dst, src, _]) = call.kind else { return None };
-                        if !spawns.is_shell(dst)
-                            || src.hir_id != deref.hir_id
-                            || foreign_name(tcx, call)?.as_str() != "memcpy"
-                        {
+                        let E::Call(_, [_, src, _]) = call.kind else { return None };
+                        if src.hir_id != deref.hir_id {
                             return None;
                         }
-                        let [to, _, size] = sites.args(call)? else { return None };
-                        let (array, elem) = utils::ir::array_of_as_ptr(to, &self.ast_to_hir, tcx)?;
-                        let n = self.get_len_from_size(size, elem, id.owner.def_id)?;
-                        let dst = pprust::expr_to_string(array);
-                        let len = pprust::expr_to_string(&n);
+                        let (dst, len) = spawns.slot_copies.get(&call.hir_id)?;
                         plan.edits.insert(call.hir_id, expr!("{{
                             let ___count = {len};
                             ({dst})[..___count].copy_from_slice(&___command[({index}) as usize..][..___count])

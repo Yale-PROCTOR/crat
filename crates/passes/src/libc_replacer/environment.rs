@@ -311,20 +311,10 @@ impl TransformVisitor<'_> {
             );
             format!("{name}.as_deref().unwrap()")
         } else {
-            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(table) else { return None };
-            let E::Call(f, [init, _]) = stmt.init?.kind else { return None };
-            let TyKind::FnDef(def, _) = tcx.typeck(table.owner).expr_ty(f).kind() else {
-                return None;
-            };
-            if tcx.crate_name(def.krate).as_str() != "alloc"
-                || tcx.item_name(*def).as_str() != "from_elem"
-                || !is_null_pointer(tcx, init)
-            {
-                return None;
-            }
+            let init = spawn::null_fill(tcx, table)?;
             plan.types
                 .insert(table, utils::ty!("Vec<Option<&::std::ffi::CStr>>"));
-            plan.edits.insert(init.hir_id, expr!("None"));
+            plan.edits.insert(init, expr!("None"));
             name.to_string()
         };
         plan.edits.insert(env.hir_id, expr!(

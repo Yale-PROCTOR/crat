@@ -16,12 +16,7 @@ use utils::{
 
 impl<'tcx> super::TransformVisitor<'tcx> {
     pub(super) fn constant_c_string(&self, arg: &Expr) -> Option<Vec<u8>> {
-        let mut value = unwrap_cast_and_paren(arg);
-        if let ExprKind::MethodCall(call) = &value.kind
-            && call.seg.ident.as_str() == "as_ptr"
-        {
-            value = unwrap_cast_and_paren(&call.receiver);
-        }
+        let value = utils::ir::bytes::byte_string_source(arg);
         let mut bytes = if let ExprKind::Lit(lit) = &value.kind
             && lit.kind == token::LitKind::ByteStr
         {

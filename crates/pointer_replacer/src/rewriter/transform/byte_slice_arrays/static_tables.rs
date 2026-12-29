@@ -3,37 +3,55 @@
 use super::*;
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
-    pub(super) fn infer_static_tables(&mut self, exposed: &FxHashSet<String>) {
+    pub(super) fn infer_literal_tables(
+        &mut self,
+        program: &RustProgram<'tcx>,
+        exposed: &FxHashSet<String>,
+    ) {
         let tcx = self.tcx;
         for did in tcx.hir_body_owners() {
-            let kind = tcx.def_kind(did);
-            if !matches!(kind, DefKind::Static { .. })
-                || self.byte_slice_arrays.tables.contains_key(&did)
-                || !matches!(
-                    tcx.type_of(did).instantiate_identity().kind(),
-                    ty::Array(..)
-                )
+            if let kind @ DefKind::Static { .. } = tcx.def_kind(did)
+                && !self.byte_slice_arrays.tables.contains_key(&did)
+                && table_type(tcx, tcx.type_of(did).instantiate_identity()) == Some(true)
             {
-                continue;
+                self.try_literal_table(Res::Def(kind, did.to_def_id()), exposed);
             }
-            // Commit a whole connected component or leave it alone. In particular,
-            // a reader can be shared by multiple different literal tables.
-            let mut plan = Tables::default();
-            if plan.follow(self, Res::Def(kind, did.to_def_id())).is_some()
-                && !plan.bindings.iter().any(|id| {
-                    matches!(tcx.parent_hir_node(*id), hir::Node::Param(_))
-                        && is_c_exposed_fn(tcx, id.owner.def_id, exposed)
-                })
-            {
-                let arrays = &mut self.byte_slice_arrays;
-                arrays.tables.extend(plan.statics);
-                arrays.table_bindings.extend(plan.bindings);
-                arrays.reads.extend(plan.replacements.keys().copied());
-                arrays.replacements.extend(plan.replacements);
-                if plan.cast {
-                    self.bytemuck.set(true);
+        }
+        // An inline array has no static to start from. Trace the receiving
+        // parameter back to every caller before changing its signature.
+        for &did in &program.functions {
+            for param in tcx.hir_body_owned_by(did).params {
+                if let hir::PatKind::Binding(_, id, _, None) = param.pat.kind
+                    && !self.byte_slice_arrays.table_bindings.contains(&id)
+                    && table_type(tcx, tcx.typeck(did).node_type(id)) == Some(false)
+                {
+                    self.try_literal_table(Res::Local(id), exposed);
                 }
             }
+        }
+    }
+
+    // Commit a whole connected component or leave it alone. In particular,
+    // a reader can be shared by multiple different literal tables.
+    fn try_literal_table(&mut self, root: Res, exposed: &FxHashSet<String>) {
+        let tcx = self.tcx;
+        let mut plan = Tables::default();
+        if plan.follow(self, root).is_none()
+            || !plan.has_literal
+            || plan.bindings.iter().any(|id| {
+                matches!(tcx.parent_hir_node(*id), hir::Node::Param(_))
+                    && is_c_exposed_fn(tcx, id.owner.def_id, exposed)
+            })
+        {
+            return;
+        }
+        let arrays = &mut self.byte_slice_arrays;
+        arrays.tables.extend(plan.statics);
+        arrays.table_bindings.extend(plan.bindings);
+        arrays.reads.extend(plan.replacements.keys().copied());
+        arrays.replacements.extend(plan.replacements);
+        if plan.cast {
+            self.bytemuck.set(true);
         }
     }
 }
@@ -43,6 +61,7 @@ struct Tables {
     statics: FxHashMap<LocalDefId, Expr>,
     bindings: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
+    has_literal: bool,
     cast: bool,
 }
 
@@ -87,6 +106,11 @@ impl Tables {
             }
             _ => expr,
         };
+        if matches!(base.kind, hir::ExprKind::Array(_)) {
+            table_type(tcx, tcx.typeck(base.hir_id.owner).expr_ty(base))?;
+            self.has_literal = true;
+            return literal_table(tcx, base);
+        }
         let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = base.kind else { return None };
         self.follow(v, path.res)?;
         Some(utils::expr!("{}", hir_expr_snippet(tcx, base)?))
@@ -108,11 +132,7 @@ impl Tables {
                 }
                 let array = table_type(tcx, tcx.type_of(def).instantiate_identity())?;
                 let init = tcx.hir_maybe_body_owned_by(did)?.value;
-                let new = if array {
-                    literal_table(tcx, init)?
-                } else {
-                    self.input(v, init)?
-                };
+                let new = self.input(v, init)?;
                 self.statics.insert(did, new);
                 array
             }
@@ -120,9 +140,10 @@ impl Tables {
                 if !self.bindings.insert(id) {
                     return Some(());
                 }
-                if table_type(tcx, tcx.typeck(id.owner).node_type(id))? {
+                if captured(tcx, id) {
                     return None;
                 }
+                let array = table_type(tcx, tcx.typeck(id.owner).node_type(id))?;
                 match tcx.parent_hir_node(id) {
                     hir::Node::LetStmt(stmt) => {
                         if let Some(init) = stmt.init {
@@ -130,10 +151,10 @@ impl Tables {
                             self.replacements.insert(init.hir_id, value);
                         }
                     }
-                    hir::Node::Param(_) => self.callers(v, id)?,
+                    hir::Node::Param(_) if !array => self.callers(v, id)?,
                     _ => return None,
                 }
-                false
+                array
             }
             _ => return None,
         };

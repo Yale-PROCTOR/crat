@@ -13,8 +13,20 @@ use rustc_span::def_id::LocalDefId;
 
 use crate::{ast::unwrap_cast_and_paren, ir::AstToHir};
 
+pub fn byte_string_source(expr: &Expr) -> &Expr {
+    let value = unwrap_cast_and_paren(expr);
+    if let ExprKind::MethodCall(call) = &value.kind
+        && call.seg.ident.as_str() == "as_ptr"
+        && call.args.is_empty()
+    {
+        unwrap_cast_and_paren(&call.receiver)
+    } else {
+        value
+    }
+}
+
 fn byte_literal(expr: &Expr) -> Option<String> {
-    let lit = unwrap_cast_and_paren(expr);
+    let lit = byte_string_source(expr);
     matches!(&lit.kind, ExprKind::Lit(token) if token.kind == token::LitKind::ByteStr)
         .then(|| pprust::expr_to_string(lit))
 }

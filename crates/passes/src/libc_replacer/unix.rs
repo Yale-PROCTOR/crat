@@ -34,8 +34,34 @@ impl<'tcx> TransformVisitor<'tcx> {
 
     // The caller owns a C time record. Copy its fields rather than relying on
     // the layout of rustix's native time type.
-    fn time_record(&self, arg: &Expr, record: &str, output: bool) -> Option<String> {
-        let (place, ty) = self.record_argument(arg, output)?;
+    fn time_record(&self, call: &str, arg: &Expr, output: bool) -> Option<String> {
+        let record = if call == "gettimeofday" {
+            "timeval"
+        } else {
+            "timespec"
+        };
+        let (place, ty) = self.record_argument(arg, output).or_else(|| {
+            // A clock query requires a writable output record. The
+            // pointer pass can forward it through an optional reborrow.
+            // nanosleep also accepts a null remainder, so leave it alone.
+            if call == "nanosleep" {
+                return None;
+            }
+            let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, self.tcx)?;
+            let id = local_id(utils::hir::optional_reborrow(self.tcx, expr)?)?;
+            let ty = self.tcx.typeck(id.owner).node_type(id);
+            let TyKind::Adt(adt, values) = ty.kind() else { return None };
+            if !utils::ir::is_option(adt.did(), self.tcx) {
+                return None;
+            }
+            let TyKind::Ref(_, inner, Mutability::Mut) = values.type_at(0).kind() else {
+                return None;
+            };
+            Some((
+                format!("(*{}.as_deref_mut().unwrap())", self.tcx.hir_name(id)),
+                *inner,
+            ))
+        })?;
         let TyKind::Adt(adt, _) = ty.kind() else { return None };
         if !adt.is_struct() || self.tcx.item_name(adt.did()).as_str() != record {
             return None;
@@ -54,32 +80,24 @@ impl<'tcx> TransformVisitor<'tcx> {
                     _ => return None,
                 };
                 (
-                    self.time_record(second, "timespec", true)?,
+                    self.time_record(name, second, true)?,
                     clock,
                     "tv_nsec = ___time.tv_nsec",
                 )
             }
             "gettimeofday" => {
-                let tz = self
-                    .ast_to_hir
-                    .get_expr(utils::ast::unwrap_cast_and_paren(second).id, self.tcx)?;
-                let hir::ExprKind::Call(f, []) = tz.kind else { return None };
-                let TyKind::FnDef(def, _) = self.tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
-                else {
-                    return None;
-                };
-                if def.is_local() || self.tcx.item_name(*def).as_str() != "null_mut" {
+                if !self.ast_to_hir.is_null(second, self.tcx) {
                     return None;
                 }
                 (
-                    self.time_record(first, "timeval", true)?,
+                    self.time_record(name, first, true)?,
                     "Realtime",
                     "tv_usec = (___time.tv_nsec / 1000)",
                 )
             }
             "nanosleep" => {
-                let req = self.time_record(first, "timespec", false)?;
-                let rem = self.time_record(second, "timespec", true)?;
+                let req = self.time_record(name, first, false)?;
+                let rem = self.time_record(name, second, true)?;
                 self.rustix_features.insert("thread");
                 self.nix = true;
                 return Some(expr!(

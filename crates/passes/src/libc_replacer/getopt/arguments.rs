@@ -57,7 +57,18 @@ fn argv_type(tcx: TyCtxt<'_>, id: HirId) -> Option<Argv> {
         }
         _ => return None,
     };
-    matches!(elem.kind(), TyKind::RawPtr(b, Mutability::Mut) if *b == tcx.types.i8).then_some(kind)
+    matches!(elem.kind(), TyKind::RawPtr(b, m) if *b == tcx.types.i8 && (m.is_mut() || kind == Argv::Shared)).then_some(kind)
+}
+
+// A shared consumer may add or remove const on the words in argv.
+fn slot_cast(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
+    let cast = parent_expr(tcx, id)?;
+    let E::Cast(source, _) = cast.kind else { return None };
+    let typeck = tcx.typeck(id.owner);
+    [source, cast]
+        .into_iter()
+        .all(|e| spawn::is_vector(tcx, typeck.expr_ty(e)))
+        .then_some(cast)
 }
 
 impl Sites<'_> {
@@ -287,6 +298,7 @@ impl Sites<'_> {
             ("as_mut_ptr", "add" | "offset") => (add, expr!("&{name}[({index}) as usize..]")),
             _ => return None,
         };
+        let ret = slot_cast(tcx, ret.hir_id).unwrap_or(ret);
         if !matches!(parent_expr(tcx, ret.hir_id)?.kind, E::Ret(_)) {
             return None;
         }
@@ -359,6 +371,23 @@ impl Sites<'_> {
                 continue;
             }
             let use_ = parent_expr(tcx, id)?;
+            if let Some(spawns) = self.spawns {
+                if spawns.command_use(tcx, root, id) {
+                    continue;
+                }
+                let arg = match use_.kind {
+                    E::Call(..) => Some(id),
+                    E::MethodCall(m, _, [], _) if m.ident.as_str() == "as_ptr" => Some(use_.hir_id),
+                    _ => None,
+                };
+                if let Some(arg) = arg
+                    && spawns.borrows(arg)
+                {
+                    argument_receiver(tcx, arg, exports)?;
+                    plan.edits.insert(arg, expr!("{}", tcx.hir_name(root)));
+                    continue;
+                }
+            }
             match use_.kind {
                 E::Assign(dst, rhs, _) if dst.hir_id == id => {
                     let E::AddrOf(_, _, view) = rhs.kind else { return None };
@@ -382,12 +411,18 @@ impl Sites<'_> {
                     self.consumer(tcx, plan, f, pos, exports)?;
                 }
                 E::MethodCall(m, _, [], _) if m.ident.as_str() == "as_ptr" => {
-                    let (f, _) = argument_receiver(tcx, use_.hir_id, exports)?;
-                    if !crate::libc_replacer::spawn::borrowed_spawn(tcx, f, exports) {
+                    let ptr = slot_cast(tcx, use_.hir_id).unwrap_or(use_);
+                    let view = parent_expr(tcx, ptr.hir_id)?;
+                    let (source, 2_000_000, false) = spawn::slice_view(tcx, view)? else {
+                        return None;
+                    };
+                    if source.hir_id != ptr.hir_id {
                         return None;
                     }
+                    let (f, pos) = argument_receiver(tcx, view.hir_id, exports)?;
+                    self.consumer(tcx, plan, f, pos, exports)?;
                     plan.edits
-                        .insert(use_.hir_id, expr!("{}", tcx.hir_name(root)));
+                        .insert(view.hir_id, expr!("{}", tcx.hir_name(root)));
                 }
                 E::Index(..) => {
                     if tcx.typeck(root.owner).expr_ty(use_).is_slice()
@@ -451,25 +486,15 @@ impl Sites<'_> {
 
     pub(super) fn raw_view(&self, tcx: TyCtxt<'_>, id: HirId) -> Option<(HirId, HirId)> {
         let usage = parent_expr(tcx, id)?;
-        let E::MethodCall(m, _, [], _) = usage.kind else { return None };
         let condition = parent_expr(tcx, usage.hir_id)?;
         let guard = parent_expr(tcx, condition.hir_id)?;
-        if m.ident.as_str() == "is_null"
-            && let E::DropTemps(_) = condition.kind
-            && let E::If(cond, yes, Some(no)) = guard.kind
-            && cond.hir_id == condition.hir_id
-            && empty_slice(yes)
-            && let E::Block(block, _) = no.kind
-            && block.stmts.is_empty()
-            && let E::Call(f, [ptr, len]) = block.expr?.kind
-            && errno::eval_to_int(len, tcx) == Some(2_000_000)
-            && let TyKind::FnDef(def, _) = tcx.typeck(f.hir_id.owner).expr_ty(f).kind()
-            && tcx.item_name(*def).as_str() == "from_raw_parts"
-            && self.text(ptr)? == self.text(tcx.hir_expect_expr(id))?
-        {
-            return Some((guard.hir_id, ptr.hir_id));
-        }
-        None
+        let (test, ptr, 2_000_000, false) = spawn::checked_view(tcx, guard)? else { return None };
+        let ptr = match ptr.kind {
+            E::Cast(src, _) if slot_cast(tcx, src.hir_id).is_some() => src,
+            _ => ptr,
+        };
+        (test.hir_id == id && self.text(ptr)? == self.text(test)?)
+            .then_some((guard.hir_id, ptr.hir_id))
     }
 
     fn read_view(
@@ -591,11 +616,6 @@ fn argument_receiver(
         return None;
     }
     Some((f, args.iter().position(|a| a.hir_id == id)?))
-}
-
-fn empty_slice(e: &hir::Expr<'_>) -> bool {
-    matches!(e.kind, E::Block(b, _) if b.stmts.is_empty() && b.expr.is_some_and(|e|
-        matches!(e.kind, E::AddrOf(_, _, slice) if matches!(slice.kind, E::Array([])))))
 }
 
 fn pointer_slots(view: &str) -> String {

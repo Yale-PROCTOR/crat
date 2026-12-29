@@ -43,19 +43,13 @@ impl TransformVisitor<'_> {
         }
     }
 
-    pub(super) fn wait_with_usage(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+    // Both a successful wait and an explicit query can copy the same
+    // cumulative child counters into a caller-owned record.
+    pub(super) fn child_usage(&mut self, usage: &Expr, success: &str) -> Option<String> {
         let tcx = self.tcx;
-        let [status, options, usage] = args else { return None };
-        if self.ast_to_hir.constant_int(options, tcx)? != 0 {
-            return None;
-        }
-        let (status, status_ty) = self.record_argument(status, true)?;
         let (usage, usage_ty) = self.record_argument(usage, true)?;
         let TyKind::Adt(adt, args) = usage_ty.kind() else { return None };
-        if !adt.is_struct()
-            || tcx.item_name(adt.did()).as_str() != "rusage"
-            || status_ty != tcx.types.i32
-        {
+        if !adt.is_struct() || tcx.item_name(adt.did()).as_str() != "rusage" {
             return None;
         }
         let mut fields = String::new();
@@ -84,6 +78,32 @@ impl TransformVisitor<'_> {
                 _ => return None,
             }
         }
+        self.nix_resource = true;
+        Some(format!(
+            "{{
+                use ::nix::sys::resource::{{getrusage, UsageWho}};
+                match getrusage(UsageWho::RUSAGE_CHILDREN) {{
+                    Ok(___record) => {{
+                        let ___usage: &::nix::libc::rusage = ___record.as_ref();
+                        {fields}
+                        {success}
+                    }}
+                    Err(error) => {{ error.set(); -1i32 }}
+                }}
+            }}"
+        ))
+    }
+
+    pub(super) fn wait_with_usage(&mut self, args: &[P<Expr>]) -> Option<Expr> {
+        let tcx = self.tcx;
+        let [status, options, usage] = args else { return None };
+        if self.ast_to_hir.constant_int(options, tcx)? != 0 {
+            return None;
+        }
+        let (status, status_ty) = self.record_argument(status, true)?;
+        if status_ty != tcx.types.i32 {
+            return None;
+        }
         // RUSAGE_CHILDREN is cumulative. Assume a single child and decline
         // programs with more than one wait site.
         let wait_sites = tcx
@@ -102,23 +122,15 @@ impl TransformVisitor<'_> {
         if wait_sites != 1 {
             return None;
         }
-        self.nix_resource = true;
+        let copy = self.child_usage(
+            usage,
+            &format!("{status} = ___state.as_raw(); ::rustix::process::Pid::as_raw(Some(___pid))"),
+        )?;
         self.rustix_features.insert("process");
         Some(expr!(
             "{{
                 match ::rustix::process::wait(::rustix::process::WaitOptions::empty()) {{
-                    Ok(Some((___pid, ___state))) => {{
-                        use ::nix::sys::resource::{{getrusage, UsageWho}};
-                        match getrusage(UsageWho::RUSAGE_CHILDREN) {{
-                            Ok(___record) => {{
-                                let ___usage: &::nix::libc::rusage = ___record.as_ref();
-                                {fields}
-                                {status} = ___state.as_raw();
-                                ::rustix::process::Pid::as_raw(Some(___pid))
-                            }}
-                            Err(error) => {{ error.set(); -1i32 }}
-                        }}
-                    }}
+                    Ok(Some((___pid, ___state))) => {copy},
                     Ok(None) => 0i32,
                     Err(error) => {{ ::nix::errno::Errno::set_raw(error.raw_os_error()); -1i32 }}
                 }}
