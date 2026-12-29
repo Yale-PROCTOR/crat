@@ -290,13 +290,24 @@ fn partition(
     Some(out)
 }
 
-// Follow built-in projections and wrapping arithmetic with pure integer operands.
+// Follow built-in projections and scalar operations with pure integer operands.
 fn scalar_base<'tcx>(tcx: TyCtxt<'tcx>, mut value: &'tcx hir::Expr<'tcx>) -> &'tcx hir::Expr<'tcx> {
     let typeck = tcx.typeck(value.hir_id.owner);
     loop {
         value = match value.kind {
             E::Field(base, _) if typeck.expr_adjustments(base).is_empty() => base,
             E::Unary(hir::UnOp::Deref, ptr) if typeck.expr_ty(ptr).is_raw_ptr() => ptr,
+            E::Binary(_, lhs, rhs)
+                if typeck.expr_ty(lhs).is_integral() && typeck.expr_ty(rhs).is_integral() =>
+            {
+                if position(tcx, rhs).is_some() {
+                    lhs
+                } else if position(tcx, lhs).is_some() {
+                    rhs
+                } else {
+                    return value;
+                }
+            }
             E::Index(base, index, _)
                 if typeck.expr_ty(base).is_array() && position(tcx, index).is_some() =>
             {
@@ -326,68 +337,88 @@ fn scalar_base<'tcx>(tcx: TyCtxt<'tcx>, mut value: &'tcx hir::Expr<'tcx>) -> &'t
 
 // Copy reads before the call takes a mutable borrow. A pointer field
 // passed by value can be copied before taking the address of a sibling.
-// For an owner argument followed by integer reads, only the plain owner
-// local moves past them.
+// Keep scalar arguments through the last read in evaluation order. Only
+// simple leading arguments and a side-effect-free projection move past them.
 fn scalar_reads(tcx: TyCtxt<'_>, did: LocalDefId, config: &Config) -> Option<Splits> {
-    let typeck = tcx.typeck(did);
-    let [first, rest @ ..] = tcx.hir_body_owned_by(did).params else { return None };
-    let ty::RawPtr(elem, mode) = typeck.node_type(first.pat.hir_id).kind() else { return None };
-    let mut params = rest.iter().map(|p| typeck.node_type(p.pat.hir_id));
-    let eligible = if mode.is_mut() {
-        elem.is_adt() && params.all(|t| t.is_integral())
-    } else {
-        params.any(|t| matches!(t.kind(), ty::RawPtr(_, Mutability::Mut)))
-    };
-    if rest.is_empty() || !eligible {
+    let sig = tcx.fn_sig(did).instantiate_identity().skip_binder();
+    let params = sig.inputs();
+    let candidates: Vec<_> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, param)| {
+            let ty::RawPtr(elem, mode) = param.kind() else { return None };
+            let rest = &params[i + 1..];
+            let eligible = if mode.is_mut() {
+                elem.is_adt() && rest.iter().all(|t| t.is_integral() || t.is_bool())
+            } else {
+                rest.iter()
+                    .any(|t| matches!(t.kind(), ty::RawPtr(_, Mutability::Mut)))
+            };
+            (!rest.is_empty() && eligible).then_some((i, mode.is_mut()))
+        })
+        .collect();
+    if candidates.is_empty() {
         return None;
     }
     let mut plan = Splits::default();
     for call in callers(tcx, did, config)? {
-        let E::Call(_, [ptr, values @ ..]) = call.kind else { continue };
-        let types = tcx.typeck(call.hir_id.owner);
-        let Some(owner) = binding(scalar_base(tcx, ptr)) else { continue };
-        if !types.node_type(owner).is_raw_ptr() {
-            continue;
-        }
-        let range = if !mode.is_mut() {
-            let E::Field(_, name) = ptr.kind else { continue };
-            if !types.expr_ty(ptr).is_raw_ptr()
-                || !values.iter().any(|arg| {
-                    matches!(arg.kind, E::AddrOf(_, Mutability::Mut, field)
-                    if matches!(field.kind, E::Field(_, other) if other.name != name.name)
-                    && binding(scalar_base(tcx, field)) == Some(owner))
-                })
+        let E::Call(_, args) = call.kind else { continue };
+        for &(index, write) in &candidates {
+            let Some((prefix, [ptr, values @ ..])) = args.split_at_checked(index) else { break };
+            if !prefix
+                .iter()
+                .all(|a| matches!(a.kind, E::Lit(_) | E::Path(_)))
             {
+                break;
+            }
+            let ptr = match ptr.kind {
+                E::AddrOf(_, Mutability::Mut, place) if write => place,
+                _ => ptr,
+            };
+            let types = tcx.typeck(call.hir_id.owner);
+            let Some(owner) = binding(scalar_base(tcx, ptr)) else { continue };
+            if !types.node_type(owner).is_raw_ptr() {
                 continue;
             }
-            0..1
-        } else if binding(ptr).is_some() {
-            let mut end = 1;
-            for (i, value) in values.iter().enumerate() {
-                let base = scalar_base(tcx, value);
-                if binding(base) == Some(owner) {
-                    end = i + 2;
-                } else if binding(base).is_none() && position(tcx, base).is_none() {
-                    break;
+            let range = if !write {
+                let E::Field(_, name) = ptr.kind else { continue };
+                let sibling = values.iter().any(|arg| {
+                    let E::AddrOf(_, Mutability::Mut, field) = arg.kind else { return false };
+                    matches!(field.kind, E::Field(_, other) if other.name != name.name)
+                        && binding(scalar_base(tcx, field)) == Some(owner)
+                });
+                if !types.expr_ty(ptr).is_raw_ptr() || !sibling {
+                    continue;
                 }
+                index..index + 1
+            } else {
+                let mut end = index + 1;
+                for (i, value) in values.iter().enumerate() {
+                    let base = scalar_base(tcx, value);
+                    if binding(base) == Some(owner) {
+                        end = index + i + 2;
+                    } else if binding(base).is_none() && position(tcx, base).is_none() {
+                        break;
+                    }
+                }
+                index + 1..end
+            };
+            if !range.is_empty() {
+                let mut names =
+                    existing_names(tcx, tcx.hir_body_owned_by(call.hir_id.owner.def_id));
+                names.insert(tcx.item_name(did.to_def_id()).to_string());
+                let scalars = range
+                    .map(|i| (i, fresh_name("__crat_field", &mut names)))
+                    .collect();
+                plan.calls.insert(
+                    call.hir_id,
+                    Partition {
+                        scalars,
+                        ..Partition::default()
+                    },
+                );
+                break;
             }
-            1..end
-        } else {
-            continue;
-        };
-        if !range.is_empty() {
-            let mut names = existing_names(tcx, tcx.hir_body_owned_by(call.hir_id.owner.def_id));
-            names.insert(tcx.item_name(did.to_def_id()).to_string());
-            let scalars = range
-                .map(|i| (i, fresh_name("__crat_field", &mut names)))
-                .collect();
-            plan.calls.insert(
-                call.hir_id,
-                Partition {
-                    scalars,
-                    ..Partition::default()
-                },
-            );
         }
     }
     Some(plan)

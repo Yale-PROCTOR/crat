@@ -5058,6 +5058,26 @@ pub unsafe fn caller() -> i32 {
 }
 
 #[test]
+fn nested_result_only_borrows_the_record_tied_to_its_lifetime() {
+    run_test(
+        r#"
+struct Record { value: i32, changed: bool }
+extern "C" { fn send(value: *mut i32, changed: bool); }
+unsafe fn prepare(dest: *mut i32, src: *const Record) -> *mut i32 {
+    *dest = (*src).value;
+    dest
+}
+unsafe fn update(out: *mut i32, record: *mut Record) {
+    (*record).value += 1;
+    send(prepare(out, record), (*record).changed);
+}
+"#,
+        &["record: &mut crate::Record", "record.changed"],
+        &["__crat_borrowed_"],
+    );
+}
+
+#[test]
 fn shared_scalar_field_and_disjoint_mutable_field_preserve_receiver() {
     run_test(
         r#"
@@ -5259,6 +5279,27 @@ pub unsafe fn decorrelate(t: *mut State) {
             "pub unsafe fn decorrelate(mut t: *mut crate::State)",
             "let mut residuals_0: *mut i32",
         ],
+    );
+}
+
+#[test]
+fn a_copied_index_does_not_lend_its_record_to_the_selected_element() {
+    run_test(
+        r#"
+struct Position { index: usize }
+struct Entry { value: i32 }
+unsafe fn select(rows: *mut Entry, pos: *mut Position) {
+    let selected: *mut Entry = &mut *rows.offset((*pos).index as isize) as *mut Entry;
+    (*pos).index += 1;
+    (*selected).value = 1;
+}
+"#,
+        &[
+            "rows: &mut [crate::Entry]",
+            "selected: &mut crate::Entry",
+            "pos.index",
+        ],
+        &["selected: *mut", ".as_mut_ptr()"],
     );
 }
 
@@ -8614,6 +8655,47 @@ pub unsafe fn find(h: &[i8], n: &[i8]) -> isize {
 }
 
 #[test]
+fn a_search_can_replace_its_own_cursor_into_an_array() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" {
+    fn memchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void;
+    fn read(fd: i32, p: *mut c_void, n: usize) -> isize;
+}
+unsafe fn emit(s: *const i8, n: usize) -> i8 { *s.offset((n - 1) as isize) }
+pub unsafe fn scan(mut remaining: usize) -> i8 {
+    let mut buf = [0i8; 100];
+    let n = read(0, buf.as_mut_ptr() as *mut c_void, 100);
+    if n <= 0 { return 0; }
+    let end = buf.as_mut_ptr().offset(n);
+    let mut p = buf.as_mut_ptr();
+    loop {
+        p = memchr(p as *const c_void, 10, end.offset_from(p) as usize) as *mut i8;
+        if p.is_null() { break; }
+        p = p.offset(1);
+        remaining -= 1;
+        if remaining == 0 && p < end { return emit(p, end.offset_from(p) as usize); }
+    }
+    0
+}
+"#;
+    run_test(
+        code,
+        &["p.is_empty()", "end: &[i8]"],
+        &["offset_from(", "from_raw_parts(p,"],
+    );
+    // A refill invalidates the slice. An empty advanced suffix is still
+    // a non-null pointer, so it cannot support a second null test.
+    for extra in ["buf[0] = 1;", "if p.is_null() { return 0; }"] {
+        run_test(
+            &code.replace("remaining -= 1;", &format!("{extra} remaining -= 1;")),
+            &["p.is_null()"],
+            &["p: crate::slice_cursor::SliceCursor"],
+        );
+    }
+}
+
+#[test]
 fn advancing_a_search_result_borrows_the_input_and_its_endpoint() {
     let code = r#"
 use std::ffi::c_void;
@@ -9321,6 +9403,52 @@ pub unsafe fn probe(s: *const i8, needle: *const i8) -> i32 {
         &["-> Option<Box<[i8]>>"],
         &["reserve::<i8>", "from_raw_parts", "Box::leak"],
     );
+}
+
+#[test]
+fn fresh_buffer_lends_a_bounded_search_suffix_until_the_next_write() {
+    let code = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+    fn memrchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void;
+}
+unsafe fn check<T>(p: *mut T) -> *mut T {
+    if p.is_null() { std::process::abort(); }
+    p
+}
+unsafe fn reserve<T>(n: usize) -> *mut T { check(malloc(n) as *mut T) }
+unsafe fn write(p: *mut i8, n: usize) { *p.offset(n as isize) = 7; }
+unsafe fn read(p: *const i8, n: usize) -> i8 { *p.offset(n as isize) }
+pub unsafe fn probe(n: usize) -> i8 {
+    let mut bytes = 0 as *mut i8;
+    bytes = reserve::<i8>(n + 1);
+    let mut value = 0;
+    write(bytes, n);
+    let mut match_ptr = 0 as *const i8;
+    match_ptr = memrchr(bytes as *const c_void, 7, n) as *const i8;
+    if !match_ptr.is_null() {
+        let offset = match_ptr.offset_from(bytes) as usize;
+        value = read(match_ptr.offset(1), n - offset - 1);
+    }
+    write(bytes, 0);
+    free(bytes as *mut c_void);
+    value
+}
+"#;
+    run_test(
+        code,
+        &[
+            "bytes: Option<Box<[i8]>>",
+            "match_ptr: &[i8]",
+            ".addr().wrapping_sub(",
+            "drop((bytes).take())",
+        ],
+        &["reserve::<i8>", "from_raw_parts_mut", "offset_from("],
+    );
+    let overlap = code.replace("value = read", "write(bytes, n); value = read");
+    run_test(&overlap, &["reserve::<i8>"], &["drop((bytes).take())"]);
 }
 
 #[test]
@@ -19303,6 +19431,63 @@ unsafe fn run(a:*mut State,b:*mut State,i:usize){
             "visit(a, __crat_field_0)",
             "visit(a, (*b).stack[i])",
             "let __crat_field_0 = (*a).top.wrapping_add(i.wrapping_mul(2))",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn indexed_record_comparison_precedes_its_mutable_argument() {
+    let code = r#"
+struct Entry { state: i32 }
+unsafe fn update(count: *mut i32, entry: *mut Entry, ready: bool) {
+    (*entry).state = ready as i32;
+    *count += 1;
+}
+unsafe fn record(count: *mut i32, rows: *mut Entry, i: usize) {
+    update(count, &mut *rows.offset(i as isize), (*rows.offset(i as isize)).state != 0);
+}
+"#;
+    let (split, changed) = rewrite_epoch_split_with_config(code, &Config::default());
+    assert!(changed && split.contains("let __crat_field_0 ="), "{split}");
+    run_test(
+        &split,
+        &[
+            "rows: &mut [crate::Entry]",
+            "entry: &mut crate::Entry",
+            "__crat_field_0",
+        ],
+        &[".offset(", "__crat_borrowed_"],
+    );
+    for effect in [
+        code.replace("update(count, ", "update({ *count = 0; count }, "),
+        code.replace(
+            "&mut *rows.offset(i as isize)",
+            "&mut *rows.offset({ *count = 0; 0 })",
+        ),
+        code.replace("!= 0", "!= { *count = 0; 1 }"),
+    ] {
+        assert!(!rewrite_epoch_split_with_config(&effect, &Config::default()).1);
+    }
+}
+
+#[test]
+fn scalar_reads_select_the_borrow_at_each_call_site() {
+    run_epoch_split_test(
+        r#"
+struct Entry { state: i32 }
+struct Row { src: *const i32, entry: Entry }
+unsafe fn copy(src: *const i32, entry: *mut Entry, ready: bool) {
+    if ready { (*entry).state = *src; }
+}
+unsafe fn run(row: *mut Row, src: *const i32, entry: *mut Entry) {
+    copy((*row).src, &mut (*row).entry, true);
+    copy(src, entry, 0 != (*entry).state);
+}
+"#,
+        &[
+            "copy(__crat_field_0, &mut (*row).entry, true)",
+            "copy(src, entry, __crat_field_0)",
         ],
         &[],
     );

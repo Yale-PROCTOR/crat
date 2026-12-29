@@ -1268,6 +1268,36 @@ unsafe fn find(s: &[i8], dst: &mut [u8], n: usize, raw: *const c_void) {
 }
 
 #[test]
+fn bounded_reverse_search_borrows_the_full_suffix_or_an_empty_slice() {
+    let code = r#"
+use core::ffi::c_void;
+extern "C" { fn memrchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void; }
+unsafe fn search(s: &Option<Box<[i8]>>, n: usize) -> &[i8] {
+    {
+        let found = memrchr(s.as_deref().unwrap_or(&[]).as_ptr() as *const _, -1, n);
+        if found.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts(found as *const _, 2_000_000)
+        }
+    }
+}
+"#;
+    run_test(
+        code,
+        &[
+            "__bytes[..n]",
+            ".rposition(",
+            "&__bytes[i..]",
+            ".unwrap_or(&[])",
+        ],
+        &["from_raw_parts", ".wrapping_add("],
+    );
+    let fixed = code.replace("2_000_000", "1");
+    run_test(&fixed, &["from_raw_parts"], &["__bytes[i..]"]);
+}
+
+#[test]
 fn bounded_search_cursor_keeps_the_rest_of_the_slice() {
     let code = r#"
 mod slice_cursor {
@@ -1312,6 +1342,11 @@ unsafe fn search(s: &[i8], n: usize) -> slice_cursor::SliceCursor<'_, i8> {
             "__bytes[..n]",
             "SliceCursor::new(&__bytes[i..])",
         ],
+        &["from_raw_parts(found"],
+    );
+    run_test(
+        &code.replace("s: &[i8], n:", "s: slice_cursor::SliceCursor<'_, i8>, n:"),
+        &[".as_slice()", "SliceCursor::new(&__bytes[i..])"],
         &["from_raw_parts(found"],
     );
 }
@@ -3665,6 +3700,38 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
         ],
         &[".first_mut()", ".map_or("],
     );
+}
+
+#[test]
+fn getopt_long_follows_the_scanner_parameter_past_leading_state() {
+    let code = getopt_program(
+        r#"
+unsafe fn scan(mode: &mut i32, n: i32, words: Option<&mut *mut i8>) {
+    let opts = [
+        Opt {name: b"one\0" as *const u8 as *const i8, has_arg: 0, flag: std::ptr::null_mut(), val: 1},
+        Opt {name: 0 as *const i8, has_arg: 0, flag: 0 as *mut i32, val: 0}
+    ];
+    *mode = getopt_long(n, words.as_deref().map_or(std::ptr::null(), |p| p),
+        b"\0" as *const u8 as *const i8, opts.as_ptr(), std::ptr::null_mut());
+}
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    let mut mode = 0;
+    scan(&mut mode, n, v.first_mut());
+    mode + optind
+}"#,
+    );
+    run_test(
+        &code,
+        &[
+            "scan(&mut mode, n, v, &mut ___options)",
+            "___options.getopt_long(",
+        ],
+        &[".first_mut()", ".map_or("],
+    );
+    let alias = code
+        .replace("scan(mode:", "scan(_: *const *mut i8, mode:")
+        .replace("scan(&mut mode,", "scan(v.as_ptr(), &mut mode,");
+    run_test(&alias, &[".first_mut()", ".map_or("], &["___options"]);
 }
 
 #[test]

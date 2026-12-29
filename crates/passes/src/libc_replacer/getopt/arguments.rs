@@ -84,13 +84,22 @@ impl Sites<'_> {
         let scan = tcx.parent_hir_id(scanner_argv.hir_id);
         let owner = scan.owner.def_id;
         let entry = to_scanner.unwrap_or(scan).owner.def_id;
-        let mut chain = vec![(entry, wrapper_call, to_scanner.unwrap_or(scan))];
+        // Only the executable entry has argv at a fixed position. A private
+        // scanner can receive other state before the argument vector.
+        let scanner_pos = tcx
+            .hir_body_owned_by(owner)
+            .params
+            .iter()
+            .position(|p| binding(p).is_some_and(|id| is_argument_pointer(scanner_argv, id)))?;
+        let mut chain = vec![(entry, wrapper_call, to_scanner.unwrap_or(scan), 1)];
         if let Some(to_scanner) = to_scanner {
-            chain.push((owner, to_scanner, scan));
+            chain.push((owner, to_scanner, scan, scanner_pos));
+        } else if scanner_pos != 1 {
+            return None;
         }
         let mut scanner_args = None;
-        for (f, caller, call) in chain {
-            let argv = binding(tcx.hir_body_owned_by(f).params.get(1)?)?;
+        for (f, caller, call, position) in chain {
+            let argv = binding(tcx.hir_body_owned_by(f).params.get(position)?)?;
             let name = tcx.hir_name(argv);
             let kind = argv_type(tcx, argv)?;
             let lifetime = if f != entry { "'___args " } else { "" };
@@ -103,9 +112,10 @@ impl Sites<'_> {
                 _ => return None,
             };
             if kind == Argv::First {
-                let E::Call(_, [_, arg, ..]) = tcx.hir_expect_expr(caller).kind else {
+                let E::Call(_, args) = tcx.hir_expect_expr(caller).kind else {
                     return None;
                 };
+                let arg = args.get(position)?;
                 let E::MethodCall(m, receiver, [], _) = arg.kind else { return None };
                 if m.ident.as_str() != "first_mut" {
                     return None;
@@ -113,17 +123,15 @@ impl Sites<'_> {
                 plan.edits
                     .insert(arg.hir_id, expr!("{}", self.text(receiver)?));
             }
-            plan.function(f).argv = Some((1, ty));
-            if f == owner {
-                if !is_argument_pointer(scanner_argv, argv) {
-                    return None;
-                }
+            plan.function(f).argv = Some((position, ty));
+            let argument = if f == owner {
                 scanner_args = Some(view);
+                scanner_argv
             } else {
-                let E::Call(_, [_, slots, ..]) = tcx.hir_expect_expr(call).kind else {
+                let E::Call(_, args) = tcx.hir_expect_expr(call).kind else {
                     return None;
                 };
-                let mut slots = slots;
+                let mut slots = args.get(scanner_pos)?;
                 while let E::MethodCall(m, receiver, [], _) = slots.kind
                     && matches!(
                         m.ident.as_str(),
@@ -135,7 +143,8 @@ impl Sites<'_> {
                 if local_id(slots) != Some(argv) {
                     return None;
                 }
-            }
+                slots
+            };
             let scan_stmt = statement(tcx, call);
             let end = scan_stmt.map_or(tcx.hir_body_owned_by(f).value.span.hi(), |s| {
                 tcx.hir_span(s).hi()
@@ -145,7 +154,9 @@ impl Sites<'_> {
             let mut forwarded = vec![];
             let uses = path_uses(tcx, Res::Local(argv));
             for &id in &uses {
-                if tcx.hir_parent_iter(id).any(|(p, _)| p == call) {
+                if id == argument.hir_id
+                    || tcx.hir_parent_iter(id).any(|(p, _)| p == argument.hir_id)
+                {
                     continue;
                 }
                 let usage = parent_expr(tcx, id)?;
@@ -185,7 +196,7 @@ impl Sites<'_> {
                 };
                 let fun = plan.function(f);
                 fun.returns_slots = true;
-                fun.argv = Some((1, slots.to_owned()));
+                fun.argv = Some((position, slots.to_owned()));
                 for (consumer, edits) in rest.functions {
                     plan.function(consumer).argv = edits.argv;
                 }

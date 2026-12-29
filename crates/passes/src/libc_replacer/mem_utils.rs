@@ -294,9 +294,9 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    // The pointer pass can wrap a nullable search result in a cursor.
+    // The pointer pass can wrap a nullable search result in a slice or cursor.
     // Search only the requested bytes, but retain the entire suffix on success.
-    pub(super) fn memchr_cursor(&self, expr: &Expr) -> Option<Expr> {
+    pub(super) fn memchr_suffix(&self, expr: &Expr) -> Option<Expr> {
         use hir::ExprKind as E;
         let ExprKind::Block(block, _) = &expr.kind else { return None };
         let [stmt, _] = &block.stmts[..] else { return None };
@@ -305,51 +305,59 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let ExprKind::Call(_, args) = &init.kind else { return None };
         let [input, needle, len] = args.as_slice() else { return None };
         let call = self.ast_to_hir.get_expr(init.id, self.tcx)?;
-        if utils::hir::foreign_name(self.tcx, call)?.as_str() != "memchr" {
-            return None;
-        }
+        let find = match utils::hir::foreign_name(self.tcx, call)?.as_str() {
+            "memchr" => "position",
+            "memrchr" => "rposition",
+            _ => return None,
+        };
         let binding = self.ast_to_hir.get_let_stmt(local.id, self.tcx)?;
         let hir::PatKind::Binding(_, id, _, _) = binding.pat.kind else { return None };
         let result = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
         let E::Block(body, _) = result.kind else { return None };
         let E::If(test, yes, Some(no)) = body.expr?.kind else { return None };
-        let E::MethodCall(test, value, [], _) = utils::hir::unwrap_drop_temps(test).kind else {
-            return None;
-        };
         let E::Block(yes, _) = yes.kind else { return None };
         let E::Block(no, _) = no.kind else { return None };
-        let E::Call(empty, []) = yes.expr?.kind else { return None };
-        let E::Call(cursor, [cast, len_hint]) = no.expr?.kind else { return None };
+        let E::Call(make, [cast, len_hint]) = no.expr?.kind else { return None };
         let E::Cast(ptr, _) = cast.kind else { return None };
         let types = self.tcx.typeck(id.owner);
-        let ty::Adt(adt, params) = types.expr_ty(result).kind() else { return None };
         let view = self.array_of_ptr_or_offset(input, false)?;
-        let method = |expr, name: &str| matches!(*types.expr_ty(expr).kind(), ty::FnDef(def, _) if self.tcx.item_name(def).as_str() == name);
-        if !adt.did().is_local()
-            || self.tcx.def_path_str(adt.did()) != "slice_cursor::SliceCursor"
-            || params.types().next()? != view.ty
-            || !is_i8_or_u8(view.ty, self.tcx)
+        if !is_i8_or_u8(view.ty, self.tcx)
             || !yes.stmts.is_empty()
             || !no.stmts.is_empty()
-            || test.ident.as_str() != "is_null"
-            || !method(empty, "empty")
-            || !method(cursor, "from_raw_parts")
-            || utils::hir::local_id(value)? != id
+            || !utils::hir::tests_null(test, id)
             || utils::hir::local_id(ptr)? != id
             || utils::hir::eval_to_int(len_hint, self.tcx) != Some(super::ASSUMED_RAW_SLICE_LEN)
         {
             return None;
         }
+        let ty::FnDef(def, _) = *types.expr_ty(make).kind() else { return None };
+        let suffix = match (types.expr_ty(result).kind(), yes.expr?.kind) {
+            (ty::Adt(adt, params), E::Call(empty, []))
+                if adt.did().is_local()
+                    && self.tcx.def_path_str(adt.did()) == "slice_cursor::SliceCursor"
+                    && params.types().next()? == view.ty
+                    && matches!(*types.expr_ty(empty).kind(), ty::FnDef(f, _) if self.tcx.item_name(f).as_str() == "empty")
+                    && self.tcx.item_name(def).as_str() == "from_raw_parts" =>
+            {
+                "map_or_else(crate::slice_cursor::SliceCursor::empty, |i| crate::slice_cursor::SliceCursor::new(&__bytes[i..]))"
+            }
+            (ty::Ref(_, slice, Mutability::Not), E::AddrOf(_, _, array))
+                if matches!(slice.kind(), ty::Slice(elem) if *elem == view.ty)
+                    && matches!(array.kind, E::Array([]))
+                    && self.tcx.is_diagnostic_item(sym::slice_from_raw_parts, def) =>
+            {
+                "map(|i| &__bytes[i..]).unwrap_or(&[])"
+            }
+            _ => return None,
+        };
         let slice = view.slice(false);
         let needle = pprust::expr_to_string(needle);
         let len = pprust::expr_to_string(len);
         Some(utils::expr!(
             "{{
             let __bytes = &({slice})[..];
-            let __byte = ({needle}) as u8;
-            __bytes[..{len}].iter().position(|&b| b as u8 == __byte)
-                .map_or_else(crate::slice_cursor::SliceCursor::empty,
-                    |i| crate::slice_cursor::SliceCursor::new(&__bytes[i..]))
+            let __byte = ({needle}) as i32 as u8;
+            __bytes[..{len}].iter().{find}(|&b| b as u8 == __byte).{suffix}
         }}"
         ))
     }

@@ -529,6 +529,29 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         (end > local.span.hi()).then_some(end)
     }
 
+    // A bounded search lends the rest of the buffer to its caller. While
+    // the suffix is live the owner may still be used to measure its start.
+    fn search_loan(&self, input: &hir::Expr<'tcx>, result: HirId) -> bool {
+        let tcx = self.tcx;
+        let Some(owner) = hir_unwrapped_local_id(input) else { return false };
+        if !byte_pointer(tcx.typeck(result.owner).node_type(result))
+            || !matches!(
+                self.effective_ptr_kind(result),
+                Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false))
+            )
+        {
+            return false;
+        }
+        let Some(end) = self.buffer_loan_end(result, false) else { return false };
+        input.span.hi() < end
+            && path_uses(tcx, Res::Local(owner)).into_iter().all(|id| {
+                !(input.span.hi()..end).contains(&tcx.hir_span(id).lo())
+                    || matches!(parent_expr(tcx, id).map(|e| e.kind),
+                    Some(E::MethodCall(m, recv, [origin], _)) if m.ident.as_str() == "offset_from"
+                        && origin.hir_id == id && hir_unwrapped_local_id(recv) == Some(result))
+            })
+    }
+
     fn buffer_use(&self, path: HirId, kind: PtrKind) -> bool {
         let path = raw_argument(self.tcx, path);
         let writable = kind.is_mut();
@@ -542,8 +565,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         Some(E::AddrOf(..))
                     )
             }
-            E::MethodCall(m, base, [_], _)
-                if writable
+            E::MethodCall(m, _, [origin], _) if m.ident.as_str() == "offset_from" => {
+                !writable || origin.hir_id == path
+            }
+            E::MethodCall(m, base, [offset], _)
+                if (writable || !hir_expr_is_syntactically_negative(tcx, offset))
                     && base.hir_id == path
                     && byte_pointer(tcx.typeck(path.owner).expr_ty(expr))
                     && matches!(m.ident.as_str(), "offset" | "add") =>
@@ -579,19 +605,23 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
                 match name.as_str() {
                     "strcmp" | "strncmp" | "strlen" | "printf" | "fprintf" | "getpwnam" => true,
-                    "strchr" | "strstr" => {
-                        // Only the haystack can be borrowed by the result. A saved
-                        // address used for null tests or distances cannot escape.
+                    "strchr" | "strstr" | "memchr" | "memrchr" => {
+                        let result = raw_argument(tcx, expr.hir_id);
+                        let valid = |id| {
+                            self.search_result_address(id)
+                                || kind.is_owning_box_like()
+                                    && matches!(name.as_str(), "memchr" | "memrchr")
+                                    && self.search_loan(&args[0], id)
+                        };
                         index != 0
-                            || match tcx.parent_hir_node(expr.hir_id) {
+                            || match tcx.parent_hir_node(result) {
                                 hir::Node::Stmt(_) => true,
-                                hir::Node::LetStmt(binding) => {
-                                    self.search_result_address(binding.pat.hir_id)
-                                }
+                                hir::Node::LetStmt(binding) => valid(binding.pat.hir_id),
                                 hir::Node::Expr(parent) => match parent.kind {
-                                    E::Assign(lhs, _, _) => hir_unwrapped_local_id(lhs)
-                                        .is_some_and(|id| self.search_result_address(id)),
-                                    _ => null_test(tcx, parent, expr.hir_id),
+                                    E::Assign(lhs, _, _) => {
+                                        hir_unwrapped_local_id(lhs).is_some_and(valid)
+                                    }
+                                    _ => null_test(tcx, parent, result),
                                 },
                                 _ => false,
                             }
@@ -636,6 +666,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             builders.insert(owner.owner.def_id);
             flow.allocators.insert(alloc);
             flow.transfers.insert(path.hir_id);
+        }
+        for &did in &program.functions {
+            if tcx.hir_body_owned_by(did).params.len() == 1
+                && utils::hir::forwarding_allocator(tcx, did)
+            {
+                flow.allocators.insert(did);
+            }
         }
         for (&did, info) in &self.alloc_wrappers {
             if matches!(info, AllocWrapperInfo::Bytes { bytes_param: 0 })

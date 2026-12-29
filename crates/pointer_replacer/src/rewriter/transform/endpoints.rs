@@ -83,15 +83,38 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         use hir::ExprKind as E;
         let tcx = self.tcx;
         let hir::Node::LetStmt(binding) = tcx.parent_hir_node(result) else { return None };
-        let call = hir_unwrap_casts(binding.init?);
-        let E::Call(_, [input, _, _]) = call.kind else { return None };
-        if utils::hir::foreign_name(tcx, call)?.as_str() != "memchr" {
-            return None;
-        }
         let types = tcx.typeck(result.owner);
         let ty = types.node_type(result);
-        if !matches!(ty.kind(), ty::RawPtr(t, _) if ty_is_byte_sized_raw_inner(*t))
+        let ty::RawPtr(elem, _) = ty.kind() else { return None };
+        if !ty_is_byte_sized_raw_inner(*elem) {
+            return None;
+        }
+        // Either initialize a new result from the search or replace the
+        // input cursor itself with each successive match.
+        let init = hir_unwrap_casts(binding.init?);
+        let array_base = |e: &'tcx hir::Expr<'tcx>| {
+            let E::MethodCall(m, a, [], _) = e.kind else { return None };
+            (matches!(m.ident.as_str(), "as_ptr" | "as_mut_ptr")
+                && matches!(types.expr_ty(a).kind(), ty::Array(t, _) if t == elem))
+            .then_some(a)
+        };
+        let in_place = array_base(init).is_some();
+        let call = if in_place {
+            path_uses(tcx, Res::Local(result))
+                .into_iter()
+                .find_map(|path| {
+                    let E::Assign(lhs, rhs, _) = parent_expr(tcx, path)?.kind else { return None };
+                    (lhs.hir_id == path).then(|| hir_unwrap_casts(rhs))
+                })?
+        } else {
+            init
+        };
+        let E::Call(_, [input, _, len]) = call.kind else { return None };
+        let input = hir_unwrap_casts(input);
+        let is_match = |value: &hir::Expr<'_>| hir_unwrap_casts(value).hir_id == call.hir_id;
+        if utils::hir::foreign_name(tcx, call)?.as_str() != "memchr"
             || !matches!(types.expr_ty(call).kind(), ty::RawPtr(t, _) if t.is_c_void(tcx))
+            || (in_place && utils::hir::local_id(input) != Some(result))
         {
             return None;
         }
@@ -100,6 +123,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))
         };
         let mut pending = vec![result];
+        if in_place
+            && let E::MethodCall(m, end, [_], _) = hir_unwrap_casts(len).kind
+            && m.ident.as_str() == "offset_from"
+        {
+            pending.push(utils::hir::local_id(end)?);
+        }
         let mut aliases = FxHashSet::default();
         let mut sources = FxHashSet::default();
         let mut reads = vec![];
@@ -114,12 +143,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             if byte_slice_arrays::captured(tcx, id) {
                 return None;
             }
-            let init = if id == result {
-                hir_unwrap_casts(input)
-            } else {
-                local.init?
-            };
-            let mut values = vec![init];
+            let mut values = vec![local.init?];
             start = start.min(local.span.lo());
             let scope = block(id)?;
             // Include the whole block since a loop may read the alias again.
@@ -131,31 +155,37 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     Some(E::MethodCall(m, _, [], _))
                         if m.ident.as_str() == "is_null"
                             && id == result
-                            && values.len() == 1
-                            && block(path) == Some(scope) => {}
+                            && is_match(values.last()?)
+                            && block(path) == block(call.hir_id) => {}
                     _ => reads.push(path),
                 }
             }
-            if id == result && values.len() == 1 {
+            if id == result && is_match(values.last()?) {
                 return None;
             }
             for mut value in values {
+                if is_match(value) {
+                    value = input;
+                }
                 if let E::MethodCall(m, p, [n], _) = value.kind
                     && matches!(m.ident.as_str(), "offset" | "add")
                     && !hir_expr_is_syntactically_negative(tcx, n)
                 {
                     value = p;
                 }
+                let array = array_base(value);
+                let value = array.unwrap_or(value);
                 let src = utils::hir::local_id(value)?;
-                if types.node_type(src) != ty {
+                if array.is_none() && types.node_type(src) != ty {
                     return None;
                 }
                 sources.insert(value.hir_id);
-                if src != result
-                    && matches!(
-                        self.effective_ptr_kind(src),
-                        Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
-                    )
+                if array.is_some()
+                    || src != result
+                        && matches!(
+                            self.effective_ptr_kind(src),
+                            Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
+                        )
                 {
                     if root.replace(src).is_some_and(|prev| prev != src) {
                         return None;
@@ -183,7 +213,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     if op.node.is_comparison()
                         && [a, b].iter().all(|e| {
                             utils::hir::local_id(e).is_some_and(|id| {
-                                id != result && (aliases.contains(&id) || id == root)
+                                (in_place || id != result) && (aliases.contains(&id) || id == root)
                             })
                         }) => {}
                 E::MethodCall(m, _, [_], _) if m.ident.as_str() == "offset_from" => {}

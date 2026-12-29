@@ -299,7 +299,7 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         if let Some(search) = self
-            .memchr_cursor(expr)
+            .memchr_suffix(expr)
             .or_else(|| self.memchr_distance(expr))
         {
             *expr = search;

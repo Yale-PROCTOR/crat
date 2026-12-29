@@ -12375,7 +12375,7 @@ fn downgrade_local_struct_bindings<'tcx>(
     sig_decs: &mut SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
 ) -> LocalStructDowngradeResult {
-    let facts = collect_local_struct_downgrade_facts(tcx);
+    let facts = collect_local_struct_downgrade_facts(tcx, sig_decs);
     let mut result = LocalStructDowngradeResult::default();
 
     let (changed, bindings) =
@@ -12416,14 +12416,18 @@ fn downgrade_local_struct_bindings<'tcx>(
     result
 }
 
-fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructDowngradeFacts {
-    struct FactVisitor<'tcx> {
+fn collect_local_struct_downgrade_facts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    sig_decs: &SigDecisions,
+) -> LocalStructDowngradeFacts {
+    struct FactVisitor<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         typeck: &'tcx rustc_middle::ty::TypeckResults<'tcx>,
+        sig_decs: &'a SigDecisions,
         body: LocalStructBodyFacts,
     }
 
-    impl<'tcx> FactVisitor<'tcx> {
+    impl<'tcx> FactVisitor<'_, 'tcx> {
         fn visit_call_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
             let expr = hir_unwrap_casts(expr);
             let hir::ExprKind::Call(_, args) = expr.kind else {
@@ -12436,12 +12440,36 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
             {
                 return;
             }
+            let arg_points_to_any: Vec<_> = args
+                .iter()
+                .map(|arg| ty_points_to_any(self.tcx, self.typeck.expr_ty_adjusted(arg)))
+                .collect();
+            let mut live = FxHashSet::default();
             let arg_local_ids = args
                 .iter()
-                .map(|arg| {
-                    hir_local_ids_in_expr(arg)
-                        .into_iter()
-                        .collect::<FxHashSet<_>>()
+                .zip(&arg_points_to_any)
+                .map(|(arg, &pointer)| {
+                    let mut locals: FxHashSet<_> = hir_local_ids_in_expr(arg).into_iter().collect();
+                    // Only inputs tied to a nested result remain borrowed.
+                    // Evaluating the call can still touch an earlier borrow.
+                    let value = hir_unwrap_casts(arg);
+                    if let hir::ExprKind::Call(_, inputs) = value.kind
+                        && let Some(callee) = hir_called_local_fn(self.tcx, value)
+                        && let Some(sig) = self.sig_decs.data.get(&callee)
+                        && let Some(output) = sig.output_lifetime
+                    {
+                        let tied: FxHashSet<_> = inputs
+                            .iter()
+                            .zip(&sig.input_lifetimes)
+                            .filter(|(_, lifetime)| **lifetime == Some(output))
+                            .flat_map(|(input, _)| hir_local_ids_in_expr(input))
+                            .collect();
+                        locals.retain(|id| live.contains(id) || tied.contains(id));
+                    }
+                    if pointer {
+                        live.extend(locals.iter().copied());
+                    }
+                    locals
                 })
                 .collect();
             let arg_non_field_local_ids = args
@@ -12463,10 +12491,6 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
                     let root = hir_whole_ptr_root_for_local_struct_arg(self.tcx, self.typeck, arg)?;
                     (!is_borrowed_record_output(self.tcx, expr, i)).then_some(root)
                 })
-                .collect();
-            let arg_points_to_any = args
-                .iter()
-                .map(|arg| ty_points_to_any(self.tcx, self.typeck.expr_ty_adjusted(arg)))
                 .collect();
             let arg_is_integer = args
                 .iter()
@@ -12558,7 +12582,7 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
         }
     }
 
-    impl<'tcx> Visitor<'tcx> for FactVisitor<'tcx> {
+    impl<'tcx> Visitor<'tcx> for FactVisitor<'_, 'tcx> {
         fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) -> Self::Result {
             if let hir::StmtKind::Let(let_stmt) = stmt.kind {
                 self.visit_let_stmt(let_stmt);
@@ -12603,6 +12627,7 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
         let mut visitor = FactVisitor {
             tcx,
             typeck,
+            sig_decs,
             body: LocalStructBodyFacts::new(),
         };
         visitor.visit_body(body);
@@ -13712,6 +13737,15 @@ fn hir_non_raw_field_projection_roots_in_expr<'tcx>(
 
     impl<'tcx> Visitor<'tcx> for FieldProjectionVisitor<'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) -> Self::Result {
+            // A pointer offset borrows its base. A field copied into the
+            // integer argument is only needed while computing the offset.
+            if let hir::ExprKind::MethodCall(_, base, [index], _) = expr.kind
+                && self.typeck.expr_ty(expr).is_raw_ptr()
+                && self.typeck.expr_ty(base).is_raw_ptr()
+                && self.typeck.expr_ty_adjusted(index).is_integral()
+            {
+                return self.visit_expr(base);
+            }
             if let hir::ExprKind::Field(base, _) = expr.kind
                 && !self.typeck.expr_ty_adjusted(expr).is_raw_ptr()
             {
@@ -22439,7 +22473,6 @@ pub unsafe fn drive(mut ctx: *mut Ctx) {
 "#;
 
         ::utils::compilation::run_compiler_on_str(code, |tcx| {
-            let facts = collect_local_struct_downgrade_facts(tcx);
             let consume_did = find_fn_did(tcx, "consume");
             let drive_did = find_fn_did(tcx, "drive");
             let ctx_hir_id = find_param_hir_id(tcx, "drive", "ctx");
@@ -22469,6 +22502,7 @@ pub unsafe fn drive(mut ctx: *mut Ctx) {
             let mut ptr_kinds = FxHashMap::default();
             ptr_kinds.insert(ctx_hir_id, PtrKind::OptRef(true));
 
+            let facts = collect_local_struct_downgrade_facts(tcx, &sig_decs);
             let (changed, bindings) = downgrade_conflicting_local_struct_call_bindings(
                 tcx,
                 &facts,
