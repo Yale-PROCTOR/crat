@@ -111,6 +111,107 @@ impl<'tcx> Visitor<'tcx> for Calls<'tcx> {
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // Returning a candidate from an indexed search would borrow the whole
+    // array across loop iterations. End the probe borrow at the predicate,
+    // then borrow the matched element directly from the original parameter.
+    pub(super) fn shorten_indexed_borrow(
+        &self,
+        body: &mut Block,
+        span: rustc_span::Span,
+        following: Option<&Stmt>,
+    ) -> Option<()> {
+        let [load, test, ..] = &mut body.stmts[..] else { return None };
+        let StmtKind::Semi(assign) = &load.kind else { return None };
+        let ExprKind::Assign(_, probe, _) = &assign.kind else { return None };
+        let StmtKind::Expr(branch) = &mut test.kind else { return None };
+        let ExprKind::If(_, then, None) = &mut branch.kind else { return None };
+        let [ret] = &mut then.stmts[..] else { return None };
+        let (StmtKind::Semi(ret) | StmtKind::Expr(ret)) = &mut ret.kind else { return None };
+        let ExprKind::Ret(Some(value)) = &mut ret.kind else { return None };
+
+        let tcx = self.tcx;
+        let assignment = self.ast_to_hir.get_expr(assign.id, tcx)?;
+        let hir::ExprKind::Assign(lhs, rhs, _) = assignment.kind else { return None };
+        let candidate = hir_unwrapped_local_id(lhs)?;
+        let did = candidate.owner.def_id;
+        if self.effective_ptr_kind(candidate)? != PtrKind::OptRef(true)
+            || self.sig_decs.data.get(&did)?.output_dec? != PtrKind::OptRef(true)
+        {
+            return None;
+        }
+        let hir::ExprKind::Ret(Some(result)) = self.ast_to_hir.get_expr(ret.id, tcx)?.kind else {
+            return None;
+        };
+        if hir_unwrapped_local_id(result)? != candidate {
+            return None;
+        }
+        let target = hir_unwrap_addr_of_deref(hir_unwrap_casts(rhs));
+        let hir::ExprKind::MethodCall(method, array, [offset], _) = target.kind else {
+            return None;
+        };
+        let typeck = tcx.typeck(did);
+        if !matches!(method.ident.as_str(), "offset" | "add")
+            || typeck.expr_ty(target) != typeck.expr_ty(lhs)
+            || typeck.expr_ty(target) != typeck.expr_ty(result)
+        {
+            return None;
+        }
+        let (owner, field) = hir_array_field_ptr_alias(typeck, array)?;
+        param_index_for_binding(tcx, owner)?;
+        let unwrap = match self.effective_ptr_kind(owner)? {
+            PtrKind::OptRef(true) => ".unwrap()",
+            PtrKind::Ref(true) => "",
+            _ => return None,
+        };
+        let index = hir_unwrapped_local_id(offset)?;
+        if !typeck.node_type(index).is_integral() {
+            return None;
+        }
+        let offset = hir_expr_verbatim_snippet(tcx, offset)?;
+        let hir::ExprKind::If(guard, _, _) = self.ast_to_hir.get_expr(branch.id, tcx)?.kind else {
+            return None;
+        };
+        // Replaying the lookup must use the same owner and index. The probe
+        // is local to the iteration and cannot supply a value on fallthrough.
+        let guard_ids = hir_local_ids_in_expr(guard);
+        if guard_ids.contains(&owner) || guard_ids.contains(&index) {
+            return None;
+        }
+        let mut live_out = false;
+        for path in path_uses(tcx, Res::Local(candidate)) {
+            let usage = tcx.hir_span(path);
+            if usage.lo() >= span.hi() {
+                live_out = true;
+            } else if span.contains(usage)
+                && path != lhs.hir_id
+                && path != result.hir_id
+                && !(guard.span.contains(usage) && self.borrow_only_use(path))
+            {
+                return None;
+            }
+        }
+        if live_out {
+            let StmtKind::Semi(next) = &following?.kind else { return None };
+            let hir::ExprKind::Assign(dst, src, _) = self.ast_to_hir.get_expr(next.id, tcx)?.kind
+            else {
+                return None;
+            };
+            if hir_unwrapped_local_id(dst)? != candidate
+                || hir_local_ids_in_expr(src).contains(&candidate)
+            {
+                return None;
+            }
+        }
+
+        let name = tcx.hir_name(candidate);
+        *load = utils::stmt!("let mut {name} = {};", pprust::expr_to_string(probe));
+        **value = utils::expr!(
+            "{}{unwrap}.{field}.get_mut(({offset}) as usize)",
+            tcx.hir_name(owner)
+        );
+        Some(())
+    }
+
     fn mutable_array_owner(&self, owner: HirId) -> bool {
         match self.tcx.typeck(owner.owner).node_type(owner).kind() {
             ty::Ref(_, _, m) | ty::RawPtr(_, m) => {

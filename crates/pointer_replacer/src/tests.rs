@@ -1159,6 +1159,82 @@ fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
 }
 
 #[test]
+fn mutable_indexed_search_reborrows_only_the_match_before_a_fallback() {
+    run_test(
+        r#"
+#![feature(derive_clone_copy)]
+#[derive(Clone, Copy)]
+pub struct Entry { pub code: i32, pub link: *mut Entry }
+#[derive(Clone, Copy)]
+pub struct Group { pub fixed: [Entry; 4], pub head: *mut Entry }
+unsafe fn duplicate(s: *mut Group) -> Group { *s }
+unsafe fn lookup(group: *mut Group, key: i32) -> *mut Entry {
+    let mut result = 0 as *mut Entry;
+    let mut i: i32 = 256;
+    while i < 260 {
+        result = &mut *(*group).fixed.as_mut_ptr().offset(i as u8 as isize) as *mut Entry;
+        if (*result).code == key { return result; }
+        i += 1;
+    }
+    result = (*group).head;
+    while !result.is_null() {
+        if (*result).code == key { return result; }
+        result = (*result).link;
+    }
+    return 0 as *mut Entry;
+}
+unsafe fn caller(group: *mut Group) {
+    let result = lookup(group, 1);
+    if !result.is_null() { (*result).code = 2; }
+}
+"#,
+        &[
+            ".fixed.get_mut((i as u8 as isize) as usize)",
+            "-> Option<&'a mut crate::Entry>",
+        ],
+        &[".fixed.as_mut_ptr()"],
+    );
+}
+
+#[test]
+fn nullable_record_forwarding_preserves_null_and_nonnull_empty_addresses() {
+    run_test(
+        r#"
+pub struct Cell { pub code: i32 }
+pub union Store { pub data: *mut Cell, pub index: usize }
+unsafe fn load(s: *mut Store, i: isize) -> i32 {
+    if (*s).data.is_null() { return -1; }
+    (*(*s).data.offset(i)).code += 1;
+    (*(*s).data.offset(i)).code
+}
+unsafe fn relay(s: *mut Store, other: *mut Cell) { forward(s, other); }
+unsafe fn forward(s: *mut Store, item: *mut Cell) { save(s, item); }
+unsafe fn save(s: *mut Store, value: *mut Cell) { (*s).data = value; }
+unsafe fn run(s: *mut Store) -> i32 {
+    relay(s, 0 as *mut Cell);
+    load(s, 1)
+}
+unsafe fn empty(s: *mut Store) {
+    let mut buf: [Cell; 0] = [];
+    relay(s, buf.as_mut_ptr());
+}
+unsafe fn update(s: *mut Store, active: *mut Cell, i: usize) {
+    (*active.offset(i as isize)).code = 3;
+    save(s, active);
+}
+"#,
+        &[
+            "relay((s), std::ptr::null_mut())",
+            "relay((s), (buf).as_mut_ptr())",
+            ".data = value;",
+            "item: *mut crate::Cell",
+            "active: &mut [crate::Cell]",
+        ],
+        &["(item).as_mut_ptr()", "(other).as_mut_ptr()"],
+    );
+}
+
+#[test]
 fn array_layout_copies_preserve_borrowed_owner() {
     run_test(
         r#"

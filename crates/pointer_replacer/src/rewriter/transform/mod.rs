@@ -751,6 +751,18 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         new_stmts
     }
 
+    fn visit_block(&mut self, block: &mut Block) {
+        mut_visit::walk_block(self, block);
+        for index in 0..block.stmts.len() {
+            let (current, following) = block.stmts.split_at_mut(index + 1);
+            if let StmtKind::Expr(expr) | StmtKind::Semi(expr) = &mut current[index].kind
+                && let ExprKind::While(_, body, _) = &mut expr.kind
+            {
+                self.shorten_indexed_borrow(body, expr.span, following.first());
+            }
+        }
+    }
+
     fn visit_local(&mut self, local: &mut Local) {
         if self.literal_string_table(local).is_some() {
             return;
@@ -3029,6 +3041,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         visitor.infer_byte_buffers(rust_program, &config.c_exposed_fns);
         visitor.infer_nested_borrows(rust_program, &config.c_exposed_fns);
         visitor.infer_comparison_endpoints(rust_program, &config.c_exposed_fns);
+        visitor.preserve_forwarded_struct_pointers(rust_program, &config.c_exposed_fns);
         visitor.record_field_decisions();
         visitor
     }
@@ -4995,6 +5008,79 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             path = expr.hir_id;
         }
         path
+    }
+
+    // Fatness can propagate through an unpromoted field or callee. Passing such
+    // a pointer through a slice loses null on the way back to raw and invents
+    // an extent. Keep its address when the wrapper needs no array operations.
+    fn preserve_forwarded_struct_pointers(
+        &mut self,
+        program: &RustProgram<'tcx>,
+        exposed: &FxHashSet<String>,
+    ) {
+        let tcx = self.tcx;
+        let mut candidates = Vec::new();
+        for &did in &program.functions {
+            let Some(sig) = self.sig_decs.data.get(&did) else { continue };
+            if sig.signature_locked || is_c_exposed_fn(tcx, did, exposed) {
+                continue;
+            }
+            for (index, param) in tcx.hir_body_owned_by(did).params.iter().enumerate() {
+                if let hir::PatKind::Binding(_, id, _, _) = param.pat.kind
+                    && matches!(self.effective_ptr_kind(id), Some(PtrKind::Slice(_)))
+                    && sig.input_lifetimes.get(index).is_none_or(Option::is_none)
+                    && let ty = tcx.typeck(did).node_type(id)
+                    && let ty::RawPtr(_, m) = ty.kind()
+                    && raw_pointer_pointee_is_local_struct(tcx, ty)
+                {
+                    candidates.push((id, PtrKind::Raw(m.is_mut())));
+                }
+            }
+        }
+
+        // A newly raw parameter can expose the same round trip in its callers.
+        loop {
+            let prev = candidates.len();
+            candidates.retain(|&(id, kind)| {
+                let Some(reason) = self.forwarded_raw_use(id) else { return true };
+                if force_signature_input_raw_for_binding(tcx, &mut self.sig_decs, id) {
+                    self.set_ownership_binding(id, kind, reason);
+                }
+                false
+            });
+            if prev == candidates.len() {
+                break;
+            }
+        }
+    }
+
+    fn forwarded_raw_use(&self, id: HirId) -> Option<DecisionReason> {
+        let mut reason = None;
+        for path in path_uses(self.tcx, Res::Local(id)) {
+            let path = self.skip_identity_casts(path);
+            let parent = parent_expr(self.tcx, path)?;
+            match parent.kind {
+                hir::ExprKind::Assign(lhs, rhs, _)
+                    if rhs.hir_id == path
+                        && matches!(lhs.kind, hir::ExprKind::Field(..))
+                        && self.promoted_field_slot_for_hir_field(lhs).is_none() =>
+                {
+                    reason = Some(DecisionReason::RawStoragePointer);
+                }
+                hir::ExprKind::Call(_, args) => {
+                    let callee = hir_called_local_fn(self.tcx, parent)?;
+                    let sig = self.sig_decs.data.get(&callee)?;
+                    let index = args.iter().position(|arg| arg.hir_id == path)?;
+                    match sig.input_decs.get(index)? {
+                        Some(PtrKind::Raw(_)) => reason = Some(DecisionReason::RawLocalCallArg),
+                        Some(PtrKind::Ref(_) | PtrKind::OptRef(_)) => {}
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        reason
     }
 
     fn borrow_only_use(&self, path: HirId) -> bool {
