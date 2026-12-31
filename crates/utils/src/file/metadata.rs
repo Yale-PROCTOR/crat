@@ -37,10 +37,9 @@ impl Metadata<'_, '_> {
         let rustc_ast::ExprKind::AddrOf(_, _, path) = &dst.kind else { return None };
         let dst = self.ast_to_hir.get_expr(dst.id, tcx)?;
         let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
-        let sites;
-        let uses = if let Some(binding) = local_id(record) {
+        let mut uses = if let Some(binding) = local_id(record) {
             let hir::Node::LetStmt(_) = tcx.parent_hir_node(binding) else { return None };
-            self.uses.locals.get(&binding)?
+            self.uses.locals.get(&binding)?.clone()
         } else {
             let hir::ExprKind::Path(hir::QPath::Resolved(_, p)) = record.kind else { return None };
             let Res::Def(DefKind::Static { .. }, def) = p.res else { return None };
@@ -51,13 +50,16 @@ impl Metadata<'_, '_> {
             {
                 return None;
             }
-            sites = crate::ir::path_uses(tcx, p.res);
-            &sites
+            crate::ir::path_uses(tcx, p.res)
         };
         let mut fields = BTreeSet::new();
         let mut copied = false;
         let mut borrows = Vec::new();
-        for &id in uses {
+        let mut visited = FxHashSet::default();
+        while let Some(id) = uses.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
             let parent = match tcx.parent_hir_node(id) {
                 hir::Node::ExprField(_) => {
                     copied = true;
@@ -67,8 +69,14 @@ impl Metadata<'_, '_> {
                 _ => return None,
             };
             match parent.kind {
-                hir::ExprKind::AddrOf(_, Mutability::Mut, _) => check_metadata_output(tcx, parent)?,
-                hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) => {
+                hir::ExprKind::AddrOf(_, Mutability::Mut, _)
+                    if check_metadata_output(tcx, parent).is_some() => {}
+                hir::ExprKind::Assign(lhs, rhs, _) if rhs.hir_id == id => {
+                    for binding in output_targets(tcx, lhs)? {
+                        uses.extend(self.uses.locals.get(&binding)?);
+                    }
+                }
+                hir::ExprKind::AddrOf(hir::BorrowKind::Ref, _, _) => {
                     borrows.push(parent.hir_id);
                 }
                 _ => {
@@ -76,7 +84,6 @@ impl Metadata<'_, '_> {
                 }
             }
         }
-        let mut visited = FxHashSet::default();
         while let Some(id) = borrows.pop() {
             let use_site = parent_expr(tcx, id)?;
             match use_site.kind {
@@ -84,8 +91,12 @@ impl Metadata<'_, '_> {
                     fields.insert(metadata_field(use_site)?);
                 }
                 hir::ExprKind::Unary(hir::UnOp::Deref, _) => borrows.push(use_site.hir_id),
+                hir::ExprKind::Assign(lhs, _, _) if lhs.hir_id == id => {}
                 hir::ExprKind::MethodCall(method, recv, [], _)
-                    if method.ident.as_str() == "unwrap" =>
+                    if matches!(
+                        method.ident.as_str(),
+                        "unwrap" | "as_deref" | "as_deref_mut"
+                    ) =>
                 {
                     let ty = tcx.typeck(id.owner).expr_ty(recv);
                     if !matches!(ty.kind(), TyKind::Adt(def, _) if tcx.is_lang_item(def.did(), hir::LangItem::Option))
@@ -177,6 +188,69 @@ impl Metadata<'_, '_> {
             Some(expr!("{source}.map_or(-1, |___metadata| {{ {stores} 0 }})"))
         }
     }
+}
+
+// A helper may overwrite a caller's record. Recover the destination at
+// every call, so a projection or escape there is checked like a direct use.
+fn output_targets(tcx: TyCtxt<'_>, lhs: &hir::Expr<'_>) -> Option<Vec<HirId>> {
+    let hir::ExprKind::Unary(hir::UnOp::Deref, mut output) = lhs.kind else { return None };
+    if !tcx.typeck(lhs.hir_id.owner).expr_ty(output).is_ref() {
+        return None;
+    }
+    while let hir::ExprKind::MethodCall(method, recv, [], _) = output.kind {
+        let ty = tcx.typeck(lhs.hir_id.owner).expr_ty(recv);
+        if !matches!(method.ident.as_str(), "as_deref_mut" | "unwrap")
+            || !matches!(ty.kind(), TyKind::Adt(def, _) if tcx.is_lang_item(def.did(), hir::LangItem::Option))
+        {
+            return None;
+        }
+        output = recv;
+    }
+    let param = local_id(output)?;
+    let owner = param.owner.def_id;
+    if tcx.def_kind(owner) != DefKind::Fn
+        || tcx.visibility(owner).is_public()
+        || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
+    {
+        return None;
+    }
+    let index = tcx
+        .hir_body_owned_by(owner)
+        .params
+        .iter()
+        .position(|p| p.pat.hir_id == param)?;
+    let paths = crate::ir::path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id()));
+    if paths.is_empty() {
+        return None;
+    }
+    paths
+        .into_iter()
+        .map(|id| {
+            let hir::ExprKind::Call(callee, args) = parent_expr(tcx, id)?.kind else { return None };
+            if callee.hir_id != id {
+                return None;
+            }
+            let mut arg = args.get(index)?;
+            if let hir::ExprKind::MethodCall(method, recv, [], _) = arg.kind
+                && method.ident.as_str() == "unwrap"
+            {
+                arg = recv;
+            }
+            if let hir::ExprKind::Call(ctor, [value]) = arg.kind
+                && let TyKind::FnDef(def, _) = tcx.typeck(id.owner).expr_ty(ctor).kind()
+                && matches!(tcx.def_kind(*def), DefKind::Ctor(..))
+                && tcx.is_lang_item(tcx.parent(*def), hir::LangItem::OptionSome)
+            {
+                arg = value;
+            }
+            let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, place) = arg.kind
+            else {
+                return None;
+            };
+            let binding = local_id(place)?;
+            matches!(tcx.parent_hir_node(binding), hir::Node::LetStmt(_)).then_some(binding)
+        })
+        .collect()
 }
 
 fn check_metadata_output<'tcx>(tcx: TyCtxt<'tcx>, mut arg: &'tcx hir::Expr<'tcx>) -> Option<()> {

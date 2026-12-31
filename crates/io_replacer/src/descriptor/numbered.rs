@@ -4,7 +4,7 @@
 //! each integer another owner. Use ordinary File slots whenever possible.
 
 use rustc_hir::{ExprKind as E, intravisit};
-use utils::hir::called_function;
+use utils::hir::{called_function, foreign_c_symbol};
 
 use super::*;
 
@@ -123,7 +123,12 @@ impl<'tcx> intravisit::Visitor<'tcx> for Flow<'tcx> {
 // No new file descriptors are created when copying IDs. In particular a
 // rotation under a low fd limit must make progress after a single close.
 // All users of these process descriptors run on the same thread.
-pub(super) fn owners(buffered: bool) -> Item {
+pub(super) fn owners(buffered: bool, polls_registered: bool) -> Item {
+    let poll = if polls_registered {
+        poll::registry(buffered)
+    } else {
+        String::new()
+    };
     let (writers, missing) = if buffered {
         (
             WRITERS,
@@ -172,6 +177,7 @@ pub(super) fn owners(buffered: bool) -> Item {
             }}.map_or(-1, |_| 0)
         }}
         {writers}
+        {poll}
     }}"#
     )
 }
@@ -226,11 +232,21 @@ impl TransformVisitor<'_> {
     pub(super) fn collect_numbers(&mut self, calls: &Calls<'_>) {
         let tcx = self.tcx;
         let mut opens = Vec::new();
+        let mut notifications = Vec::new();
         for (&id, &args) in &calls.args {
             if self.replacements.contains_key(&id) {
                 continue;
             }
             let call = tcx.hir_expect_expr(id);
+            if args.is_empty()
+                && called_function(call)
+                    .and_then(|id| foreign_c_symbol(tcx, id))
+                    .is_some_and(|name| name.as_str() == "inotify_init")
+                && tcx.typeck(id.owner).expr_ty(call) == tcx.types.i32
+            {
+                notifications.push(id);
+                continue;
+            }
             if let Some(kind) = open::classify(tcx, call) {
                 if kind == open::Open::Direct {
                     // Only adopt a directly returned open here. In particular
@@ -250,7 +266,7 @@ impl TransformVisitor<'_> {
                 opens.push((id, kind, args));
             }
         }
-        if opens.is_empty() {
+        if opens.is_empty() && notifications.is_empty() {
             return;
         }
         let mut flow = Flow {
@@ -282,6 +298,17 @@ impl TransformVisitor<'_> {
 
         let original_flags = (self.nix_fs, self.bytemuck, self.rustix_features.clone());
         let mut sources = FxHashMap::default();
+        for id in notifications {
+            self.rustix_features.insert("fs");
+            sources.insert(
+                id,
+                expr!(
+                    "::rustix::fs::inotify::init(::rustix::fs::inotify::CreateFlags::empty())
+                .map_or_else(|e| {{ ::nix::errno::Errno::set_raw(e.raw_os_error()); -1 }},
+                    |fd| crate::__crat_files::store(fd.into()))"
+                ),
+            );
+        }
         for (id, kind, args) in opens {
             let flags = (self.nix_fs, self.bytemuck, self.rustix_features.clone());
             if let Some(file) = self.open_file(kind, args) {
@@ -303,34 +330,33 @@ impl TransformVisitor<'_> {
             }
             let call = tcx.hir_expect_expr(id);
             let Some(name) = foreign_name(tcx, call) else { continue };
-            match (name.as_str(), args) {
-                ("pipe" | "pipe2", [_, ..]) => {
-                    let E::Call(_, [dst, ..]) = call.kind else { continue };
-                    let E::MethodCall(method, array, [], _) = dst.kind else { continue };
-                    if method.ident.as_str() != "as_mut_ptr" {
-                        continue;
-                    }
-                    let Some(slot) = local_id(array) else { continue };
-                    if !flow
-                        .reachable(std::iter::once(slot))
-                        .iter()
-                        .any(|x| ids.contains(x))
-                    {
-                        continue;
-                    }
-                    let pair = tcx.hir_name(slot);
-                    let op = match args {
-                        [_] => "pipe()".to_string(),
-                        [_, flags] => format!(
-                            "pipe2(::nix::fcntl::OFlag::from_bits_retain({}))",
-                            pprust::expr_to_string(flags)
-                        ),
-                        _ => continue,
-                    };
-                    sources.insert(
-                        id,
-                        expr!(
-                            "match ::nix::unistd::{op} {{
+            if matches!(name.as_str(), "pipe" | "pipe2") {
+                let E::Call(_, [dst, ..]) = call.kind else { continue };
+                let E::MethodCall(method, array, [], _) = dst.kind else { continue };
+                if method.ident.as_str() != "as_mut_ptr" {
+                    continue;
+                }
+                let Some(slot) = local_id(array) else { continue };
+                if !flow
+                    .reachable(std::iter::once(slot))
+                    .iter()
+                    .any(|x| ids.contains(x))
+                {
+                    continue;
+                }
+                let pair = tcx.hir_name(slot);
+                let op = match args {
+                    [_] => "pipe()".to_string(),
+                    [_, flags] => format!(
+                        "pipe2(::nix::fcntl::OFlag::from_bits_retain({}))",
+                        pprust::expr_to_string(flags)
+                    ),
+                    _ => continue,
+                };
+                sources.insert(
+                    id,
+                    expr!(
+                        "match ::nix::unistd::{op} {{
                         Ok((___read, ___write)) => {{
                             {pair}[0] = crate::__crat_files::store(___read.into());
                             {pair}[1] = crate::__crat_files::store(___write.into());
@@ -338,23 +364,9 @@ impl TransformVisitor<'_> {
                         }},
                         Err(_) => -1i32
                     }}"
-                        ),
-                    );
-                    roots.push(slot);
-                }
-                ("inotify_init", [])
-                    if flow
-                        .reachable(std::iter::once(id))
-                        .iter()
-                        .any(|x| ids.contains(x)) =>
-                {
-                    self.rustix_features.insert("fs");
-                    sources.insert(id, expr!("::rustix::fs::inotify::init(::rustix::fs::inotify::CreateFlags::empty())
-                        .map_or_else(|e| {{ ::nix::errno::Errno::set_raw(e.raw_os_error()); -1 }},
-                            |fd| crate::__crat_files::store(fd.into()))"));
-                    roots.push(id);
-                }
-                _ => {}
+                    ),
+                );
+                roots.push(slot);
             }
         }
 
@@ -378,7 +390,10 @@ impl TransformVisitor<'_> {
                 return;
             }
         }
-        self.numbers = ids;
+        // A descriptor embedded in a record (such as a poll entry) need
+        // not appear as the first argument of any call. Only expose known
+        // descriptors to rewrites that inspect the contents of records.
+        self.numbers = ids.difference(&unknown).copied().collect();
         self.replacements.extend(sources);
         self.nix = true;
         for &id in &calls.transfers {
@@ -411,12 +426,16 @@ impl TransformVisitor<'_> {
             "posix_fadvise" => "::nix::errno::Errno::EBADF as i32",
             _ => "-1",
         };
-        let op = pprust::expr_to_string(&op);
-        Some(expr!(
-            "crate::__crat_files::with({number}, |___fd| {op})
-            .unwrap_or_else(|| {{ ::nix::errno::Errno::EBADF.set(); {invalid} }})"
-        ))
+        Some(borrow(&number, &op, invalid))
     }
+}
+
+pub(super) fn borrow(number: &str, op: &Expr, invalid: &str) -> Expr {
+    let op = pprust::expr_to_string(op);
+    expr!(
+        "crate::__crat_files::with({number}, |___fd| {op})
+            .unwrap_or_else(|| {{ ::nix::errno::Errno::EBADF.set(); {invalid} }})"
+    )
 }
 
 #[cfg(test)]
@@ -487,6 +506,44 @@ unsafe fn use_file(name: &[i8]) -> i32 {{
                 &["__crat_files"],
             );
         }
+    }
+
+    #[test]
+    fn notification_owner_does_not_depend_on_opening_another_file() {
+        let code = r#"
+extern "C" {
+    fn inotify_init() -> i32;
+    fn close(id: i32) -> i32;
+}
+unsafe fn finish(id: i32) -> i32 { close(id) }
+unsafe fn run() -> i32 {
+    let id = inotify_init();
+    if id < 0 { return -1; }
+    finish(id)
+}
+"#;
+        let result = run_test(
+            code,
+            &[
+                "::rustix::fs::inotify::init",
+                "crate::__crat_files::close(id)",
+            ],
+            &["let id = inotify_init()"],
+        );
+        assert!(result.dependencies.rustix_features.contains(&"fs"));
+        run_test(
+            &code.replace(
+                "fn inotify_init",
+                r#"#[link_name = "custom"] fn inotify_init"#,
+            ),
+            &["let id = inotify_init()"],
+            &["__crat_files"],
+        );
+        run_test(
+            &format!("{code} unsafe fn other(input: i32) -> i32 {{ finish(input) }}"),
+            &["let id = inotify_init()", "close(id)"],
+            &["__crat_files"],
+        );
     }
 
     #[test]

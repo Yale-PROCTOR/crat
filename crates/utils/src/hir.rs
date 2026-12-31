@@ -201,14 +201,24 @@ fn failure_handler(tcx: TyCtxt<'_>, failure: &Block<'_>) -> Option<DefId> {
     let id = did.as_local()?;
     tcx.hir_maybe_body_owned_by(id)?;
     let mir = tcx.mir_drops_elaborated_and_const_checked(id);
-    (!mir.is_stolen()
-        && !mir.borrow().basic_blocks.iter().any(|b| {
-            matches!(
+    // A preceding analysis may already have consumed the unoptimized body.
+    // Avoid requesting optimization ourselves while other passes still need it.
+    let unoptimized;
+    let body = if mir.is_stolen() {
+        tcx.optimized_mir(id)
+    } else {
+        unoptimized = mir.borrow();
+        &unoptimized
+    };
+    body.basic_blocks
+        .iter()
+        .all(|b| {
+            !matches!(
                 b.terminator().kind,
                 rustc_middle::mir::TerminatorKind::Return
             )
-        }))
-    .then_some(did)
+        })
+        .then_some(did)
 }
 
 // Points-to analysis only needs fresh storage. Replacing the allocation also

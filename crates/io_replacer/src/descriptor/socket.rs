@@ -123,7 +123,7 @@ impl<'tcx> TransformVisitor<'tcx> {
             self.global_accesses.extend(edits.global_accesses);
             self.stream_params.extend(edits.stream_params);
             self.socket_returns.extend(edits.returns);
-            self.unused_socket_stores.extend(edits.unused_stores);
+            self.unused_stores.extend(edits.unused_stores);
             self.replacements.extend(edits.replacements);
             self.socket_constructors.insert(call.hir_id);
         }

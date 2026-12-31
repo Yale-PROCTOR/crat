@@ -22,6 +22,8 @@ use utils::{
 use crate::transformation::transform::Dependencies;
 
 mod control;
+mod directory;
+mod event;
 mod fields;
 mod files;
 #[cfg(test)]
@@ -29,6 +31,7 @@ mod metadata_tests;
 mod numbered;
 mod open;
 pub(crate) use open::{safer, safer_file};
+mod poll;
 pub(crate) mod redirect;
 mod resolver;
 mod socket;
@@ -37,6 +40,7 @@ mod termios;
 #[cfg(test)]
 mod tests;
 mod unix;
+mod watch;
 
 fn operation(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
     foreign_name(tcx, call)
@@ -61,6 +65,7 @@ pub(crate) fn rewrite(
         socket_addresses: FxHashMap::default(),
         file_types: FxHashMap::default(),
         numbers: FxHashSet::default(),
+        polls_registered: false,
         flush_after: registered_writers
             .then(|| crate::transformation::exit_callback(tcx))
             .flatten(),
@@ -70,7 +75,7 @@ pub(crate) fn rewrite(
         global_streams: FxHashSet::default(),
         global_accesses: FxHashMap::default(),
         stream_params: FxHashMap::default(),
-        unused_socket_stores: FxHashSet::default(),
+        unused_stores: FxHashSet::default(),
         replacements: FxHashMap::default(),
 
         nix: false,
@@ -91,11 +96,17 @@ pub(crate) fn rewrite(
     visitor.collect_files(&calls);
     visitor.collect_reopen(&calls);
     visitor.collect_numbers(&calls);
+    visitor.collect_directories(&calls);
+    visitor.collect_watch_prefixes(&calls);
+    visitor.collect_events(&calls);
     visitor.collect_termios(&calls);
 
     visitor.visit_crate(krate);
     if registered_writers || !visitor.numbers.is_empty() {
-        krate.items.push(P(numbered::owners(registered_writers)));
+        krate.items.push(P(numbered::owners(
+            registered_writers,
+            visitor.polls_registered,
+        )));
         visitor.nix = true;
     }
     if !visitor.bytemuck_derives.is_empty() {
@@ -127,6 +138,7 @@ struct TransformVisitor<'tcx> {
     socket_addresses: FxHashMap<HirId, String>,
     file_types: FxHashMap<HirId, Ty>,
     numbers: FxHashSet<HirId>,
+    polls_registered: bool,
     flush_after: Option<HirId>,
     file_records: FxHashSet<LocalDefId>,
     transfers: FxHashMap<HirId, files::Transfer>,
@@ -134,7 +146,7 @@ struct TransformVisitor<'tcx> {
     global_streams: FxHashSet<LocalDefId>,
     global_accesses: FxHashMap<HirId, socket::GlobalAccess>,
     stream_params: FxHashMap<LocalDefId, bool>,
-    unused_socket_stores: FxHashSet<HirId>,
+    unused_stores: FxHashSet<HirId>,
     replacements: FxHashMap<HirId, Expr>,
 
     nix: bool,
@@ -190,7 +202,7 @@ impl MutVisitor for TransformVisitor<'_> {
             if let StmtKind::Semi(expr) = &stmt.kind
                 && let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
             {
-                !self.unused_socket_stores.contains(hir_id)
+                !self.unused_stores.contains(hir_id)
             } else {
                 true
             }
@@ -232,6 +244,11 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             if self.socket_returns.contains(did) {
                 f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("Option<::socket2::Socket>")));
+            } else if let Some(ty) = self
+                .file_types
+                .remove(&self.tcx.local_def_id_to_hir_id(*did))
+            {
+                f.sig.decl.output = FnRetTy::Ty(P(ty));
             }
             if let Some(&owned) = self.stream_params.get(did) {
                 f.sig.decl.inputs[0].ty = P(if owned {
@@ -322,6 +339,8 @@ impl<'tcx> TransformVisitor<'tcx> {
         args: &[P<Expr>],
     ) -> Option<Expr> {
         match name {
+            "poll" => self.poll(call, args),
+            "inotify_add_watch" | "inotify_rm_watch" => self.watch(call, args),
             "isatty" | "read" | "write" | "ioctl" | "lseek" | "ftruncate" | "fstat" | "fstatfs"
             | "fcntl" | "posix_fadvise" | "copy_file_range" | "dup2" | "fchdir" => {
                 let ty = self.tcx.typeck(call.hir_id.owner).expr_ty(call);
