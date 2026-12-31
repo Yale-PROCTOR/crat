@@ -151,13 +151,19 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         utils::expr!("std::ffi::CStr::from_ptr(({s_str}) as _).count_bytes()")
     }
 
-    pub fn transform_strncpy(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
+    pub fn transform_strncpy(&mut self, s1: &ptr::P<Expr>, s2: &Expr, n: &Expr) -> Option<Expr> {
         let n_str = pprust::expr_to_string(n);
         if super::mem_utils::shared_address(s1) || self.aliased_copy(s1, s2) {
             return None;
         }
         let dst = self.byte_slice(s1, false, ByteAccess::WriteInPlace)?;
-        let src = self.c_byte_slice(s2)?;
+        let src = self.c_byte_slice(s2).or_else(|| {
+            let input = self.ast_to_hir.get_expr(s2.id, self.tcx)?;
+            if self.overlaps_mutable_input(input, std::slice::from_ref(s1)) {
+                return None;
+            }
+            self.conditional_bytes(s2, false)
+        })?;
         Some(utils::expr!(
             "{{
                 let ___n = ({n_str}) as usize;
@@ -334,6 +340,29 @@ unsafe fn run(bytes:&[i8], start:usize, p:*const i8) {
         for call in ["input(3)", "input(4)"] {
             assert_eq!(result.code.matches(call).count(), 1, "{}", result.code);
         }
+    }
+
+    #[test]
+    fn bounded_copy_borrows_only_the_selected_nonoverlapping_source() {
+        let result = run_test(
+            r#"
+extern "C" { fn strncpy(out: *mut i8, src: *const i8, n: usize) -> *mut i8; }
+static mut CACHE: [i8; 16] = [0; 16];
+unsafe fn update(alt: &[i8], owned: Option<Box<[i8]>>, buf: &mut [i8]) {
+    strncpy(CACHE.as_mut_ptr(),
+            if !alt.is_empty() { alt.as_ptr() } else { owned.as_deref().unwrap_or(&[]).as_ptr() },
+            16);
+    drop(owned);
+    strncpy(CACHE.as_mut_ptr(),
+            if !alt.is_empty() { alt.as_ptr() } else { CACHE[8..].as_ptr() }, 4);
+    strncpy(buf.as_mut_ptr(),
+            if !alt.is_empty() { alt.as_ptr() } else { buf[8..].as_ptr() }, 4);
+}
+"#,
+            &["___dst.fill(0)", "strncpy(CACHE.", "strncpy(buf."],
+            &[],
+        );
+        assert_eq!(result.code.matches("strncpy(CACHE.").count(), 1);
     }
 
     #[test]

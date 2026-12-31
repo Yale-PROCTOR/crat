@@ -7,17 +7,12 @@ use rustc_hir::{self as hir, ExprKind as E, HirId, def::Res};
 use rustc_middle::ty::{self, TyCtxt};
 use utils::{hir::unwrap_drop_temps, ir::path_uses};
 
-use super::{binding, parent};
+use super::{binding, parent, pure_arm};
 
 #[derive(Default)]
 pub(super) struct EndSlots {
     pub(super) replace: FxHashMap<HirId, Expr>,
     pub(super) publish: FxHashMap<HirId, String>,
-}
-
-fn tail<'a>(e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
-    let E::Block(b, _) = e.kind else { return None };
-    b.stmts.is_empty().then_some(b.expr?)
 }
 
 impl EndSlots {
@@ -59,11 +54,13 @@ impl EndSlots {
                     return None;
                 };
                 let E::MethodCall(method, out, [], _) = test.kind else { return None };
-                let E::AddrOf(_, hir::Mutability::Mut, local) = tail(no)?.kind else { return None };
+                let E::AddrOf(_, hir::Mutability::Mut, local) = pure_arm(no)?.kind else {
+                    return None;
+                };
                 let output = binding(out)?;
                 let scratch = binding(local)?;
                 if method.ident.as_str() != "is_null"
-                    || binding(tail(yes)?) != Some(output)
+                    || binding(pure_arm(yes)?) != Some(output)
                     || !is_param(output)
                     || typeck.node_type(output) != typeck.node_type(slot)
                     || path_uses(tcx, Res::Local(output)).len() != 2

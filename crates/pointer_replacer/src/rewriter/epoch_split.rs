@@ -24,6 +24,7 @@ mod disjoint;
 mod end_slot;
 mod in_place;
 mod partitions;
+mod saved_tables;
 
 // splits a reused raw-pointer scratch local (`let mut x = null` reassigned to
 // several distinct base pointers) into one fresh `let x_N` per epoch, so the
@@ -44,6 +45,7 @@ pub(crate) struct PointerEpochSplitPlan {
     // Dead scratch declarations and assignments.
     pub original_inits_to_remove: FxHashSet<HirId>,
     stored_views: FxHashSet<HirId>,
+    saved_tables: saved_tables::Tables,
     end_slots: end_slot::EndSlots,
     in_place_params: FxHashMap<LocalDefId, usize>,
     in_place_args: FxHashMap<HirId, usize>,
@@ -54,6 +56,11 @@ pub(crate) struct PointerEpochSplitPlan {
 pub(crate) struct EpochLetIntro {
     pub new_name: Symbol,
     pub ty_string: String,
+}
+
+pub(super) fn pure_arm<'a>(e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
+    let hir::ExprKind::Block(b, _) = e.kind else { return None };
+    b.stmts.is_empty().then_some(b.expr?)
 }
 
 fn binding(e: &hir::Expr<'_>) -> Option<HirId> {
@@ -96,6 +103,25 @@ pub(super) fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
         .closure_min_captures
         .items()
         .any(|(_, captures)| captures.contains_key(&id))
+}
+
+// Recomputing a selector is valid only when its input is unchanged.
+pub(super) fn unchanged(tcx: TyCtxt<'_>, binding: HirId) -> bool {
+    use hir::{ExprKind as E, Mutability};
+    use rustc_middle::ty;
+    !captured(tcx, binding)
+        && path_uses(tcx, Res::Local(binding)).into_iter().all(|id| {
+            let path = tcx.hir_expect_expr(id);
+            !utils::hir::is_lhs(path, tcx)
+                && !matches!(
+                    parent(tcx, id).map(|e| e.kind),
+                    Some(E::AddrOf(_, Mutability::Mut, _))
+                )
+                && !matches!(
+                    tcx.typeck(binding.owner).expr_ty_adjusted(path).kind(),
+                    ty::Ref(_, _, Mutability::Mut)
+                )
+        })
 }
 
 // ── candidate collection ──────────────────────────────────────────────────────
@@ -622,8 +648,13 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
         self.plan
             .partitions
             .collect(self.tcx, block, &mut self.plan.original_inits_to_remove);
+        for stmt in block.stmts {
+            if let hir::StmtKind::Let(local) = stmt.kind {
+                saved_tables::collect(self.tcx, block, local, self.plan);
+            }
+        }
         for pair in block.stmts.windows(2) {
-            if let Some(id) = stored_view(self.tcx, pair) {
+            if let Some(id) = stored_view(self.tcx, pair, &self.plan.saved_tables) {
                 self.plan.stored_views.insert(id);
             }
         }
@@ -640,13 +671,21 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
 // replacement buffer. Store the checked allocation directly into the field
 // and then refresh the view. Restrict both accesses to the same unchanged
 // receiver, so reading it twice cannot repeat a side effect.
-fn stored_view<'tcx>(tcx: TyCtxt<'tcx>, pair: &[hir::Stmt<'tcx>]) -> Option<HirId> {
+fn stored_view<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    pair: &[hir::Stmt<'tcx>],
+    tables: &saved_tables::Tables,
+) -> Option<HirId> {
     use hir::ExprKind as E;
-    fn field(e: &hir::Expr<'_>) -> Option<(HirId, Symbol)> {
-        let E::Field(base, name) = e.kind else { return None };
+    let place = |e: &hir::Expr<'_>| {
+        let (base, field) = match e.kind {
+            E::Field(base, name) => (base, Some(name.name)),
+            _ => (e, None),
+        };
         let E::Unary(hir::UnOp::Deref, ptr) = base.kind else { return None };
-        Some((binding(ptr)?, name.name))
-    }
+        let owner = binding(ptr).or_else(|| tables.selected_element(ptr))?;
+        Some((owner, field))
+    };
     let (hir::StmtKind::Semi(first), hir::StmtKind::Semi(second)) = (pair[0].kind, pair[1].kind)
     else {
         return None;
@@ -654,15 +693,15 @@ fn stored_view<'tcx>(tcx: TyCtxt<'tcx>, pair: &[hir::Stmt<'tcx>]) -> Option<HirI
     let E::Assign(lhs, call, _) = first.kind else { return None };
     let E::Assign(dst, src, _) = second.kind else { return None };
     let view = binding(lhs)?;
-    let (owner, name) = field(dst)?;
+    let target @ (owner, _) = place(dst)?;
     let hir::Node::LetStmt(local) = tcx.parent_hir_node(view) else { return None };
     let read = local.init?;
     if binding(src)? != view
         || !match read.kind {
-            E::If(_, l, Some(r)) => [l, r].iter().any(|arm| {
-                matches!(arm.kind, E::Block(b, _) if b.expr.and_then(field) == Some((owner, name)))
-            }),
-            _ => field(read) == Some((owner, name)),
+            E::If(_, l, Some(r)) => [l, r]
+                .iter()
+                .any(|arm| pure_arm(arm).and_then(place) == Some(target)),
+            _ => place(read) == Some(target),
         }
         || super::growth::checked_allocation(tcx, call).is_none()
         || captured(tcx, owner)
@@ -670,10 +709,10 @@ fn stored_view<'tcx>(tcx: TyCtxt<'tcx>, pair: &[hir::Stmt<'tcx>]) -> Option<HirI
             .into_iter()
             .filter(|&id| (read.span.lo()..second.span.hi()).contains(&tcx.hir_span(id).lo()))
             .all(|id| {
-                matches!(
-                    parent(tcx, id).map(|e| e.kind),
-                    Some(E::Unary(hir::UnOp::Deref, _))
-                )
+                parent(tcx, id).is_some_and(|e| {
+                    matches!(e.kind, E::Unary(hir::UnOp::Deref, _))
+                        || tables.selected_element(e) == Some(owner)
+                })
             })
     {
         return None;
@@ -804,7 +843,7 @@ fn finalize<'tcx>(
 }
 
 // all local + param names in this body, used as the freshness set.
-fn existing_names<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>) -> FxHashSet<String> {
+pub(super) fn existing_names<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'tcx>) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
     let mut v = NameCollector {
         tcx,
@@ -890,6 +929,7 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
                 .exprs
                 .remove(id)
                 .or_else(|| self.plan.end_slots.replace.remove(id))
+                .or_else(|| self.plan.saved_tables.replace.remove(id))
         }) {
             *expr = replacement;
             return;
@@ -934,6 +974,17 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
                     // view = new(n); field = view;  ->  field = new(n); view = field;
                     std::mem::swap(view, dst);
                     *src = view.clone();
+                }
+            }
+        }
+
+        if !self.plan.saved_tables.before.is_empty() {
+            for i in (0..b.stmts.len()).rev() {
+                if let StmtKind::Let(local) = &b.stmts[i].kind
+                    && let Some(decl) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
+                    && let Some(stmt) = self.plan.saved_tables.before.remove(&decl.hir_id)
+                {
+                    b.stmts.insert(i, stmt);
                 }
             }
         }

@@ -55,6 +55,7 @@ mod endpoints;
 pub(super) mod fresh_buffers;
 mod nested_borrows;
 mod output_arrays;
+mod record_defaults;
 mod recursive_links;
 mod resized_arrays;
 mod self_returns;
@@ -218,7 +219,11 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         }) {
             return functions;
         }
-        mut_visit::walk_flat_map_item(self, item)
+        let mut items = mut_visit::walk_flat_map_item(self, item);
+        for item in &mut items {
+            self.finish_split_getters(item);
+        }
+        items
     }
 
     fn flat_map_assoc_item(
@@ -734,6 +739,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn flat_map_stmt(&mut self, s: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let Some(result) = self.result_statement(&s) {
+            return result.into_iter().collect();
+        }
         if let Some(prefix) = self.string_prefix(&s) {
             return smallvec![prefix];
         }
@@ -847,7 +855,9 @@ impl MutVisitor for TransformVisitor<'_, '_> {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
         {
-            if self.rewrite_record_local(id, local) {
+            if self.rewrite_record_local(id, local)
+                || self.copy_record_default(id, stmt, local).is_some()
+            {
                 return;
             }
             if let Some(init) = stmt.init
@@ -12643,6 +12653,7 @@ struct LocalStructLetFact {
     init_local_counts: FxHashMap<HirId, usize>,
     init_field_projection_counts: FxHashMap<(HirId, Symbol), usize>,
     init_array_field_ptr_alias: Option<(HirId, Symbol)>,
+    init_addressed_field: Option<(HirId, Symbol)>,
     init_non_raw_field_projection_roots: FxHashSet<HirId>,
 }
 
@@ -12821,6 +12832,12 @@ fn collect_local_struct_downgrade_facts<'tcx>(
                 init_local_counts: hir_local_id_counts_in_expr(init),
                 init_field_projection_counts: hir_field_projection_counts_in_expr(init),
                 init_array_field_ptr_alias: hir_array_field_ptr_alias(self.typeck, init),
+                init_addressed_field: match hir_unwrap_casts(init).kind {
+                    hir::ExprKind::AddrOf(_, Mutability::Mut, field) => {
+                        hir_top_level_field_projection_use(field)
+                    }
+                    _ => None,
+                },
                 init_non_raw_field_projection_roots: hir_non_raw_field_projection_roots_in_expr(
                     self.typeck,
                     init,
@@ -13115,11 +13132,12 @@ fn downgrade_long_lived_local_struct_field_borrow_bindings<'tcx>(
                 if body.body_local_counts.get(root).copied().unwrap_or(0) <= *init_count {
                     continue;
                 }
-                if long_lived_borrow_uses_only_disjoint_array_fields(
+                if long_lived_borrow_uses_only_disjoint_fields(
                     body,
                     let_fact,
                     *root,
                     *init_count,
+                    ptr_kinds.get(root) == Some(&PtrKind::Ref(true)),
                 ) {
                     continue;
                 }
@@ -13134,13 +13152,19 @@ fn downgrade_long_lived_local_struct_field_borrow_bindings<'tcx>(
     (changed, bindings)
 }
 
-fn long_lived_borrow_uses_only_disjoint_array_fields(
+fn long_lived_borrow_uses_only_disjoint_fields(
     body: &LocalStructBodyFacts,
     let_fact: &LocalStructLetFact,
     root: HirId,
     init_count: usize,
+    direct_receiver: bool,
 ) -> bool {
-    let Some((alias_root, alias_field)) = let_fact.init_array_field_ptr_alias else {
+    // A direct borrow of a struct field can coexist with uses of its
+    // siblings. Reborrowing an Option would borrow the entire receiver.
+    let alias = let_fact
+        .init_array_field_ptr_alias
+        .or_else(|| let_fact.init_addressed_field.filter(|_| direct_receiver));
+    let Some((alias_root, alias_field)) = alias else {
         return false;
     };
     if alias_root != root {
@@ -16149,7 +16173,16 @@ fn collect_local_raw_free_summaries(
                     let Some(param_index) = self.current_raw_params.get(&hir_id).copied() else {
                         continue;
                     };
-                    if Some(hir_id) == free_arg {
+                    // A successful native resize consumes the old allocation too.
+                    // Keep that input raw for callers which cannot recover a box.
+                    if Some(hir_id) == free_arg
+                        || (arg_index == 0
+                            && utils::hir::called_function(expr)
+                                .and_then(|id| utils::hir::foreign_c_symbol(self.tcx, id))
+                                .is_some_and(|name| {
+                                    matches!(name.as_str(), "realloc" | "reallocarray")
+                                }))
+                    {
                         self.mark_free(param_index);
                         continue;
                     }

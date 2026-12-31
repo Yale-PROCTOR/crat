@@ -2,6 +2,7 @@
 //! An allocation can move from a constructor local into a field before growth.
 
 use super::{super::growth, *};
+mod argument;
 mod borrowed_strings;
 mod element_strings;
 mod record_rows;
@@ -228,7 +229,10 @@ impl<'tcx> Visitor<'tcx> for Collector<'tcx> {
             hir::ExprKind::Call(_, [arg]) if hir_call_matches_foreign_name(tcx, expr, "free") => {
                 let field = hir_unwrap_casts(arg);
                 if let Some(place) = place(tcx, field)
-                    && let Some(receiver) = hir_projection_root_local_id(field)
+                    && let Some(receiver) = hir_projection_root_local_id(field).or_else(|| {
+                        let hir::ExprKind::Field(row, _) = field.kind else { return None };
+                        hir_projection_root_local_id(element_strings::element_array(row)?)
+                    })
                 {
                     self.arrays
                         .entry(place)
@@ -283,6 +287,8 @@ pub(super) struct ResizedArrays {
     copied_strings: FxHashSet<HirId>,
     pub(super) record_reads: FxHashMap<HirId, HirId>,
     delayed_views: FxHashSet<HirId>,
+    result_statements: FxHashMap<HirId, result_buffers::ResultStatement>,
+    split_getters: Vec<result_buffers::SplitGetter>,
     pub(super) refreshed_results: FxHashMap<HirId, Expr>,
     pub(super) record_moves: FxHashSet<HirId>,
     pub(super) copied_records: FxHashSet<LocalDefId>,
@@ -504,7 +510,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 }
             }
             if let Place::Field(slot) = owner
-                && array.resizes.is_empty()
                 && self
                     .analysis
                     .struct_copy_result
@@ -515,10 +520,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     .get(&slot.struct_did)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                if (derefs.is_empty() && growth.is_empty())
-                    || !derefs
-                        .iter()
-                        .all(|&id| self.overwrites_layout_field(id, slot))
+                if derefs.is_empty() {
+                    if (growth.is_empty() && array.resizes.is_empty())
+                        || !self.moves_record_values(slot.struct_did, None)
+                    {
+                        continue;
+                    }
+                } else if !derefs
+                    .iter()
+                    .all(|&id| self.overwrites_layout_field(id, slot))
                 {
                     continue;
                 }
@@ -561,11 +571,20 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     continue;
                 }
                 let Place::Field(slot) = owner else { continue 'owner };
+                if let Some(view) = self.cleanup_slice(id) {
+                    suffixes.push((view, PtrKind::Slice(true)));
+                    continue;
+                }
                 if self.shared_array_address(id).is_some() {
                     continue;
                 }
-                if let Some(cursor) = self.shared_array_walk(id) {
-                    suffixes.push((cursor, PtrKind::Slice(false)));
+                if let Some((cursor, limit)) = self.shared_array_walk(id) {
+                    if let Some(limit) = limit {
+                        suffixes.push((cursor, PtrKind::SliceCursor(false)));
+                        suffixes.push((limit, PtrKind::Slice(false)));
+                    } else {
+                        suffixes.push((cursor, PtrKind::Slice(false)));
+                    }
                     continue;
                 }
                 if let Some((binding, kind)) = self.array_suffix(id, &array.uses) {
@@ -791,33 +810,69 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
     // A read cursor can advance from an owned field and later measure its
     // progress against that same field. Keep both views of the allocation.
-    fn shared_array_walk(&self, field: HirId) -> Option<HirId> {
+    fn shared_array_walk(&self, field: HirId) -> Option<(HirId, Option<HirId>)> {
         use hir::ExprKind as E;
         let tcx = self.tcx;
         let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(field) else { return None };
         let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind else { return None };
         let base = stmt.init?;
         let typeck = tcx.typeck(id.owner);
-        let ty::RawPtr(elem, Mutability::Not) = *typeck.node_type(id).kind() else { return None };
+        let ty::RawPtr(elem, mutability) = *typeck.node_type(id).kind() else { return None };
         if !elem.is_numeric()
             || !matches!(typeck.expr_ty(base).kind(), ty::RawPtr(t, _) if *t == elem)
         {
             return None;
         }
+        let paths = path_uses(tcx, Res::Local(id));
+        let limit = paths.iter().find_map(|&path| {
+            let offset = parent_expr(tcx, path)?;
+            let hir::Node::LetStmt(end) = tcx.parent_hir_node(offset.hir_id) else { return None };
+            Some((path, self.measured_scan_limit(id, end)?))
+        });
+        if limit.is_none() && mutability.is_mut() {
+            return None;
+        }
         let mut origins = Vec::new();
         let mut end = base.span.hi();
-        for path in path_uses(tcx, Res::Local(id)) {
+        if let Some((_, limit)) = limit {
+            for path in path_uses(tcx, Res::Local(limit)) {
+                end = end.max(tcx.hir_span(path).hi());
+            }
+        }
+        for path in paths {
+            if let Some((start, _)) = limit {
+                if path == start {
+                    continue;
+                }
+                if let hir::Node::LetStmt(copy) = tcx.parent_hir_node(path) {
+                    endpoints::distance_only(tcx, copy.pat.hir_id, copy.init?)?;
+                    continue;
+                }
+            }
             let e = parent_expr(tcx, path)?;
             match e.kind {
+                E::MethodCall(m, p, [arg], _)
+                    if p.hir_id == path
+                        && m.ident.as_str() == "offset_from"
+                        && same_place(base, arg) =>
+                {
+                    origins.push(hir_unwrap_casts(arg).hir_id);
+                }
+                // A bounded scan may compare endpoints or advance via a
+                // borrowed suffix returned from a shared input.
+                E::Binary(op, ..) if limit.is_some() && op.node.is_comparison() => {}
+                E::Assign(lhs, rhs, _)
+                    if limit.is_some()
+                        && lhs.hir_id == path
+                        && matches!(rhs.kind, E::Call(_, args)
+                        if args.iter().any(|arg| hir_unwrapped_local_id(arg) == Some(id))) => {}
+                _ if limit.is_some() && self.shared_call_arg(path) => {}
                 E::Unary(hir::UnOp::Deref, _) if matches!(self.expr_ctx(e), ExprCtx::Rvalue) => {}
                 E::Assign(lhs, rhs, _)
                     if lhs.hir_id == path
                         && matches!(rhs.kind, E::MethodCall(_, p, [_], _) if hir_unwrapped_local_id(p) == Some(id)) =>
                     {}
                 E::MethodCall(m, p, [arg], _) if p.hir_id == path => match m.ident.as_str() {
-                    "offset_from" if same_place(base, arg) => {
-                        origins.push(hir_unwrap_casts(arg).hir_id);
-                    }
                     "add" | "offset" if !hir_expr_is_syntactically_negative(tcx, arg) => {
                         let use_expr = parent_expr(tcx, e.hir_id)?;
                         match use_expr.kind {
@@ -836,7 +891,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         (!origins.is_empty()
             && !byte_slice_arrays::captured(tcx, id)
             && uninterrupted_borrow(tcx, base, end, &origins))
-        .then_some(id)
+        .then_some((id, limit.map(|(_, id)| id)))
     }
 
     // A cursor returned by value may store the sole argument of its
@@ -1121,14 +1176,34 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             _ => return false,
         };
         let Some(record) = hir_local_struct_did_from_ty(*element) else { return false };
+        if self.effective_ptr_kind(id) != Some(PtrKind::Raw(true)) {
+            return false;
+        }
+        let plain = !array.releases.is_empty() && array_pointer(tcx, ty, false);
+        // A checked allocation of one record can use the same fallible
+        // reservation as an indexed array. Require direct accesses up to
+        // the sole free so that only the record value can be copied out.
+        if plain
+            && array.initializers.len() == 1
+            && array.releases.len() == 1
+            && let Some((_, accesses)) = array.uses.split_last()
+            && !accesses.is_empty()
+            && accesses.iter().all(|&path| {
+                parent_expr(tcx, path).and_then(hir_direct_raw_deref_local_id) == Some(id)
+            })
+            && let hir::ExprKind::Call(_, [width]) = init.kind
+            && growth::element_width(tcx, width, *element)
+            && growth::checked_allocation(tcx, init).is_some()
+        {
+            return true;
+        }
         let strings = self
             .resized_arrays
             .fields
             .iter()
             .any(|(slot, kind)| slot.struct_did == record && *kind == PtrKind::Slice(false));
-        (strings || (!array.releases.is_empty() && array_pointer(tcx, ty, false)))
+        (strings || plain)
             && array_allocation(tcx, init, &mut Vec::new())
-            && self.effective_ptr_kind(id) == Some(PtrKind::Raw(true))
             && array.uses.iter().any(|&id| {
                 matches!(parent_expr(tcx, id).map(|e| e.kind),
                     Some(hir::ExprKind::MethodCall(m, _, [_], _)) if matches!(m.ident.as_str(), "offset" | "add"))
@@ -1149,6 +1224,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     let receiver = hir_projection_root_local_id(access)
                         .and_then(|receiver| self.effective_ptr_kind(receiver));
                     return match self.effective_ptr_kind(binding) {
+                        Some(PtrKind::Slice(_))
+                            if matches!(
+                                receiver,
+                                Some(PtrKind::Ref(true) | PtrKind::Raw(true))
+                            ) && self.borrowed_field_argument(local, access, binding) =>
+                        {
+                            true
+                        }
                         // A shared receiver cannot resize the field during a scan.
                         Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false)) => {
                             array.resizes.is_empty()
@@ -1176,13 +1259,8 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         loop {
-            if let hir::Node::Block(block) = tcx.parent_hir_node(id)
-                && block.expr.is_some_and(|tail| tail.hir_id == id)
-                && let Some(wrapper) = parent_expr(tcx, block.hir_id)
-                && let Some(cond) = parent_expr(tcx, wrapper.hir_id)
-                && matches!(cond.kind, hir::ExprKind::If(_, _, Some(_)))
-            {
-                id = cond.hir_id;
+            if let Some(cond) = fresh_buffers::conditional_parent(tcx, id) {
+                id = cond;
                 continue;
             }
             let Some(expr) = parent_expr(tcx, id) else { return false };

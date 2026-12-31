@@ -67,7 +67,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     // sets the scan limit. Only use a non-dereferenced end sentinel, and
     // only replay a count that does not depend on the cursor itself.
     pub(super) fn infer_scan_extent(&mut self, first: &Stmt, next: &Stmt) -> Option<()> {
-        use hir::ExprKind as E;
         let tcx = self.tcx;
         let (StmtKind::Let(start), StmtKind::Let(end)) = (&first.kind, &next.kind) else {
             return None;
@@ -79,12 +78,35 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let [len] = &call.args[..] else { return None };
         let start = self.ast_to_hir.get_let_stmt(start.id, tcx)?;
         let end = self.ast_to_hir.get_let_stmt(end.id, tcx)?;
-        let E::MethodCall(m, base, [count], _) = end.init?.kind else { return None };
         let slot = hir_struct_field_slot(tcx, start.init?)?;
+        if self.field_ptr_kind(slot).is_some() || utils::ast::has_side_effects(len) {
+            return None;
+        }
         let id = start.pat.hir_id;
+        let limit = self.measured_scan_limit(id, end)?;
+        let mut len = len.clone();
+        self.visit_expr(&mut len);
+        self.scan_extents.insert(
+            data.id,
+            format!("({}).max(0) as usize", pprust::expr_to_string(&len)),
+        );
+        self.set_ownership_binding(
+            id,
+            PtrKind::SliceCursor(false),
+            DecisionReason::ArrayBorrowPromotedShared,
+        );
+        self.set_ownership_binding(limit, PtrKind::Slice(false), DecisionReason::SliceEndpoint);
+        Some(())
+    }
+
+    // A measured endpoint is a shared view, possibly one past the last
+    // element. This proof applies to both raw storage and owned slices.
+    pub(super) fn measured_scan_limit(&self, id: HirId, end: &hir::LetStmt<'_>) -> Option<HirId> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let E::MethodCall(m, base, [count], _) = end.init?.kind else { return None };
         let limit = end.pat.hir_id;
-        if self.field_ptr_kind(slot).is_some()
-            || !matches!(m.ident.as_str(), "offset" | "add")
+        if !matches!(m.ident.as_str(), "offset" | "add")
             || utils::hir::local_id(base)? != id
             || !matches!(
                 self.effective_ptr_kind(id)?,
@@ -95,7 +117,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 PtrKind::Slice(false) | PtrKind::Raw(false)
             )
             || self.forced_raw_bindings.contains(&limit)
-            || utils::ast::has_side_effects(len)
             || hir_local_ids_in_expr(count).contains(&id)
             || hir_expr_is_syntactically_negative(tcx, count)
         {
@@ -119,22 +140,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 _ => return None,
             }
         }
-        if !measured {
-            return None;
-        }
-        let mut len = len.clone();
-        self.visit_expr(&mut len);
-        self.scan_extents.insert(
-            data.id,
-            format!("({}).max(0) as usize", pprust::expr_to_string(&len)),
-        );
-        self.set_ownership_binding(
-            id,
-            PtrKind::SliceCursor(false),
-            DecisionReason::ArrayBorrowPromotedShared,
-        );
-        self.set_ownership_binding(limit, PtrKind::Slice(false), DecisionReason::SliceEndpoint);
-        Some(())
+        measured.then_some(limit)
     }
 
     pub(super) fn infer_search_suffixes(&mut self) {

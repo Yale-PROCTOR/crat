@@ -5,6 +5,15 @@
 use hir::ExprKind as E;
 
 use super::*;
+use crate::rewriter::epoch_split::{pure_arm, unchanged};
+
+mod inline;
+mod owned_result;
+mod paired_fields;
+mod split_getter;
+
+pub(super) use paired_fields::ResultStatement;
+pub(super) use split_getter::SplitGetter;
 
 fn field(expr: &hir::Expr<'_>) -> Option<(HirId, Symbol)> {
     let E::Field(base, name) = expr.kind else { return None };
@@ -22,15 +31,123 @@ fn mutable_array(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
         && matches!(tcx.typeck(e.hir_id.owner).expr_ty(base).kind(), ty::Array(..)))
 }
 
+struct FallbackGuard<'tcx> {
+    check: &'tcx hir::Expr<'tcx>,
+    recv: &'tcx hir::Expr<'tcx>,
+    flag: Option<HirId>,
+}
+
+fn fallback_guard<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    condition: &hir::Expr<'tcx>,
+) -> Option<FallbackGuard<'tcx>> {
+    let condition = utils::hir::unwrap_drop_temps(condition);
+    let mut guarded = condition;
+    let mut flag = None;
+    if let E::Binary(ne, value, zero) = condition.kind
+        && ne.node == BinOpKind::Ne
+        && utils::hir::eval_to_int(zero, tcx) == Some(0)
+    {
+        let binding = hir_unwrapped_local_id(value)?;
+        if !unchanged(tcx, binding) {
+            return None;
+        }
+        let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(binding) else { return None };
+        guarded = stmt.init?;
+        flag = Some(binding);
+    }
+    let E::Binary(and, check, null) = guarded.kind else { return None };
+    let E::MethodCall(m, recv, [], _) = null.kind else { return None };
+    if and.node != BinOpKind::And || m.ident.as_str() != "is_null" {
+        return None;
+    }
+    Some(FallbackGuard { check, recv, flag })
+}
+
+// Only a direct then-arm value or assignment establishes the positive guard.
+fn then_condition(tcx: TyCtxt<'_>, value: HirId) -> Option<&hir::Expr<'_>> {
+    let mut node = tcx.parent_hir_node(value);
+    if let hir::Node::Expr(assign) = node
+        && let E::Assign(_, rhs, _) = assign.kind
+        && rhs.hir_id == value
+    {
+        node = tcx.parent_hir_node(assign.hir_id);
+        if let hir::Node::Stmt(stmt) = node {
+            node = tcx.parent_hir_node(stmt.hir_id);
+        }
+    }
+    let hir::Node::Block(block) = node else { return None };
+    let wrapper = parent_expr(tcx, block.hir_id)?;
+    let E::If(cond, yes, _) = parent_expr(tcx, wrapper.hir_id)?.kind else { return None };
+    (yes.hir_id == wrapper.hir_id).then_some(cond)
+}
+
 struct Storage {
     receiver: HirId,
     owner: HirId,
     moved: Option<HirId>,
+    getter: Option<SplitGetter>,
     slot: StructFieldSlot,
     allocation: HirId,
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // A cleanup loop can walk either the allocated rows or the single
+    // inline row. Taking each row's allocation needs an exclusive view
+    // even when the source only passes the field's pointer value to free.
+    pub(super) fn cleanup_slice(&self, id: HirId) -> Option<HirId> {
+        let tcx = self.tcx;
+        let selection = fresh_buffers::conditional_parent(tcx, id)?;
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(selection) else { return None };
+        let hir::PatKind::Binding(_, view, _, _) = local.pat.kind else { return None };
+        let init = local.init?;
+        let E::If(cond, ..) = init.kind else { return None };
+        let (rows, fallback) = fresh_buffers::alternatives(init)?;
+        let E::AddrOf(_, Mutability::Mut, inline) = hir_unwrap_casts(fallback).kind else {
+            return None;
+        };
+        let (owner, _) = field(rows)?;
+        let types = tcx.typeck(id.owner);
+        if rows.hir_id != id
+            || !same_place(rows, nonnull_test(cond)?)
+            || field(inline)?.0 != owner
+            || !matches!(types.expr_ty(rows).kind(), ty::RawPtr(elem, Mutability::Mut) if *elem == types.expr_ty(inline))
+            || self.effective_ptr_kind(owner)? != PtrKind::Ref(true)
+            || byte_slice_arrays::captured(tcx, view)
+        {
+            return None;
+        }
+
+        let mut end = init.span.hi();
+        for path in path_uses(tcx, Res::Local(view)) {
+            let call = tcx.hir_parent_iter(path).find_map(|(_, node)| match node {
+                hir::Node::Expr(e) if matches!(e.kind, E::Call(..)) => Some(e),
+                _ => None,
+            })?;
+            let E::Call(_, [arg]) = call.kind else { return None };
+            let E::Field(entry, _) = hir_unwrap_casts(arg).kind else { return None };
+            if element_strings::element_array(entry)?.hir_id != path
+                || !hir_call_matches_foreign_name(tcx, call, "free")
+            {
+                return None;
+            }
+            // A borrow used in a loop has to survive the back edge.
+            for (_, node) in tcx.hir_parent_iter(path) {
+                if let hir::Node::Expr(e) = node
+                    && matches!(e.kind, E::Loop(..))
+                    && !e.span.contains(local.span)
+                {
+                    end = end.max(e.span.hi());
+                }
+            }
+            end = end.max(call.span.hi());
+        }
+        (end > init.span.hi()
+            && uninterrupted_borrow(tcx, rows, end, &[])
+            && uninterrupted_borrow(tcx, inline, end, &[]))
+        .then_some(view)
+    }
+
     pub(in super::super) fn infer_result_buffers(
         &mut self,
         program: &RustProgram<'tcx>,
@@ -53,7 +170,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             while let Some(value) = values.pop() {
                 if let Some((a, b)) = fresh_buffers::alternatives(value) {
                     values.extend([a, b]);
-                } else if let Some(storage) = self.result_storage(collector, value, value) {
+                } else if let Some(storage) = self.result_storage(collector, value, value, None) {
                     self.install_result_storage(storage);
                 }
             }
@@ -66,10 +183,19 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         &self,
         id: HirId,
         collector: &Collector<'tcx>,
-    ) -> Option<(HirId, Option<HirId>)> {
+        scratch: Option<(&hir::Expr<'tcx>, &FxHashSet<String>)>,
+    ) -> Option<(HirId, Option<HirId>, Option<SplitGetter>)> {
         let tcx = self.tcx;
         let entry = collector.arrays.get(&Place::Local(id))?;
+        let mut getter = None;
         let (left, right) = match entry.initializers.as_slice() {
+            [call] if matches!(call.kind, E::Call(..)) => {
+                let did = hir_called_local_fn(tcx, call)?;
+                let values = return_values(tcx, did)?;
+                let [left, right] = values.as_slice() else { return None };
+                getter = Some((*call, did));
+                (*left, *right)
+            }
             [init] => fresh_buffers::alternatives(init)?,
             [first, second] => (*first, *second),
             _ => return None,
@@ -87,10 +213,10 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             (b, a)
         };
         let array = element_strings::element_array(indexed)?;
-        let (owner, _) = field(inline)?;
+        let (owner, first) = field(inline)?;
         let (base, table) = field(array)?;
         let slot = hir_struct_field_slot(tcx, array)?;
-        let end = tcx.hir_body_owned_by(id.owner.def_id).value.span.hi();
+        let end = tcx.hir_body_owned_by(owner.owner.def_id).value.span.hi();
         if owner != base
             || !matches!(
                 self.field_ptr_kind(slot),
@@ -112,8 +238,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
 
+        if let Some((call, did)) = getter {
+            let (other, exposed) = scratch?;
+            let (caller, plan) =
+                self.split_getter(did, call, owner, id, [first, table], other, exposed)?;
+            return Some((caller, None, Some(plan)));
+        }
+
         // If the inline entry is moved into the array on its first growth,
-        // take its allocation with it. Require an immediate source reset.
+        // take its allocation with it only when the old copy is dead.
         let mut moved = None;
         for path in path_uses(tcx, Res::Local(owner)) {
             let Some(value) = parent_expr(tcx, path).and_then(|p| parent_expr(tcx, p.hir_id))
@@ -142,19 +275,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 if !matches_array {
                     return None;
                 }
-                let stmt = tcx.parent_hir_id(assign.hir_id);
-                let hir::Node::Block(block) = tcx.parent_hir_node(stmt) else { return None };
-                let idx = block.stmts.iter().position(|s| s.hir_id == stmt)?;
-                let hir::StmtKind::Semi(reset) = block.stmts.get(idx + 1)?.kind else {
-                    return None;
-                };
-                let E::Assign(place, _, _) = reset.kind else { return None };
-                if !same_place(place, inline) || moved.replace(value.hir_id).is_some() {
+                inline::transferred(self, inline.hir_id, assign, array)?;
+                if moved.replace(value.hir_id).is_some() {
                     return None;
                 }
             }
         }
-        Some((owner, moved))
+        Some((owner, moved, None))
     }
 
     fn fallback_array(
@@ -163,8 +290,24 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         value: &hir::Expr<'tcx>,
         owner: HirId,
         heap: &hir::Expr<'tcx>,
+        getter: Option<&SplitGetter>,
     ) -> Option<String> {
         let tcx = self.tcx;
+        // The heap can be tested by the outer selection itself, or by
+        // an additional guard on a previously saved view.
+        let (value, check) = if let E::If(cond, yes, Some(no)) = value.kind {
+            if !hir_is_null_like_ptr_arg(tcx, pure_arm(no)?) {
+                return None;
+            }
+            (pure_arm(yes)?, utils::hir::unwrap_drop_temps(cond))
+        } else {
+            let FallbackGuard { check, recv, .. } =
+                fallback_guard(tcx, then_condition(tcx, value.hir_id)?)?;
+            if !(hir_unwrapped_local_id(recv) == Some(view) || same_place(heap, recv)) {
+                return None;
+            }
+            (value, check)
+        };
         if !mutable_array(tcx, value) {
             return None;
         }
@@ -173,50 +316,29 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if parent != owner {
             return None;
         }
-        let condition = tcx.hir_parent_iter(value.hir_id).find_map(|(_, node)| {
-            let hir::Node::Expr(e) = node else { return None };
-            let E::If(cond, ..) = e.kind else { return None };
-            Some(utils::hir::unwrap_drop_temps(cond))
-        })?;
-        let mut guarded = condition;
-        if let E::Binary(ne, flag, zero) = condition.kind
-            && ne.node == BinOpKind::Ne
-            && utils::hir::eval_to_int(zero, tcx) == Some(0)
-        {
-            let flag = hir_unwrapped_local_id(flag)?;
-            let hir::Node::LetStmt(stmt) = tcx.parent_hir_node(flag) else { return None };
-            guarded = stmt.init?;
-        }
-        let E::Binary(and, check, null) = guarded.kind else { return None };
-        let E::MethodCall(m, recv, [], _) = null.kind else { return None };
         let E::Binary(op, idx, literal) = check.kind else { return None };
         let E::Lit(lit) = literal.kind else { return None };
         let LitKind::Int(limit, _) = lit.node else {
             return None;
         };
-        if and.node != BinOpKind::And
-            || !op.node.is_comparison()
-            || m.ident.as_str() != "is_null"
-            || !(hir_unwrapped_local_id(recv) == Some(view) || same_place(heap, recv))
-        {
+        if !op.node.is_comparison() {
             return None;
         }
         let index = utils::hir::local_id(idx)?;
         param_index_for_binding(tcx, index)?;
-        if path_uses(tcx, Res::Local(index)).into_iter().any(|id| {
-            matches!(
-                parent_expr(tcx, id).map(|e| e.kind),
-                Some(E::Assign(lhs, _, _) | E::AssignOp(_, lhs, _)) if lhs.hir_id == id
-            )
-        }) {
+        if !unchanged(tcx, index) {
             return None;
         }
         let limit = limit.0;
+        let storage = if let Some(getter) = getter {
+            format!("*{}", getter.name)
+        } else {
+            format!("{}.{array}", tcx.hir_name(owner))
+        };
         Some(format!(
-            "if {} {} {limit} {{ &mut {}.{array} }} else {{ &mut [] }}",
+            "if {} {} {limit} {{ &mut {storage} }} else {{ &mut [] }}",
             tcx.hir_name(index),
             op.node.as_str(),
-            tcx.hir_name(owner)
         ))
     }
 
@@ -227,6 +349,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         collector: &Collector<'tcx>,
         heap: &hir::Expr<'tcx>,
         refreshed: &hir::Expr<'tcx>,
+        scratch: Option<(&hir::Expr<'tcx>, &FxHashSet<String>)>,
     ) -> Option<Storage> {
         let tcx = self.tcx;
         let ty = tcx.typeck(heap.hir_id.owner).expr_ty(heap);
@@ -234,31 +357,19 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             return None;
         }
         let (receiver, _) = field(heap)?;
-        let mut moved = None;
-        let owner = if self.effective_ptr_kind(receiver) == Some(PtrKind::Ref(true)) {
-            receiver
+        let (owner, moved, getter) = if self.effective_ptr_kind(receiver)
+            == Some(PtrKind::Ref(true))
+            && (scratch.is_none() || param_index_for_binding(tcx, receiver).is_some())
+        {
+            (receiver, None, None)
         } else {
-            let (parent, record) = self.selected_entry(receiver, collector)?;
-            moved = record;
-            parent
+            self.selected_entry(receiver, collector, scratch)?
         };
         let slot = hir_struct_field_slot(tcx, heap)?;
         let storage = collector.arrays.get(&Place::Field(slot))?;
-        if self.c_exposed_abi_fields.contains(&slot)
-            || (self
-                .analysis
-                .struct_copy_result
-                .must_preserve_copy(slot.struct_did)
-                && moved.is_none())
-            || self.c_exposed_thin_abi_fields.contains(&slot)
-            || self.c_exposed_cursor_abi_fields.contains(&slot)
-            || tcx.generics_of(slot.struct_did).count() != 0
-            || storage.releases.is_empty()
-            || !storage.resizes.is_empty()
-            || !storage.uses.iter().all(|&id| {
-                id == heap.hir_id || id == refreshed.hir_id || self.array_use(id, Some(storage))
-            })
-        {
+        if !self.result_field_supported(slot, storage, moved, |id| {
+            id == heap.hir_id || id == refreshed.hir_id
+        }) {
             return None;
         }
         let assigned: Vec<_> = storage
@@ -278,6 +389,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             receiver,
             owner,
             moved,
+            getter,
             slot,
             allocation: alloc.hir_id,
         })
@@ -288,6 +400,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             receiver,
             owner,
             moved,
+            getter,
             slot,
             allocation,
         } = storage;
@@ -298,6 +411,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 DecisionReason::BorrowPromotedMut,
             );
             self.resized_arrays.record_moves.extend(moved);
+            self.resized_arrays.split_getters.extend(getter);
         }
 
         self.resized_arrays
@@ -326,8 +440,12 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let [init, middle @ .., refreshed] = views.initializers.as_slice() else { return None };
         let (heap, other) = match middle {
             [] => {
-                let E::If(test, _, _) = init.kind else { return None };
-                let (heap, other) = fresh_buffers::alternatives(init)?;
+                let E::If(test, left, Some(right)) = init.kind else { return None };
+                let heap = pure_arm(left)?;
+                let other = match right.kind {
+                    E::If(..) => right,
+                    _ => pure_arm(right)?,
+                };
                 if same_place(other, refreshed) && mutable_array(tcx, heap) {
                     (other, heap)
                 } else {
@@ -343,12 +461,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         if !same_place(heap, refreshed) {
             return None;
         }
-        let storage = self.result_storage(collector, heap, refreshed)?;
-        let (_, name) = field(heap)?;
-        let Storage {
-            receiver, owner, ..
-        } = storage;
-        let (_, source) = param_index_for_binding(tcx, owner)?;
         if !views.uses.iter().all(|&id| {
             id == output.hir_id
                 || matches!(parent_expr(tcx, id).map(|e| e.kind), Some(E::Assign(lhs, _, _)) if lhs.hir_id == id)
@@ -356,11 +468,22 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }) {
             return None;
         }
+        if let Some(alias) = hir_direct_raw_deref_local_id(heap) {
+            return self.paired_result_fields(collector, exposed, output, alias, other, refreshed);
+        }
+        let storage = self.result_storage(collector, heap, refreshed, Some((other, exposed)))?;
+        let (_, name) = field(heap)?;
+        let Storage {
+            receiver, owner, ..
+        } = storage;
+        let (_, source) = param_index_for_binding(tcx, owner)?;
         let holder = tcx.hir_name(receiver);
         let mut borrows = vec![source];
         let mut borrowed = None;
-        let fallback = if mutable_array(tcx, other) {
-            self.fallback_array(view, other, owner, heap)?
+        let fallback = if mutable_array(tcx, other)
+            || (middle.is_empty() && matches!(other.kind, E::If(..)))
+        {
+            self.fallback_array(view, other, owner, heap, storage.getter.as_ref())?
         } else if let Some(local) = hir_unwrapped_local_id(other) {
             if self.effective_ptr_kind(local) != Some(PtrKind::Slice(true)) {
                 return None;
@@ -384,13 +507,42 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             borrowed = Some(key);
             format!("&mut *{holder}.{field}")
         };
+        self.install_result_view(
+            output,
+            borrows,
+            exposed,
+            &format!("{holder}.{name}"),
+            &fallback,
+        )?;
+        self.install_result_storage(storage);
+        self.resized_arrays.delayed_views.insert(view);
+        if let Some(key) = borrowed {
+            self.resized_arrays.fields.insert(key, PtrKind::Slice(true));
+            self.lifetime_plans
+                .structs
+                .entry(key.struct_did)
+                .or_default()
+                .field_lifetimes
+                .insert(key.field_index, Symbol::intern("scratch"));
+        }
+        Some(())
+    }
+
+    fn install_result_view(
+        &mut self,
+        output: &hir::Expr<'tcx>,
+        borrows: Vec<usize>,
+        exposed: &FxHashSet<String>,
+        target: &str,
+        fallback: &str,
+    ) -> Option<()> {
+        let view = hir_unwrapped_local_id(output)?;
+        let did = view.owner.def_id;
         let mut returns = Vec::new();
         let mut bindings = Vec::new();
         if !matches!(self.sig_decs.data[&did].output_dec, Some(PtrKind::Slice(_))) {
             self.collect_buffer_callers(did, borrows, exposed, &mut returns, &mut bindings)?;
         }
-        self.install_result_storage(storage);
-        self.resized_arrays.delayed_views.insert(view);
         for (id, inputs, m) in returns {
             let sig = self.sig_decs.data.get_mut(&id).unwrap();
             let lifetime = sig
@@ -409,22 +561,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 DecisionReason::ReturnBorrowLifetimePlan,
             );
         }
-        if let Some(key) = borrowed {
-            self.resized_arrays.fields.insert(key, PtrKind::Slice(true));
-            self.lifetime_plans
-                .structs
-                .entry(key.struct_did)
-                .or_default()
-                .field_lifetimes
-                .insert(key.field_index, Symbol::intern("scratch"));
-        }
         self.set_ownership_binding(
             view,
             PtrKind::Slice(true),
             DecisionReason::ReturnBorrowLifetimePlan,
         );
         let reborrow = utils::expr!(
-            "match {holder}.{name}.as_deref_mut() {{ Some(bytes) => bytes, None => {fallback} }}"
+            "match {target}.as_deref_mut() {{ Some(bytes) => bytes, None => {fallback} }}"
         );
         self.resized_arrays
             .refreshed_results
@@ -469,6 +612,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             let E::Call(func, args) = call.kind else { return None };
             if func.hir_id != id {
                 return None;
+            }
+            // A constructor can discard the view and return its owner.
+            // In a statement the borrow ends before that move.
+            if let hir::Node::Stmt(stmt) = tcx.parent_hir_node(call.hir_id)
+                && matches!(stmt.kind, hir::StmtKind::Semi(_))
+            {
+                continue;
             }
             let caller = id.owner.def_id;
             if matches!(

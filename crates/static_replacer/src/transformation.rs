@@ -805,6 +805,7 @@ fn find_context<'a, 'tcx>(
                 _ => break,
             },
             hir::Node::Item(..)
+            | hir::Node::Arm(..)
             | hir::Node::ExprField(..)
             | hir::Node::Stmt(..)
             | hir::Node::Block(..)
@@ -927,6 +928,24 @@ unsafe fn f() -> u32 { X }
             "static mut DATA: [i8; 2] = [1, 0]; unsafe fn copy() -> Vec<i8> { DATA.to_vec() }",
             &["static DATA:"],
             &["static mut", "thread_local!"],
+        );
+    }
+
+    #[test]
+    fn match_arm_can_copy_a_default_record() {
+        run_test(
+            r#"
+#![feature(derive_clone_copy)]
+#[derive(Clone, Copy)]
+struct Settings { flags: u32 }
+static mut DEFAULT: Settings = Settings { flags: 0 };
+unsafe fn set(flags: u32) { DEFAULT.flags = flags; }
+unsafe fn read(given: Option<&Settings>) -> u32 {
+    let ref chosen = match given { Some(s) => *s, None => DEFAULT };
+    chosen.flags
+}"#,
+            &["DEFAULT.with_borrow("],
+            &["static mut"],
         );
     }
 

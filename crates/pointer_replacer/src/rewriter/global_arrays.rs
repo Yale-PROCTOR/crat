@@ -975,9 +975,10 @@ impl Operation {
 fn string_read(tcx: TyCtxt<'_>, call: &Expr<'_>, value: HirId) -> bool {
     let E::Call(_, args) = call.kind else { return false };
     match (foreign_name(tcx, call).as_ref().map(Symbol::as_str), args) {
-        (Some("strlen"), [p]) | (Some("strncpy"), [_, p, _]) | (Some("fputs"), [p, _]) => {
-            p.hir_id == value
-        }
+        (Some("strlen"), [p])
+        | (Some("strcpy"), [_, p])
+        | (Some("strncpy"), [_, p, _])
+        | (Some("fputs"), [p, _]) => p.hir_id == value,
         (Some("strcmp"), [a, b]) => a.hir_id == value || b.hir_id == value,
         _ => false,
     }
@@ -2223,6 +2224,9 @@ unsafe fn fill(p: *const i8, q: *const i8, n: usize, b: bool) -> usize {
     INFO.name = strcpy(checked(n), p);
     INFO.dir = if b { strcpy(checked(n), p) } else { strcpy(checked(n), q) };
     strlen(INFO.dir)
+}
+unsafe fn copy_dir(dst: *mut i8) {
+    strcpy(dst, INFO.dir);
 }
 unsafe fn clear() {
     free(INFO.name);

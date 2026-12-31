@@ -99,23 +99,28 @@ pub(super) fn call_arguments<'a>(krate: &'a Crate, map: &utils::ir::AstToHir) ->
 
 impl<'tcx> TransformVisitor<'tcx> {
     // A shared string borrow cannot coexist with a fixed mutable argument
-    // into the same local for the duration of a call.
+    // into the same local or static for the duration of a call.
     pub(super) fn overlaps_mutable_input(
         &self,
         string: &hir::Expr<'tcx>,
         fixed: &[P<Expr>],
     ) -> bool {
         #[derive(Default)]
-        struct Locals(FxHashSet<HirId>);
-        impl<'v> hir::intravisit::Visitor<'v> for Locals {
+        struct Bindings(FxHashSet<Res>);
+        impl<'v> hir::intravisit::Visitor<'v> for Bindings {
             fn visit_expr(&mut self, e: &'v hir::Expr<'v>) {
-                if let Some(local) = local_id(e) {
-                    self.0.insert(local);
+                if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
+                    && matches!(
+                        path.res,
+                        Res::Local(_) | Res::Def(DefKind::Static { .. }, _)
+                    )
+                {
+                    self.0.insert(path.res);
                 }
                 hir::intravisit::walk_expr(self, e)
             }
         }
-        let mut mutable = Locals::default();
+        let mut mutable = Bindings::default();
         for arg in fixed {
             if let Some(e) = self.ast_to_hir.get_expr(arg.id, self.tcx)
                 && self
@@ -128,7 +133,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                 hir::intravisit::Visitor::visit_expr(&mut mutable, e);
             }
         }
-        let mut borrowed = Locals::default();
+        let mut borrowed = Bindings::default();
         hir::intravisit::Visitor::visit_expr(&mut borrowed, string);
         !mutable.0.is_disjoint(&borrowed.0)
     }

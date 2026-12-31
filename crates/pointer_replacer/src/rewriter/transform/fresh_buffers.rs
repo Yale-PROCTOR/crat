@@ -206,6 +206,17 @@ pub(super) fn alternatives<'a>(
     Some((left.expr?, right.expr?))
 }
 
+pub(super) fn conditional_parent(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
+    let hir::Node::Block(block) = tcx.parent_hir_node(id) else { return None };
+    if block.expr?.hir_id != id {
+        return None;
+    }
+    let wrapper = parent_expr(tcx, block.hir_id)?;
+    let cond = parent_expr(tcx, wrapper.hir_id)?;
+    let E::If(_, left, Some(right)) = cond.kind else { return None };
+    (left.hir_id == wrapper.hir_id || right.hir_id == wrapper.hir_id).then_some(cond.hir_id)
+}
+
 fn byte_pointer(ty: ty::Ty<'_>) -> bool {
     matches!(ty.kind(), ty::RawPtr(t, _) if matches!(t.kind(), ty::Int(ty::IntTy::I8)))
 }
@@ -543,6 +554,13 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let path = raw_argument(self.tcx, path);
         let writable = kind.is_mut();
         let tcx = self.tcx;
+        if kind.is_owning_box_like()
+            && let Some(choice) = conditional_parent(tcx, path)
+        {
+            // Borrow a local owner through the selected arm. A temporary
+            // constructed in the arm would be dropped before the call.
+            return self.buffer_use(choice, PtrKind::Slice(false));
+        }
         let Some(expr) = parent_expr(tcx, path) else { return false };
         match expr.kind {
             E::Unary(hir::UnOp::Deref, _) if writable => {
@@ -687,7 +705,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
             let ty = tcx.fn_sig(did).instantiate_identity().skip_binder();
             if byte_pointer(ty.output())
+                && let Some(values) = return_values(tcx, did)
                 && (builders.contains(&did)
+                    || values
+                        .iter()
+                        .any(|e| crate::rewriter::global_arrays::copied_string(tcx, e).is_some())
                     || ty
                         .inputs()
                         .iter()
@@ -699,7 +721,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                                     Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false))
                                 )
                         }))
-                && let Some(values) = return_values(tcx, did)
             {
                 flow.getters.push(did);
                 for value in values {

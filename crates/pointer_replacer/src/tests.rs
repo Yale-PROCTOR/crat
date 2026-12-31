@@ -1,5 +1,12 @@
 use super::*;
 
+mod checked_records;
+mod field_walks;
+mod owned_result;
+mod paired_result_fields;
+mod saved_tables;
+mod split_getters;
+
 fn rewrite_with_config(code: &str, config: &Config) -> (String, BytemuckDependency) {
     ::utils::compilation::run_compiler_on_str(code, |tcx| replace_local_borrows(config, tcx))
         .unwrap()
@@ -10232,6 +10239,50 @@ unsafe fn saved(n: usize) -> i8 {
         &code.replace("*cursor = 42;", "*data = 0; *cursor = 42;"),
         &["reserve_many::<i8>"],
         &["usize::checked_mul"],
+    );
+}
+
+#[test]
+fn fresh_buffer_copy_without_a_slice_input_is_owned_through_a_conditional_read() {
+    let code = r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn exit(status: i32) -> !;
+    fn free(ptr: *mut c_void);
+    fn strlen(s: *const i8) -> usize;
+    fn strcpy(dst: *mut i8, src: *const i8) -> *mut i8;
+    fn strncpy(dst: *mut i8, src: *const i8, n: usize) -> *mut i8;
+    fn retain(s: *const i8);
+}
+static mut SOURCE: *mut i8 = 0 as *mut i8;
+unsafe fn reserve<T>(size: usize) -> *mut T {
+    let ptr = malloc(size) as *mut T;
+    if ptr.is_null() { exit(1); }
+    ptr
+}
+unsafe fn duplicate() -> *mut i8 {
+    return strcpy(reserve::<i8>(1 + strlen(SOURCE)), SOURCE);
+}
+pub unsafe fn run(alt: *const i8) {
+    let mut buf = [0i8; 16];
+    let owned = if alt.is_null() { duplicate() } else { 0 as *mut i8 };
+    strncpy(buf.as_mut_ptr(), if alt.is_null() { owned as *const i8 } else { alt }, 16);
+    free(owned as *mut c_void);
+}
+"#;
+    run_test(
+        code,
+        &[
+            "fn duplicate() -> Option<Box<[i8]>>",
+            "drop((owned).take())",
+        ],
+        &["reserve::<i8>", "from_raw_parts("],
+    );
+    run_test(
+        &code.replace("free(owned as *mut c_void);", "retain(owned);"),
+        &["fn duplicate() -> *mut i8"],
+        &["fn duplicate() -> Option<Box<[i8]>>"],
     );
 }
 
@@ -22747,6 +22798,49 @@ unsafe fn run() {{
     }
 }
 
+const RECORD_DEFAULT: &str = r#"
+#![feature(derive_clone_copy)]
+#[derive(Clone, Copy)]
+struct Settings { flags: u32, masks: [u32; 4] }
+static mut DEFAULT: Settings = Settings { flags: 0, masks: [0; 4] };
+unsafe fn apply(flags: u32, masks: *const u32) -> u32 {
+    flags | *masks.add(2)
+}
+unsafe fn check(given: *const Settings) -> u32 {
+    let selected: *const Settings = if !given.is_null() {
+        given
+    } else { &raw mut DEFAULT as *const Settings };
+    apply((*selected).flags, (*selected).masks.as_ptr())
+}
+unsafe fn run(s: *const Settings) -> u32 {
+    check(s) + check(std::ptr::null())
+}
+"#;
+
+#[test]
+fn optional_settings_use_a_short_lived_copy_of_the_default() {
+    run_test(
+        RECORD_DEFAULT,
+        &["let ref selected", "None => DEFAULT"],
+        &["&raw const"],
+    );
+}
+
+#[test]
+fn optional_settings_reject_effects_and_escaping_aliases() {
+    for code in [
+        RECORD_DEFAULT.replace("given\n    }", "DEFAULT.flags = 0; given\n    }"),
+        RECORD_DEFAULT.replace("apply((*selected)", "DEFAULT.flags = 1; apply((*selected)"),
+        RECORD_DEFAULT.replace(
+            "apply((*selected)",
+            "let alias = selected; apply((*selected)",
+        ),
+    ] {
+        assert_ne!(code, RECORD_DEFAULT);
+        run_test(&code, &[], &["let ref selected"]);
+    }
+}
+
 #[test]
 fn checked_buffer_result_borrows_either_storage_after_growth() {
     let source = [
@@ -22806,8 +22900,67 @@ unsafe fn show() {
 }
 
 #[test]
-fn checked_buffer_result_reborrows_an_entry_after_array_growth() {
-    let code = [
+fn checked_buffer_result_requires_an_unchanged_positive_scratch_guard() {
+    let code = checked_entry_growth().replace(
+        "if i == 0 && result.is_null() {",
+        "let mut fixed = i == 0 && result.is_null(); if fixed as i32 != 0 {",
+    );
+    let matched = &["match row.data.as_deref_mut()"];
+    run_test(&code, matched, &[]);
+    for replacement in [
+        "if i > 2 { fixed = false; } if fixed as i32 != 0 {",
+        "let _ = &mut fixed; if fixed as i32 != 0 {",
+        "fixed.clone_from(&false); if fixed as i32 != 0 {",
+        "let _read = || fixed; if fixed as i32 != 0 {",
+        "if fixed as i32 != 0 {} else {",
+    ] {
+        let invalid = code.replace("if fixed as i32 != 0 {", replacement);
+        assert_ne!(invalid, code);
+        run_test(&invalid, &[], matched);
+    }
+}
+
+#[test]
+fn checked_buffer_result_rechecks_a_nested_fallback_after_growth() {
+    let code = checked_entry_growth().replace(
+        r#"let mut result = (*row).data;
+    if i == 0 && result.is_null() {
+        result = (*pool).small.as_mut_ptr();
+        n = 8;
+    }"#,
+        r#"let mut result = if !(*row).data.is_null() {
+        (*row).data
+    } else if i == 0 {
+        (*pool).small.as_mut_ptr()
+    } else { 0 as *mut i8 };"#,
+    );
+    assert!(code.contains("else if i == 0"));
+    run_test(
+        &code,
+        &[
+            "data: Option<Box<[i8]>>",
+            "match row.data.as_deref_mut()",
+            "&mut pool.small",
+        ],
+        &["from_raw_parts", " = reserve::<i8>("],
+    );
+    let mutable = code.replace("i: usize) -> *mut i8", "mut i: usize) -> *mut i8");
+    for invalid in [
+        code.replace(
+            "else { 0 as *mut i8 }",
+            "else { (*pool).small.as_mut_ptr() }",
+        ),
+        mutable.replace("if n <= used", "i += 1; if n <= used"),
+        mutable.replace("if n <= used", "let _ = &mut i; if n <= used"),
+    ] {
+        assert_ne!(invalid, mutable);
+        run_test(&invalid, &[], &["match row.data.as_deref_mut()"]);
+    }
+}
+
+fn checked_entry_growth() -> String {
+    [
+        "#![feature(derive_clone_copy)]\n",
         CHECKED_ALLOCATION_WRAPPERS,
         r#"
 #[derive(Clone, Copy)]
@@ -22866,9 +23019,13 @@ unsafe fn show() {
 }
 "#,
     ]
-    .concat();
+    .concat()
+}
+
+#[test]
+fn checked_buffer_result_reborrows_an_entry_after_array_growth() {
     run_test(
-        &code,
+        &checked_entry_growth(),
         &[
             "row: &mut",
             "data: Option<Box<[i8]>>",
@@ -22877,6 +23034,53 @@ unsafe fn show() {
         ],
         &["from_raw_parts", " = reserve::<i8>("],
     );
+}
+
+fn checked_entry_cleanup() -> String {
+    let mut code = checked_entry_growth();
+    code.push_str(
+        r#"
+unsafe fn clear(pool: *mut Pool) {
+    let rows: *mut Entry = if !(*pool).rows.is_null() {
+        (*pool).rows
+    } else { &mut (*pool).first };
+    let mut i = 0;
+    while i < (*pool).count {
+        free((*rows.add(i)).data as *mut c_void);
+        i += 1;
+    }
+    free((*pool).rows as *mut c_void);
+    (*pool).rows = 0 as *mut Entry;
+    (*pool).count = 1;
+}
+"#,
+    );
+    code
+}
+
+#[test]
+fn cleanup_takes_owned_fields_through_an_inline_or_heap_slice() {
+    run_test(
+        &checked_entry_cleanup(),
+        &[
+            "rows: &mut [crate::Entry]",
+            "data: Option<Box<[i8]>>",
+            "from_mut(",
+        ],
+        &["from_raw_parts", "free((*rows", "free((*pool"],
+    );
+}
+
+#[test]
+fn cleanup_rejects_escaping_views_and_conflicts_across_loop_iterations() {
+    for use_after_free in [
+        "(*pool).first.size = 0;",
+        "(*pool).rows = 0 as *mut Entry;",
+        r#"unsafe extern "C" { fn retain(p: *mut Entry); } retain(rows);"#,
+    ] {
+        let code = checked_entry_cleanup().replace("i += 1;", &format!("i += 1; {use_after_free}"));
+        run_test(&code, &["rows: *mut Entry"], &["rows: &mut [crate::Entry]"]);
+    }
 }
 
 #[test]

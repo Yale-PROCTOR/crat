@@ -7,7 +7,7 @@ use rustc_middle::{
     mir::{Body, Local, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind},
     ty::{self, TyCtxt},
 };
-use rustc_span::def_id::LocalDefId;
+use rustc_span::{Span, def_id::LocalDefId};
 
 use crate::{analyses::borrow::StructFieldSlot, utils::rustc::RustProgram};
 
@@ -15,6 +15,7 @@ use crate::{analyses::borrow::StructFieldSlot, utils::rustc::RustProgram};
 pub struct StructCopyAnalysisResult {
     copy_impl_structs: FxHashSet<LocalDefId>,
     copy_removable_structs: FxHashSet<LocalDefId>,
+    generated_move_candidates: FxHashMap<LocalDefId, Option<Span>>,
 }
 
 impl StructCopyAnalysisResult {
@@ -25,6 +26,37 @@ impl StructCopyAnalysisResult {
 
     pub fn should_remove_generated_impl(&self, struct_did: LocalDefId) -> bool {
         self.copy_removable_structs.contains(&struct_did)
+    }
+
+    // A field owner can be nested in a record that has no pointer fields
+    // of its own. Its generated Copy impl normally constrains the inner
+    // record too. Let an ownership rewrite prove moves of the whole group.
+    pub(crate) fn movable_containers(
+        &self,
+        tcx: TyCtxt<'_>,
+        owner: LocalDefId,
+        transfer: Option<hir::HirId>,
+    ) -> Option<FxHashSet<LocalDefId>> {
+        let mut records = FxHashSet::default();
+        let mut pending = vec![owner];
+        while let Some(id) = pending.pop() {
+            if !records.insert(id) {
+                continue;
+            }
+            if let Some(read) = self.generated_move_candidates.get(&id)?
+                && (id != owner || !read.contains(tcx.hir_span(transfer?)))
+            {
+                return None;
+            }
+            for &container in &self.copy_impl_structs {
+                if !records.contains(&container)
+                    && copied_field_structs(tcx, container).contains(&id)
+                {
+                    pending.push(container);
+                }
+            }
+        }
+        Some(records)
     }
 }
 
@@ -43,7 +75,13 @@ pub fn analyze(
         .filter(|struct_did| copy_impls.generated.contains(struct_did))
         .collect::<FxHashSet<_>>();
 
-    let mut required = collect_hard_copy_requirements(input);
+    let (mut required, field_reads) = collect_hard_copy_requirements(input);
+    let generated_move_candidates = copy_impls
+        .generated
+        .difference(&required)
+        .map(|&id| (id, field_reads.get(&id).copied()))
+        .collect();
+    required.extend(field_reads.keys().copied());
     propagate_copy_field_requirements(
         input.tcx,
         &copy_impls.all,
@@ -59,6 +97,7 @@ pub fn analyze(
     StructCopyAnalysisResult {
         copy_impl_structs: copy_impls.all,
         copy_removable_structs,
+        generated_move_candidates,
     }
 }
 
@@ -100,22 +139,26 @@ fn collect_copy_impls(tcx: TyCtxt<'_>) -> CopyImpls {
     impls
 }
 
-fn collect_hard_copy_requirements(input: &RustProgram<'_>) -> FxHashSet<LocalDefId> {
+fn collect_hard_copy_requirements(
+    input: &RustProgram<'_>,
+) -> (FxHashSet<LocalDefId>, FxHashMap<LocalDefId, Span>) {
     let mut required = FxHashSet::default();
+    let mut field_reads = FxHashMap::default();
     for &did in &input.functions {
         let body = input
             .tcx
             .mir_drops_elaborated_and_const_checked(did)
             .borrow();
-        collect_body_hard_copy_requirements(input.tcx, &body, &mut required);
+        collect_body_hard_copy_requirements(input.tcx, &body, &mut required, &mut field_reads);
     }
-    required
+    (required, field_reads)
 }
 
 fn collect_body_hard_copy_requirements<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     required: &mut FxHashSet<LocalDefId>,
+    field_reads: &mut FxHashMap<LocalDefId, Span>,
 ) {
     let mut moved_into_raw_storage: FxHashSet<(Local, LocalDefId)> = FxHashSet::default();
     let mut copy_aliases: FxHashMap<Local, (Local, LocalDefId)> = FxHashMap::default();
@@ -123,7 +166,20 @@ fn collect_body_hard_copy_requirements<'tcx>(
     for block in body.basic_blocks.iter() {
         for stmt in &block.statements {
             if let StatementKind::Assign(box (lhs, rvalue)) = &stmt.kind {
-                inspect_rvalue_operands(tcx, body, rvalue, &moved_into_raw_storage, required);
+                // A single read of an embedded record may be an ownership
+                // transfer. Keep it required unless the rewriter proves
+                // that specific expression can become a move.
+                if let Rvalue::Use(Operand::Copy(place)) = rvalue
+                    && place_has_raw_deref(body, *place)
+                    && matches!(place.projection.last(), Some(PlaceElem::Field(..)))
+                    && let Some(id) = local_struct_ty(place.ty(body, tcx).ty)
+                {
+                    if field_reads.insert(id, stmt.source_info.span).is_some() {
+                        required.insert(id);
+                    }
+                } else {
+                    inspect_rvalue_operands(tcx, body, rvalue, &moved_into_raw_storage, required);
+                }
 
                 if let Some(local) = lhs.as_local() {
                     moved_into_raw_storage.retain(|(moved_local, _)| *moved_local != local);
