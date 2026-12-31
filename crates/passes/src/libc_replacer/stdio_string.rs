@@ -223,7 +223,26 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             let code = pprust::expr_to_string(arg);
             let value = match spec.conversion {
                 Conversion::Str if spec.length.is_none() => {
-                    format!("String({})", self.c_char_slice(arg)?)
+                    let slice = self.c_char_slice(arg)?;
+                    // Two helpers can return strings from different slots of one
+                    // mutable owner. Finish the earlier borrow before the next
+                    // argument uses that owner. A bounded %s need not have a NUL.
+                    if spec.precision.is_none()
+                        && let Some((receiver, _)) =
+                            utils::ir::array_of_as_ptr(arg, &self.ast_to_hir, self.tcx)
+                        && let ExprKind::Call(_, inputs) = &unwrap_paren(receiver).kind
+                        && let Some(call) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
+                        && self.tcx.typeck(call.hir_id.owner).expr_ty(call).is_ref()
+                        && args.as_slice().iter().any(|later| {
+                            self.ast_to_hir
+                                .get_expr(later.id, self.tcx)
+                                .is_some_and(|e| self.overlaps_mutable_input(e, inputs))
+                        })
+                    {
+                        format!("String(&::proctor_libc::strdup({slice}))")
+                    } else {
+                        format!("String({slice})")
+                    }
                 }
                 Conversion::Char if spec.length.is_none() => format!("Int(({code}) as i32)"),
                 Conversion::Int => format!("Long(({code}) as i64)"),

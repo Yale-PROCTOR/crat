@@ -3842,6 +3842,35 @@ pub unsafe fn run() {
     );
     let unknown = code.replace("fn gettext", r#"#[link_name = "unknown"] fn gettext"#);
     run_test(&unknown, &[], &["&[&[u8]]", "CStr::from_ptr"]);
+    let alias = code.replace("gettext(first)", "first as *mut i8").replace(
+        r#"gettext(b"%s %s\0" as *const u8 as *const i8)"#,
+        r#"b"%s %s\0" as *const u8 as *mut i8"#,
+    );
+    run_test(
+        &alias,
+        &[
+            "rows: &[&[u8]]",
+            "-> &'a [i8]",
+            "translated: &[i8]",
+            "(translated).as_ptr() != (first).as_ptr()",
+            "rows[1].as_ptr()",
+        ],
+        &[
+            ".first()",
+            "from_raw_parts",
+            "*const *const i8",
+            "CStr::from_ptr",
+        ],
+    );
+    let reassigned = alias
+        .replace("let translated:", "let mut translated:")
+        .replace(
+            "return if translated",
+            "translated = other; return if translated",
+        );
+    run_test(&reassigned, &[], &["&[&[u8]]"]);
+    let integer = alias.replace("first as *mut i8", "first as usize as *mut i8");
+    run_test(&integer, &[], &["&[&[u8]]"]);
     let unterminated = code.replace(r"two words\0", "two words");
     run_test(&unterminated, &[], &["&[&[u8]]", "CStr::from_ptr"]);
     let escaped =

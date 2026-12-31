@@ -144,7 +144,18 @@ impl Tables {
             reads.insert(value.hir_id);
             if bindings.insert(id) {
                 let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
-                let init = local.init?;
+                // A selected value may also be a read-only alias of an input,
+                // possibly through a change in the pointer's const qualifier.
+                let mut init = local.init?;
+                while let E::Cast(base, _) = init.kind
+                    && matches!(tcx.typeck(did).expr_ty(init).kind(), ty::RawPtr(byte, _) if *byte == tcx.types.i8)
+                {
+                    init = base;
+                }
+                if utils::hir::local_id(init).is_some() {
+                    values.push(init);
+                    continue;
+                }
                 let E::Call(func, [arg]) = init.kind else { return None };
                 let ty::FnDef(def, _) = tcx.typeck(did).expr_ty(func).kind() else { return None };
                 if crate::analyses::mir::foreign_c_symbol(tcx, *def)?.as_str() != "gettext"

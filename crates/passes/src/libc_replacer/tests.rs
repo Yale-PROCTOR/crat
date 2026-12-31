@@ -477,6 +477,36 @@ unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8)
 }
 
 #[test]
+fn formatting_releases_the_first_string_before_reusing_its_owner() {
+    let code = r#"
+extern "C" { fn error(status: i32, num: i32, fmt: *const i8, ...); }
+fn render(buf: &mut [[i8; 2]; 2], index: usize) -> &[i8] {
+    &buf[index]
+}
+unsafe fn report(other: &mut [[i8; 2]; 2]) {
+    let mut buf = [[65, 0], [66, 0]];
+    error(0, 0, b"%s and %s\0" as *const u8 as *const i8,
+        render(Some(&mut buf).unwrap(), 0).as_ptr(), render(&mut buf, 1).as_ptr());
+}
+"#;
+    let result = run_test(code, &["Argument::String"], &["error(0,"]);
+    assert_eq!(result.code.matches("::proctor_libc::strdup(").count(), 1);
+    assert_eq!(result.code.matches("render(").count(), 3);
+    run_test(
+        &code.replace("render(&mut buf, 1)", "render(other, 1)"),
+        &["Argument::String"],
+        &["error(0,", "strdup("],
+    );
+    run_test(
+        &code
+            .replace("-> &[i8]", "-> [i8; 2]")
+            .replace("&buf[index]", "buf[index]"),
+        &["Argument::String"],
+        &["error(0,", "strdup("],
+    );
+}
+
+#[test]
 fn err_with_null_format_only_prints_the_program_and_errno() {
     run_test(
         r#"

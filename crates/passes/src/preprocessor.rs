@@ -426,11 +426,7 @@ pub fn preprocess_with_executable_scope(tcx: TyCtxt<'_>, executable: bool) -> St
         byte_params: byte_parameters(tcx, &visitor.ctx),
         searches: bsearch::searches(tcx, &visitor.ctx),
         thread_workers: thread::workers(tcx, &visitor.ctx),
-        c_locale_calls: if executable && !visitor.ctx.changes_locale {
-            visitor.ctx.locale_calls
-        } else {
-            FxHashMap::default()
-        },
+        locale_calls: visitor.ctx.locale.rewrites(executable),
         literal_fields: visitor.ctx.literal_fields.finish(),
         tcx,
         ast_to_hir,
@@ -590,7 +586,7 @@ struct AstVisitor<'tcx> {
     executable: bool,
     atexit: Option<atexit::Plan>,
     byte_params: FxHashMap<HirId, &'static str>,
-    c_locale_calls: FxHashMap<HirId, Symbol>,
+    locale_calls: FxHashMap<HirId, Symbol>,
     searches: FxHashMap<HirId, LocalDefId>,
     literal_fields: LiteralFields,
     thread_workers: FxHashMap<HirId, LocalDefId>,
@@ -759,15 +755,18 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
             }
         }
 
-        b.stmts.retain(|stmt| {
-            if let StmtKind::Let(local) = &stmt.kind
-                && let Some(hir_stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
-                && self.lets_to_remove.contains(&hir_stmt.hir_id)
-            {
-                false
-            } else {
-                true
-            }
+        b.stmts.retain(|stmt| match &stmt.kind {
+            StmtKind::Let(local) => self
+                .ast_to_hir
+                .get_let_stmt(local.id, self.tcx)
+                .is_none_or(|s| !self.lets_to_remove.contains(&s.hir_id)),
+            StmtKind::Semi(expr) => self
+                .ast_to_hir
+                .local_map
+                .get(&expr.id)
+                .and_then(|id| self.locale_calls.get(id))
+                .is_none_or(|name| !matches!(name.as_str(), "bindtextdomain" | "textdomain")),
+            _ => true,
         });
     }
 
@@ -814,37 +813,6 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         {
             *expr = (**inner).clone();
             return self.visit_expr(expr);
-        }
-        // In the startup C locale iswblank accepts only tab and space, and
-        // gettext returns the original message. Expose literal formats early.
-        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
-            && let Some(name) = self.c_locale_calls.get(id)
-            && let ExprKind::Call(_, args) = &expr.kind
-        {
-            let result = self.tcx.typeck(id.owner).node_type(*id);
-            match (name.as_str(), result.kind(), &args[..]) {
-                ("iswblank", ty::Int(ty::IntTy::I32), [ch]) => {
-                    let ch = pprust::expr_to_string(ch);
-                    *expr = expr!("(match {ch} {{ 9 | 32 => 1i32, _ => 0i32 }})");
-                    return;
-                }
-                ("gettext", ty::RawPtr(t, Mutability::Mut), [msg]) if *t == self.tcx.types.i8 => {
-                    let text = pprust::expr_to_string(unwrap_cast_and_paren(msg));
-                    *expr = if matches!(msg.kind, ExprKind::Path(..)) {
-                        expr!("{text} as *mut i8")
-                    } else {
-                        expr!("({text}) as *const u8 as *mut i8")
-                    };
-                    return;
-                }
-                ("setlocale", ty::RawPtr(t, Mutability::Mut), [category, _])
-                    if *t == self.tcx.types.i8 && !has_side_effects(category) =>
-                {
-                    *expr = expr!(r#"b"C\0" as *const u8 as *mut i8"#);
-                    return;
-                }
-                _ => {}
-            }
         }
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && self.literal_fields.inits.contains_key(id)
@@ -932,6 +900,40 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         mut_visit::walk_expr(self, expr);
 
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id) {
+            if let Some(name) = self.locale_calls.get(id)
+                && let ExprKind::Call(_, args) = &expr.kind
+            {
+                match (name.as_str(), &args[..]) {
+                    ("gettext", [msg]) => {
+                        // Keep the original address, including for nonliteral IDs
+                        // that callers compare with the returned pointer.
+                        let inner = unwrap_cast_and_paren(msg);
+                        if matches!(&inner.kind, ExprKind::Lit(lit) if lit.kind == token::LitKind::ByteStr)
+                        {
+                            *expr =
+                                expr!("{} as *const u8 as *mut i8", pprust::expr_to_string(inner));
+                        } else if matches!(msg.kind, ExprKind::Call(..) | ExprKind::MethodCall(..))
+                        {
+                            // Keep the input type for generic calls such as ptr.cast().
+                            *expr =
+                                expr!("({}) as *const i8 as *mut i8", pprust::expr_to_string(msg));
+                        } else {
+                            expr.kind = ExprKind::Cast(msg.clone(), P(ty!("*mut i8")));
+                        }
+                        return;
+                    }
+                    ("iswblank", [ch]) => {
+                        let ch = pprust::expr_to_string(ch);
+                        *expr = expr!("(match {ch} {{ 9 | 32 => 1i32, _ => 0i32 }})");
+                        return;
+                    }
+                    ("setlocale", [category, _]) if !has_side_effects(category) => {
+                        *expr = expr!(r#"b"C\0" as *const u8 as *mut i8"#);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(plan) = &self.atexit
                 && plan.rewrite(*id, expr)
             {
@@ -1713,10 +1715,109 @@ impl LiteralFields {
 }
 
 #[derive(Default)]
+struct LocaleCalls {
+    calls: FxHashMap<HirId, Symbol>,
+    changes_locale: bool,
+    observes_domain: bool,
+}
+
+impl LocaleCalls {
+    fn domain_argument(tcx: TyCtxt<'_>, arg: &hir::Expr<'_>) -> bool {
+        match arg.kind {
+            hir::ExprKind::Path(_) => true,
+            hir::ExprKind::MethodCall(seg, base, [], _) => {
+                let types = tcx.typeck(arg.hir_id.owner);
+                seg.ident.name.as_str() == "as_ptr"
+                    && matches!(base.kind, hir::ExprKind::Path(_))
+                    && types.expr_ty(base).is_array()
+                    && types
+                        .type_dependent_def_id(arg.hir_id)
+                        .is_some_and(|def| tcx.crate_name(def.krate).as_str() == "core")
+            }
+            _ => is_byte_string_init(arg),
+        }
+    }
+
+    fn observe(&mut self, tcx: TyCtxt<'_>, id: HirId, name: Symbol) {
+        let direct = if let hir::Node::Expr(call) = tcx.parent_hir_node(id)
+            && let hir::ExprKind::Call(callee, args) = call.kind
+            && callee.hir_id == id
+        {
+            Some((call, args))
+        } else {
+            None
+        };
+        let ty = |e| tcx.typeck(id.owner).expr_ty(e);
+        let char_ptr = |e| matches!(ty(e).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8);
+        let mut_char_ptr =
+            |e| matches!(ty(e).kind(), ty::RawPtr(t, Mutability::Mut) if *t == tcx.types.i8);
+        match (name.as_str(), direct) {
+            ("gettext", Some((call, [msg]))) if char_ptr(msg) && mut_char_ptr(call) => {
+                self.calls.insert(call.hir_id, name);
+            }
+            ("textdomain", Some((call, args @ [_])))
+            | ("bindtextdomain", Some((call, args @ [_, _])))
+                if mut_char_ptr(call)
+                    && matches!(tcx.parent_hir_node(call.hir_id),
+                        hir::Node::Stmt(s) if matches!(s.kind, hir::StmtKind::Semi(_)))
+                    && args
+                        .iter()
+                        .all(|arg| char_ptr(arg) && Self::domain_argument(tcx, arg)) =>
+            {
+                self.calls.insert(call.hir_id, name);
+            }
+            // Queries, indirect uses, and other lookup functions can observe
+            // a previous domain selection.
+            (
+                "textdomain"
+                | "bindtextdomain"
+                | "bind_textdomain_codeset"
+                | "gettext"
+                | "dgettext"
+                | "dcgettext"
+                | "ngettext"
+                | "dngettext"
+                | "dcngettext",
+                _,
+            ) => {
+                self.observes_domain = true;
+            }
+            ("iswblank", Some((call, [ch])))
+                if ty(ch) == tcx.types.u32 && ty(call) == tcx.types.i32 =>
+            {
+                self.calls.insert(call.hir_id, name);
+            }
+            ("setlocale", Some((call, [_, locale])))
+                if mut_char_ptr(call)
+                    && matches!(locale.kind, hir::ExprKind::Cast(value, _)
+                        if utils::hir::is_null_pointer(tcx, value)) =>
+            {
+                self.calls.insert(call.hir_id, name);
+            }
+            ("setlocale" | "uselocale", _) => self.changes_locale = true,
+            _ => {}
+        }
+    }
+
+    fn rewrites(mut self, executable: bool) -> FxHashMap<HirId, Symbol> {
+        // Executables assume untranslated messages even when the program
+        // selects a locale for its character and numeric operations.
+        self.calls.retain(|_, name| {
+            executable
+                && match name.as_str() {
+                    "gettext" => true,
+                    "textdomain" | "bindtextdomain" => !self.observes_domain,
+                    _ => !self.changes_locale,
+                }
+        });
+        self.calls
+    }
+}
+
+#[derive(Default)]
 struct HirCtx {
     literal_fields: LiteralFields,
-    locale_calls: FxHashMap<HirId, Symbol>,
-    changes_locale: bool,
+    locale: LocaleCalls,
     searches: Vec<HirId>,
     thread_creates: Vec<HirId>,
     exit_uses: Vec<(HirId, atexit::Action)>,
@@ -1883,20 +1984,6 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 {
                     let name = self.tcx.item_name(def_id);
                     match name.as_str() {
-                        "gettext"
-                            if matches!(args, [msg] if is_byte_string_init(msg)
-                            || matches!(msg.kind, hir::ExprKind::If(_, yes, Some(no)) if
-                                [yes,no].iter().all(|e| matches!(e.kind, hir::ExprKind::Block(b,_) if b.stmts.is_empty() && b.expr.is_some_and(is_byte_string_init))))
-                            || (matches!(msg.kind, hir::ExprKind::Path(..))
-                                && matches!(self.tcx.typeck(expr.hir_id.owner).expr_ty(msg).kind(),
-                                    ty::RawPtr(t, _) if *t == self.tcx.types.i8))) =>
-                        {
-                            self.ctx.locale_calls.insert(expr.hir_id, name);
-                        }
-                        "iswblank" if matches!(args, [ch] if self.tcx.typeck(expr.hir_id.owner).expr_ty(ch) == self.tcx.types.u32) =>
-                        {
-                            self.ctx.locale_calls.insert(expr.hir_id, name);
-                        }
                         "pthread_create" => self.ctx.thread_creates.push(expr.hir_id),
                         "bsearch" => self.ctx.searches.push(expr.hir_id),
                         _ => {}
@@ -1926,25 +2013,10 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
                 self.ctx.call_to_args.insert(expr.hir_id, args);
             }
             hir::ExprKind::Path(QPath::Resolved(_, path)) => {
-                // Only a direct setlocale(category, NULL) is a known query.
-                // A reference to a setter can also escape through a callback.
                 if let Res::Def(DefKind::Fn, def) = path.res
-                    && self.tcx.is_foreign_item(def)
-                    && let name = self.tcx.item_name(def)
-                    && matches!(name.as_str(), "setlocale" | "uselocale")
+                    && let Some(name) = utils::hir::foreign_c_symbol(self.tcx, def)
                 {
-                    if name.as_str() == "setlocale"
-                        && let hir::Node::Expr(call) = self.tcx.parent_hir_node(expr.hir_id)
-                        && let hir::ExprKind::Call(callee, [_, locale]) = call.kind
-                        && callee.hir_id == expr.hir_id
-                        && let hir::ExprKind::Cast(value, _) = locale.kind
-                        && let hir::ExprKind::Lit(lit) = value.kind
-                        && matches!(lit.node, LitKind::Int(n, _) if n.0 == 0)
-                    {
-                        self.ctx.locale_calls.insert(call.hir_id, name);
-                    } else {
-                        self.ctx.changes_locale = true;
-                    }
+                    self.ctx.locale.observe(self.tcx, expr.hir_id, name);
                 }
                 if let Res::Def(DefKind::Fn, def) = path.res {
                     if let Some(id) = def.as_local() {
@@ -2452,8 +2524,17 @@ pub unsafe extern "C" fn f() {
         );
     }
 
+    fn executable(code: &str) -> String {
+        let result = utils::compilation::run_compiler_on_str(code, |tcx| {
+            super::preprocess_with_executable_scope(tcx, true)
+        })
+        .unwrap();
+        utils::compilation::run_compiler_on_str(&result, utils::type_check).expect(&result);
+        result
+    }
+
     #[test]
-    fn exposes_messages_only_in_executables_using_the_c_locale() {
+    fn exposes_executable_messages_independently_of_character_locale() {
         let code = r#"
             extern "C" {
                 fn gettext(msg: *const i8) -> *mut i8;
@@ -2467,15 +2548,7 @@ pub unsafe extern "C" fn f() {
                 iswblank(32);
             }
         "#;
-        let transform = |code: &str| {
-            let result = utils::compilation::run_compiler_on_str(code, |tcx| {
-                super::preprocess_with_executable_scope(tcx, true)
-            })
-            .unwrap();
-            utils::compilation::run_compiler_on_str(&result, utils::type_check).expect(&result);
-            result
-        };
-        let output = transform(code);
+        let output = executable(code);
         assert!(
             output.contains(r#"b"C\0""#) && output.contains("msg as *mut i8"),
             "{output}"
@@ -2485,14 +2558,80 @@ pub unsafe extern "C" fn f() {
             output.contains("9 | 32") && !output.contains("iswblank(32)"),
             "{output}"
         );
-        let changed =
-            transform(&code.replace("setlocale(5, 0", r#"setlocale(5, b"\0" as *const u8"#));
-        assert!(changed.contains(r#"gettext(b"usage"#), "{changed}");
-        assert!(changed.contains("gettext(msg)"), "{changed}");
+        let changed = executable(&code.replace(
+            "setlocale(5, 0",
+            r#"setlocale(6, b"\0" as *const u8 as *const i8); setlocale(5, 0"#,
+        ));
+        assert!(
+            changed.contains(r#"b"usage\0" as *const u8 as *mut i8"#),
+            "{changed}"
+        );
+        assert!(changed.contains("msg as *mut i8"), "{changed}");
+        assert!(
+            changed.contains("setlocale(6,") && changed.contains("setlocale(5,"),
+            "{changed}"
+        );
         assert!(changed.contains("iswblank(32)"), "{changed}");
-        let indirect = transform(&code.replace("gettext(msg);", "let f = setlocale; f(5, msg);"));
-        assert!(indirect.contains(r#"gettext(b"usage"#), "{indirect}");
+        let indirect = executable(&code.replace("gettext(msg);", "let f = setlocale; f(5, msg);"));
+        assert!(!indirect.contains(r#"gettext(b"usage"#), "{indirect}");
+        assert!(indirect.contains("iswblank(32)"), "{indirect}");
         run_test(code, &[r#"gettext(b"usage"#], &[]);
+    }
+
+    #[test]
+    fn preserves_gettext_argument_identity_and_side_effects() {
+        let result = executable(
+            r#"
+            extern "C" {
+                #[link_name = "gettext"] fn message(msg: *const i8) -> *mut i8;
+                fn next_msg(x: i32) -> *const i8;
+            }
+            fn gettext(x: *const i8) -> *const i8 { x }
+            pub unsafe fn report(msg: *const i8) -> bool {
+                let renamed = msg;
+                message(renamed) as *const i8 == gettext(renamed)
+                    && message((renamed as *const u8).cast()) == renamed as *mut i8
+                    && message(next_msg(42)) != message(if renamed.is_null() {
+                        b"missing\0" as *const u8 as *const i8
+                    } else { renamed })
+            }
+        "#,
+        );
+        assert!(
+            result.contains("msg as *mut i8") && result.contains("gettext(msg)"),
+            "{result}"
+        );
+        assert_eq!(result.matches("next_msg(42)").count(), 1, "{result}");
+        assert_eq!(result.matches("message(").count(), 1, "{result}");
+    }
+
+    #[test]
+    fn discards_only_unused_unobserved_message_domain_setup() {
+        let code = r#"
+            extern "C" {
+                fn textdomain(name: *const i8) -> *mut i8;
+                fn bindtextdomain(name: *const i8, dir: *const i8) -> *mut i8;
+                fn gettext(msg: *const i8) -> *mut i8;
+                fn next_domain() -> *const i8;
+            }
+            const DOMAIN: [i8; 2] = [97, 0];
+            pub unsafe fn report(msg: *const i8) {
+                bindtextdomain(DOMAIN.as_ptr(), b"dir\0" as *const u8 as *const i8);
+                textdomain(DOMAIN.as_ptr());
+                gettext(msg);
+            }
+        "#;
+        let output = executable(code);
+        assert!(!output.contains("textdomain(DOMAIN"), "{output}");
+        run_test(code, &["bindtextdomain(DOMAIN", "textdomain(DOMAIN"], &[]);
+        for observer in [
+            "let _name = textdomain(0 as *const i8);",
+            "let lookup = gettext; lookup(msg);",
+            "textdomain(next_domain());",
+        ] {
+            let output = executable(&code.replace("gettext(msg);", observer));
+            assert!(output.contains("bindtextdomain(DOMAIN"), "{output}");
+        }
     }
 
     #[test]
