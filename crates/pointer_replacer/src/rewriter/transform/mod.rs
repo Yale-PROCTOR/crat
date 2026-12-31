@@ -5240,7 +5240,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         exposed: &FxHashSet<String>,
     ) -> Option<()> {
         let tcx = self.tcx;
-        let (param, pending) = self.cleanup_owners(did, exposed)?;
+        let (params, pending) = self.cleanup_chain(did, exposed)?;
         let sig = self.sig_decs.data.get(&did)?;
         let param_kind = match &sig.input_decs[..] {
             [Some(PtrKind::Raw(true))] if self.frees_resized_field(did) => PtrKind::Box,
@@ -5248,7 +5248,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             [Some(PtrKind::OptRef(true))] => PtrKind::OptBox,
             _ => return None,
         };
-        let ty = tcx.typeck(did).node_type(param);
+        let ty = tcx.typeck(did).node_type(params[0]);
         let mut sources = FxHashMap::default();
         let mut forwarded = FxHashSet::default();
         for owner in pending {
@@ -5295,7 +5295,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             if !matches!(kind, PtrKind::Box | PtrKind::OptBox)
                 || !self.owned_until_cleanup(
                     owner,
-                    did,
+                    &params,
                     kind,
                     forwarded.contains(&owner.owner.def_id),
                 )
@@ -5320,11 +5320,13 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 None,
             );
         }
-        self.sig_decs
-            .data
-            .get_mut(&did)?
-            .set_input_dec(0, Some(param_kind));
-        owners.insert(param, param_kind);
+        for param in params {
+            self.sig_decs
+                .data
+                .get_mut(&param.owner.def_id)?
+                .set_input_dec(0, Some(param_kind));
+            owners.insert(param, param_kind);
+        }
         for (local, kind) in owners {
             self.raw_bridge_bindings.remove(&local);
             self.set_ownership_binding(local, kind, DecisionReason::ConsumingCleanup);
@@ -5594,7 +5596,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     fn owned_until_cleanup(
         &mut self,
         owner: HirId,
-        cleanup: LocalDefId,
+        cleanups: &[HirId],
         kind: PtrKind,
         forwards: bool,
     ) -> bool {
@@ -5634,7 +5636,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 continue;
             }
             let Some(expr) = parent_expr(tcx, source) else { return false };
-            let cleanup_call = hir_called_local_fn(tcx, expr) == Some(cleanup);
+            let cleanup_call = hir_called_local_fn(tcx, expr)
+                .is_some_and(|did| cleanups.iter().any(|param| param.owner.def_id == did));
             if live && !cleanup_call && self.borrow_only_use(path) {
                 continue;
             }

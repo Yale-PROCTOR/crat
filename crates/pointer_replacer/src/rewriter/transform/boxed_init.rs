@@ -304,7 +304,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 if captured(tcx, id) || types.node_type(id) != types.expr_ty(call) {
                     return None;
                 }
-                if !self.owned_until_cleanup(id, cleanup, PtrKind::OptBox, false)
+                if !self.owned_until_cleanup(id, &[param], PtrKind::OptBox, false)
                     && !path_uses(tcx, Res::Local(id))
                         .into_iter()
                         .all(|p| self.borrow_only_use(p))

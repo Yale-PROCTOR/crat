@@ -12668,6 +12668,72 @@ fn cleanup_consumes_owned_struct_after_borrowing_it() {
 }
 
 #[test]
+fn cleanup_consumes_through_terminal_wrappers() {
+    let code = r#"
+unsafe fn finish(p: *mut State) {
+    (*p).value += 1;
+    cleanup(p);
+}
+unsafe fn finish_outer(p: *mut State) {
+    update(p);
+    finish(p as *mut State);
+}
+pub unsafe fn other() {
+    let p = make();
+    finish_outer(p);
+    let q = make();
+    finish(q);
+}
+"#;
+    run_test(
+        &format!("{STRUCT_CLEANUP}{code}"),
+        &[
+            "fn cleanup(mut p: Box<crate::State>)",
+            "fn finish(mut p: Box<crate::State>)",
+            "fn finish_outer(mut p: Box<crate::State>)",
+            "drop(p)",
+        ],
+        &["Box::into_raw", "Box::from_raw"],
+    );
+}
+
+#[test]
+fn cleanup_chain_requires_an_unconditional_exclusive_handoff() {
+    let input = format!(
+        r#"
+{STRUCT_CLEANUP}
+static mut SAVED: *mut State = std::ptr::null_mut();
+unsafe fn borrow(p: *mut State) -> *mut State {{ p }}
+unsafe fn finish(q: *mut State) {{ cleanup(q); }}
+pub unsafe fn other() {{
+    let x = make();
+    finish(x);
+}}
+"#
+    );
+    for rejected in [
+        input.replace("cleanup(q);", "if (*q).value == 0 { return; } cleanup(q);"),
+        input.replace("(*p).value = 0;", "if (*p).value == 0 { return; }"),
+        input.replace("cleanup(q);", "SAVED = q; cleanup(q);"),
+        input.replace("cleanup(q);", "SAVED = &raw mut *q; cleanup(q);"),
+        input.replace("cleanup(q);", "SAVED = borrow(q); cleanup(q);"),
+        input.replace("cleanup(q);", "let f = || &q; cleanup(q);"),
+        input.replace("finish(x);", "let f = || &x; finish(x);"),
+        input.replace("cleanup(q);", "cleanup(q); update(q);"),
+        input.replace("finish(x);", "finish(x); cleanup(x);"),
+        input.replace("finish(x);", "let callback = finish; finish(x);"),
+        input.replace("unsafe fn finish", "pub unsafe fn finish"),
+        input.replace("finish(x);", "finish(x); finish(SAVED);"),
+    ] {
+        run_test(
+            &rejected,
+            &[],
+            &["fn cleanup(mut p: Box<", "fn finish(mut q: Box<"],
+        );
+    }
+}
+
+#[test]
 fn cleanup_consumes_nullable_results_and_reinitialized_owners() {
     let mut code = STRUCT_CLEANUP.replace(
         "(*p).value = 42;",

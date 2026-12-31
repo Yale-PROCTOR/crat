@@ -2,6 +2,35 @@
 //! several constructors before a caller hands it to a consuming cleanup.
 use super::*;
 
+fn cleanup_callers(tcx: TyCtxt<'_>, cleanup: LocalDefId) -> Option<Vec<HirId>> {
+    let mut callers = Vec::new();
+    for path in path_uses(tcx, Res::Def(DefKind::Fn, cleanup.to_def_id())) {
+        let call = parent_expr(tcx, path)?;
+        let hir::ExprKind::Call(f, [arg]) = call.kind else { return None };
+        if f.hir_id != path {
+            return None;
+        }
+        callers.push(hir_unwrapped_local_id(arg)?);
+    }
+    (!callers.is_empty()).then_some(callers)
+}
+
+fn has_early_return(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    struct Returns(bool);
+    impl<'tcx> Visitor<'tcx> for Returns {
+        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+            if matches!(e.kind, hir::ExprKind::Ret(_)) {
+                self.0 = true;
+            } else {
+                intravisit::walk_expr(self, e);
+            }
+        }
+    }
+    let mut returns = Returns(false);
+    returns.visit_body(tcx.hir_body_owned_by(did));
+    returns.0
+}
+
 impl<'tcx> TransformVisitor<'_, 'tcx> {
     // A cleanup on a fatal error path does not consume the owner on
     // the succeeding path. C wrappers often discard the never type.
@@ -408,20 +437,24 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
     }
 
+    fn cleanup_param(&self, cleanup: LocalDefId, exposed: &FxHashSet<String>) -> Option<HirId> {
+        let sig = self.sig_decs.data.get(&cleanup)?;
+        if sig.signature_locked
+            || sig.input_decs.len() != 1
+            || is_c_exposed_fn(self.tcx, cleanup, exposed)
+        {
+            return None;
+        }
+        callee_input_param_binding(self.tcx, cleanup, 0)
+    }
+
     pub(super) fn cleanup_owners(
         &self,
         cleanup: LocalDefId,
         exposed: &FxHashSet<String>,
     ) -> Option<(HirId, Vec<HirId>)> {
         let tcx = self.tcx;
-        let sig = self.sig_decs.data.get(&cleanup)?;
-        if sig.signature_locked
-            || sig.input_decs.len() != 1
-            || is_c_exposed_fn(tcx, cleanup, exposed)
-        {
-            return None;
-        }
-        let param = callee_input_param_binding(tcx, cleanup, 0)?;
+        let param = self.cleanup_param(cleanup, exposed)?;
         let ty = tcx.typeck(cleanup).node_type(param);
         if !raw_pointer_pointee_is_local_struct(tcx, ty) {
             return None;
@@ -433,16 +466,79 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         {
             return None;
         }
-        let mut pending = Vec::new();
-        for path in path_uses(tcx, Res::Def(DefKind::Fn, cleanup.to_def_id())) {
-            let call = parent_expr(tcx, path)?;
-            let hir::ExprKind::Call(f, [arg]) = call.kind else { return None };
-            if f.hir_id != path {
+        Some((param, cleanup_callers(tcx, cleanup)?))
+    }
+
+    // A borrow can expose the owner through a capture, the address of the
+    // entire record, or a helper which returns its receiver.
+    fn may_alias_cleanup_owner(&self, id: HirId, record: ty::Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        byte_slice_arrays::captured(tcx, id)
+            || path_uses(tcx, Res::Local(id)).into_iter().any(|path| {
+                let Some(e) = parent_expr(tcx, self.skip_identity_casts(path)) else {
+                    return false;
+                };
+                match e.kind {
+                    hir::ExprKind::Unary(hir::UnOp::Deref, _) => !matches!(
+                        parent_expr(tcx, e.hir_id).map(|p| p.kind),
+                        Some(hir::ExprKind::Field(..))
+                    ),
+                    hir::ExprKind::Call(..) => {
+                        unwrap_ptr_from_mir_ty(tcx.typeck(id.owner).expr_ty(e))
+                            .is_some_and(|(pointee, _)| pointee == record)
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    // A caller can dispose of fields before handing the same record to the
+    // final destructor. Validate all paths back to local owners before changing
+    // any signature. Every link consumes, including calls from error paths.
+    pub(super) fn cleanup_chain(
+        &self,
+        cleanup: LocalDefId,
+        exposed: &FxHashSet<String>,
+    ) -> Option<(Vec<HirId>, Vec<HirId>)> {
+        let tcx = self.tcx;
+        let (param, mut pending) = self.cleanup_owners(cleanup, exposed)?;
+        let ty = tcx.typeck(cleanup).node_type(param);
+        let mut params = vec![param];
+        let mut owners = Vec::new();
+        while let Some(id) = pending.pop() {
+            if !matches!(tcx.parent_hir_node(id), hir::Node::Param(_)) {
+                owners.push(id);
+                continue;
+            }
+            let did = id.owner.def_id;
+            let tail = last_fn_expr(tcx, did)?;
+            let hir::ExprKind::Call(_, [arg]) = tail.kind else { return None };
+            let target = hir_called_local_fn(tcx, tail)?;
+            if !params.iter().any(|p| p.owner.def_id == target)
+                || params.contains(&id)
+                || self.cleanup_param(did, exposed)? != id
+                || tcx.visibility(did).is_public()
+                || tcx.typeck(did).node_type(id) != ty
+                || hir_unwrapped_local_id(arg) != Some(id)
+                || self.skip_identity_casts(hir_unwrap_casts(arg).hir_id) != arg.hir_id
+                || !self.only_borrows_before_handoff(id, hir_unwrap_casts(arg).hir_id)
+            {
                 return None;
             }
-            pending.push(hir_unwrapped_local_id(arg)?);
+            params.push(id);
+            pending.extend(cleanup_callers(tcx, did)?);
         }
-        Some((param, pending))
+        let (record, _) = unwrap_ptr_from_mir_ty(ty)?;
+        if params.len() > 1
+            && (params.iter().any(|p| has_early_return(tcx, p.owner.def_id))
+                || params
+                    .iter()
+                    .chain(&owners)
+                    .any(|&id| self.may_alias_cleanup_owner(id, record)))
+        {
+            return None;
+        }
+        Some((params, owners))
     }
 
     // Null tests of freshly allocated, non-optional boxed slices become false.
@@ -542,7 +638,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 matches!(tail.kind,
                 hir::ExprKind::Ret(Some(value)) if hir_unwrapped_local_id(value) == Some(owner))
             });
-            if !self.owned_until_cleanup(owner, cleanup, PtrKind::OptBox, forwards) {
+            if !self.owned_until_cleanup(owner, &[param], PtrKind::OptBox, forwards) {
                 return None;
             }
             if forwards {
