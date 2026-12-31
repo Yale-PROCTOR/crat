@@ -783,14 +783,27 @@ fn main() {
                         run_pointer_preprocessing(preprocessing, &file, &dir, &config.pointer);
                     }
                 }
-                let (s, bytemuck) = run_compiler_on_path(&file, |tcx| {
-                    pointer_replacer::replace_local_borrows(&config.pointer, tcx)
+                let ((s, bytemuck), globals) = run_compiler_on_path(&file, |tcx| {
+                    (
+                        pointer_replacer::replace_local_borrows(&config.pointer, tcx),
+                        pointer_replacer::has_global_array_candidates(tcx),
+                    )
                 })
                 .unwrap();
                 std::fs::write(&file, s).unwrap();
+                // Use the rewritten signatures, fields and cursor constructors.
+                let mut needs_runtime = bytemuck.needs_runtime();
+                if globals
+                    && let Some((s, runtime)) =
+                        run_compiler_on_path(&file, pointer_replacer::rewrite_global_arrays)
+                            .unwrap()
+                {
+                    std::fs::write(&file, s).unwrap();
+                    needs_runtime |= runtime;
+                }
                 if bytemuck.needs_derive() {
                     utils::bytemuck::ensure_bytemuck_with_derive(&dir);
-                } else if bytemuck.needs_runtime() && !utils::has_dependency(&dir, "bytemuck") {
+                } else if needs_runtime && !utils::has_dependency(&dir, "bytemuck") {
                     utils::add_dependency(&dir, "bytemuck", "1.24.0");
                 }
             }
@@ -820,12 +833,7 @@ fn main() {
                 }
             }
             Pass::Static => {
-                let (s, bytemuck) =
-                    run_compiler_on_path(&file, static_replacer::replace_static_with_dependencies)
-                        .unwrap();
-                if bytemuck && !utils::has_dependency(&dir, "bytemuck") {
-                    utils::add_dependency(&dir, "bytemuck", "1.24.0");
-                }
+                let s = run_compiler_on_path(&file, static_replacer::replace_static).unwrap();
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Simpl => {

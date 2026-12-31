@@ -75,38 +75,47 @@ fn slot_swap(tcx: TyCtxt<'_>, did: LocalDefId) -> Option<(HirId, HirId)> {
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
-    // Both owned and borrowed inner pointers require the same storage at every
-    // caller. Refuse indirect calls and ABI boundaries before changing any type.
+    // All callers must agree before changing the type of an owned slot
+    // or a private helper's transfer convention.
+    pub(super) fn private_calls(
+        &self,
+        did: LocalDefId,
+        exposed: &FxHashSet<String>,
+    ) -> Option<Vec<&'tcx hir::Expr<'tcx>>> {
+        let tcx = self.tcx;
+        if self.sig_decs.data.get(&did)?.signature_locked || is_c_exposed_fn(tcx, did, exposed) {
+            return None;
+        }
+        let mut calls = Vec::new();
+        for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
+            let call = parent_expr(tcx, path)?;
+            let hir::ExprKind::Call(callee, _) = call.kind else { return None };
+            if callee.hir_id != path {
+                return None;
+            }
+            calls.push(call);
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
     pub(super) fn slot_callers(
         &self,
         id: HirId,
         index: usize,
         exposed: &FxHashSet<String>,
     ) -> Option<Vec<&'tcx [hir::Expr<'tcx>]>> {
-        let tcx = self.tcx;
         let did = id.owner.def_id;
         let sig = self.sig_decs.data.get(&did)?;
         let kind = self.effective_ptr_kind(id)?;
-        if sig.signature_locked
-            || sig.input_decs[index] != Some(kind)
-            || is_c_exposed_fn(tcx, did, exposed)
+        if sig.input_decs[index] != Some(kind)
             || !matches!(kind, PtrKind::Ref(_) | PtrKind::OptRef(_))
         {
             return None;
         }
-        let uses = path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()));
-        if uses.is_empty() {
-            return None;
-        }
         let mut calls = Vec::new();
-        for usage in uses {
-            let hir::ExprKind::Call(callee, args) = parent_expr(tcx, usage)?.kind else {
-                return None;
-            };
-            if callee.hir_id != usage {
-                return None;
-            }
-            if hir_is_null_like_ptr_arg(tcx, args.get(index)?) {
+        for call in self.private_calls(did, exposed)? {
+            let hir::ExprKind::Call(_, args) = call.kind else { unreachable!() };
+            if hir_is_null_like_ptr_arg(self.tcx, args.get(index)?) {
                 if !kind.is_optional() {
                     return None;
                 }

@@ -40,6 +40,13 @@ fn void_ptr(tcx: TyCtxt<'_>, t: ty::Ty<'_>) -> bool {
     matches!(t.kind(), ty::RawPtr(elem, _) if elem.is_c_void(tcx))
 }
 
+fn is_null(tcx: TyCtxt<'_>, mut expr: &hir::Expr<'_>) -> bool {
+    while let hir::ExprKind::Cast(inner, _) = expr.kind {
+        expr = inner;
+    }
+    utils::hir::is_null_pointer(tcx, expr)
+}
+
 fn functions(tcx: TyCtxt<'_>) -> impl Iterator<Item = LocalDefId> {
     tcx.hir_body_owners()
         .filter(move |&id| tcx.def_kind(id) == DefKind::Fn)

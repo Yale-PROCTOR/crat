@@ -252,11 +252,7 @@ impl<'tcx> Visitor<'tcx> for Gather<'_, 'tcx> {
                 if let Res::Local(local) = p.res {
                     self.vars.link(id, local);
                 } else if let ty::RawPtr(_, m) = ty(e).kind() {
-                    let edit = if let Res::Def(DefKind::Const, def) = p.res
-                        && let Ok(v) = tcx.const_eval_poly(def)
-                        && let Some(n) = v.try_to_scalar_int()
-                        && n.to_bits(n.size()) == 0
-                    {
+                    let edit = if utils::hir::is_null_constant(tcx, e) {
                         Edit::Null(*m)
                     } else {
                         self.vars.blocked.insert(id);

@@ -2,8 +2,10 @@
 //! levels of the array. An isolated writer can use its own argument copy.
 
 use super::*;
+pub(super) use crate::rewriter::epoch_split::captured;
 
 mod delimiter;
+mod static_strings;
 mod static_tables;
 
 #[derive(Default)]
@@ -15,6 +17,9 @@ pub(super) struct ByteSliceArrays {
     string_kinds: FxHashMap<HirId, PtrKind>,
     pub(super) calls: FxHashMap<HirId, HirId>,
     pub(super) reads: FxHashSet<HirId>,
+    pub(super) statics: FxHashSet<LocalDefId>,
+    pub(super) nullable_arguments: FxHashSet<HirId>,
+    pub(super) static_fields: FxHashSet<StructFieldSlot>,
     pub(super) saved_strings: FxHashSet<LocalDefId>,
     pub(super) suffixes: FxHashSet<HirId>,
     pub(super) replacements: FxHashMap<HirId, Expr>,
@@ -33,7 +38,7 @@ fn indexed_pointer(tcx: TyCtxt<'_>, path: HirId) -> HirId {
     path
 }
 
-fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
+pub(super) fn element(tcx: TyCtxt<'_>, path: HirId) -> Option<&hir::Expr<'_>> {
     let read = parent_expr(tcx, indexed_pointer(tcx, path))?;
     let hir::ExprKind::Unary(hir::UnOp::Deref, _) = read.kind else { return None };
     Some(read)
@@ -103,14 +108,6 @@ fn argument_index(tcx: TyCtxt<'_>, read: &hir::Expr<'_>) -> Option<String> {
     let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = index.kind else { return None };
     let Res::Local(binding) = path.res else { return None };
     Some(format!("{} as usize", tcx.hir_name(binding)))
-}
-
-// path_uses does not descend into closures.
-pub(super) fn captured(tcx: TyCtxt<'_>, id: HirId) -> bool {
-    tcx.typeck(id.owner)
-        .closure_min_captures
-        .items()
-        .any(|(_, captures)| captures.contains_key(&id))
 }
 
 // strto* may write a pointer into the private copy. Only allow a local
@@ -537,6 +534,22 @@ impl ByteSliceArrays {
             return Some(());
         }
         let mut parent = parent_expr(tcx, read.hir_id)?;
+        // Copies read the argument through a const byte-erased parameter.
+        // Keep the cast around the promoted element's as_ptr().
+        if let hir::ExprKind::Cast(..) = parent.kind
+            && matches!(
+                tcx.typeck(path.owner).expr_ty(parent).kind(),
+                ty::RawPtr(_, Mutability::Not)
+            )
+            && let Some(call) = parent_expr(tcx, parent.hir_id)
+            && let hir::ExprKind::Call(_, [_, src, _]) = call.kind
+            && src.hir_id == parent.hir_id
+            && utils::hir::foreign_name(tcx, call)
+                .is_some_and(|name| matches!(name.as_str(), "memcpy" | "memmove"))
+        {
+            self.reads.extend([read.hir_id, parent.hir_id]);
+            return Some(());
+        }
         let suffix = matches!(parent.kind, hir::ExprKind::AddrOf(..));
         if suffix {
             parent = parent_expr(tcx, parent.hir_id)?;
@@ -616,6 +629,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         exposed: &FxHashSet<String>,
     ) {
         self.infer_literal_tables(program, exposed);
+        self.infer_static_strings();
         for &did in &program.functions {
             if self.tcx.item_name(did.to_def_id()).as_str() == "main" {
                 self.try_argument_vector(did);

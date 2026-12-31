@@ -162,6 +162,15 @@ impl Sites<'_> {
                 let usage = parent_expr(tcx, id)?;
                 match usage.kind {
                     E::MethodCall(m, _, [_], _) if m.ident.as_str() == "seek" => {}
+                    E::Index(..)
+                        if tcx.hir_span(id).lo() >= end
+                            && tcx.typeck(id.owner).expr_ty(usage).is_slice()
+                            && parent_expr(tcx, usage.hir_id)
+                                .and_then(|e| parent_expr(tcx, e.hir_id))
+                                .is_some_and(|e| matches!(e.kind, E::Assign(..))) =>
+                    {
+                        escapes.push(id)
+                    }
                     E::Index(..) => reads.push(element(tcx, usage)?),
                     _ => {
                         if let Some((f, position)) = forwarded_slot(tcx, id, exports) {
@@ -177,9 +186,13 @@ impl Sites<'_> {
             let mut project = !escapes.is_empty();
             if let [id] = escapes.as_slice()
                 && uses.last() == Some(id)
-                && let Some(rest) = self.selected_slots(tcx, *id, exports)
+                && let Some(rest) = self
+                    .selected_slots(tcx, *id, exports)
+                    .or_else(|| self.counted_slots(tcx, *id, exports))
             {
                 plan.edits.extend(rest.edits);
+                plan.views.extend(rest.views);
+                plan.skip.extend(rest.skip);
                 plan.locals.extend(rest.locals);
                 project = false;
             }
@@ -331,6 +344,124 @@ impl Sites<'_> {
         }
         let start = self.text(index)?;
         Some((decl, expr!("&mut ___word[({start}) as usize..]")))
+    }
+
+    // A counted selection can instead put the assignments in opposite arms:
+    // a suffix of argv, or a one-element slice borrowing a private literal.
+    fn counted_slots(&self, tcx: TyCtxt<'_>, id: HirId, exports: &[String]) -> Option<Plan> {
+        let (dest, source) = tcx.hir_parent_iter(id).find_map(|(_, n)| {
+            let hir::Node::Expr(e) = n else { return None };
+            let E::Assign(dest, source, _) = e.kind else { return None };
+            Some((dest, source))
+        })?;
+        let slot = local_id(dest)?;
+        if argv_type(tcx, slot) != Some(Argv::Slice)
+            || tcx
+                .typeck(slot.owner)
+                .closure_min_captures
+                .items()
+                .any(|(_, c)| c.contains_key(&slot))
+        {
+            return None;
+        }
+        let hir::Node::LetStmt(decl) = tcx.parent_hir_node(slot) else { return None };
+        let E::AddrOf(_, _, empty) = decl.init?.kind else { return None };
+        if !matches!(empty.kind, E::Array([])) {
+            return None;
+        }
+        if let E::AddrOf(_, _, slice) = source.kind {
+            if !matches!(slice.kind,E::Index(base,_,_) if base.hir_id==id) {
+                return None;
+            }
+        } else {
+            let E::MethodCall(convert, offset, [], _) = source.kind else { return None };
+            let E::MethodCall(step, cursor, [_], _) = offset.kind else { return None };
+            let E::MethodCall(borrow, root, [], _) = cursor.kind else { return None };
+            if convert.ident.as_str() != "into_slice_mut"
+                || step.ident.as_str() != "offset_by"
+                || borrow.ident.as_str() != "as_deref_mut"
+                || root.hir_id != id
+            {
+                return None;
+            }
+        }
+        let branch = tcx.hir_parent_iter(id).find_map(|(_, n)| match n {
+            hir::Node::Expr(e) if matches!(e.kind, E::If(..)) => Some(e),
+            _ => None,
+        })?;
+        let E::If(_, left, Some(right)) = branch.kind else { return None };
+        // Both writes must run unconditionally in their respective arms.
+        // The declaration and selection share a scope, so repeated execution
+        // cannot reuse a previously selected suffix as the fallback.
+        let block = |expr: &hir::Expr<'_>| {
+            let hir::Node::Stmt(stmt) = tcx.parent_hir_node(expr.hir_id) else { return None };
+            Some(tcx.parent_hir_id(stmt.hir_id))
+        };
+        let E::Block(left, _) = left.kind else { return None };
+        let E::Block(right, _) = right.kind else { return None };
+        if block(branch)? != tcx.parent_hir_id(tcx.parent_hir_id(decl.hir_id))
+            || block(parent_expr(tcx, dest.hir_id)?)? != left.hir_id
+        {
+            return None;
+        }
+        let uses = path_uses(tcx, Res::Local(slot));
+        let [first, other, reads @ ..] = uses.as_slice() else { return None };
+        if *first != dest.hir_id
+            || block(parent_expr(tcx, *other)?)? != right.hir_id
+            || reads.is_empty()
+            || reads
+                .iter()
+                .any(|&p| tcx.hir_span(p).lo() < branch.span.hi())
+        {
+            return None;
+        }
+        let fallback = parent_expr(tcx, *other)?;
+        let E::Assign(dst, wrap, _) = fallback.kind else { return None };
+        let E::Call(callee, [addr]) = wrap.kind else { return None };
+        let E::AddrOf(_, _, literal) = addr.kind else { return None };
+        let TyKind::FnDef(did, _) = tcx.typeck(id.owner).expr_ty(callee).kind() else {
+            return None;
+        };
+        let Res::Def(DefKind::Static { .. }, item) = path(literal)? else { return None };
+        let def = item.as_local()?;
+        if dst.hir_id != *other
+            || tcx.crate_name(did.krate).as_str() != "core"
+            || tcx.item_name(*did).as_str() != "from_mut"
+            || tcx.is_foreign_item(item)
+            || crate::exposed(tcx, def, exports)
+            || path_uses(tcx, path(literal)?).len() != 1
+        {
+            return None;
+        }
+        let init = tcx.hir_body_owned_by(def).value;
+        let literal = string_literal(self.nodes.get(&init.hir_id)?)?;
+        let mut plan = Plan::default();
+        plan.locals.insert(
+            decl.hir_id,
+            (
+                utils::ty!("&[&[i8]]"),
+                expr!("&[::bytemuck::cast_slice({literal})]"),
+            ),
+        );
+        plan.skip.insert(fallback.hir_id);
+        for &path in reads {
+            let usage = parent_expr(tcx, path)?;
+            let E::Index(_, _, _) = usage.kind else { return None };
+            let word = element(tcx, usage)?;
+            let view = self.view_text(word)?;
+            let call = parent_expr(tcx, word.hir_id)?;
+            if let Some(cast) = nul_view(tcx, call) {
+                plan.edits.insert(cast, expr!("{view}"));
+            } else if matches!(
+                tcx.typeck(id.owner).expr_ty_adjusted(word).kind(),
+                TyKind::RawPtr(_, Mutability::Not)
+            ) {
+                self.read_view(tcx, &mut plan, word.hir_id, view, false)?;
+            } else {
+                return None;
+            }
+        }
+        Some(plan)
     }
 
     // A local can select the unparsed suffix or a fixed list of defaults.
@@ -644,7 +775,7 @@ impl Sites<'_> {
             .then_some((guard.hir_id, ptr.hir_id))
     }
 
-    fn read_view(
+    pub(super) fn read_view(
         &self,
         tcx: TyCtxt<'_>,
         plan: &mut Plan,
@@ -773,4 +904,24 @@ fn pointer_slots(view: &str) -> String {
         "{view}.iter().map(|s| if s.is_empty() {{ ::std::ptr::null_mut() }}
         else {{ s.as_ptr().cast_mut() }}).collect::<Vec<_>>()"
     )
+}
+
+// Pointer already proved the source was a complete C string. Getopt knows
+// the exact slice, including the trailing zero.
+fn nul_view(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<HirId> {
+    let E::Call(f, [_]) = call.kind else { return None };
+    let types = tcx.typeck(call.hir_id.owner);
+    let TyKind::FnDef(def, _) = types.expr_ty(f).kind() else { return None };
+    if tcx.crate_name(def.krate).as_str() != "core" || tcx.item_name(*def).as_str() != "from_ptr" {
+        return None;
+    }
+    let bytes = parent_expr(tcx, call.hir_id)?;
+    let E::MethodCall(m, _, [], _) = bytes.kind else { return None };
+    let cast = parent_expr(tcx, bytes.hir_id)?;
+    let E::Call(f, [_]) = cast.kind else { return None };
+    let TyKind::FnDef(def, _) = types.expr_ty(f).kind() else { return None };
+    (m.ident.as_str() == "to_bytes_with_nul"
+        && tcx.crate_name(def.krate).as_str() == "bytemuck"
+        && tcx.item_name(*def).as_str() == "cast_slice")
+        .then_some(cast.hir_id)
 }

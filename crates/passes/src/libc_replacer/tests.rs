@@ -2576,6 +2576,19 @@ unsafe fn read(needed: bool, dst: *mut i8) {
         &["getpwuid(CACHE", "(*user)", ".offset(0)", "from_ptr("],
     );
     assert!(result.nix);
+    let owned = code.replace(
+        "strcpy(allocate(1usize.wrapping_add(strlen((*user).pw_name))), (*user).pw_name);",
+        "let mut name = Vec::new();
+         name.resize(1 + strlen((*user).pw_name), 0i8);
+         let mut name = name.into_boxed_slice();
+         strcpy(name[..].as_mut_ptr(), (*user).pw_name);",
+    );
+    let result = run_test(
+        &owned,
+        &["::proctor_libc::strcpy", ".as_bytes_with_nul()"],
+        &["strcpy(name["],
+    );
+    assert!(result.bytemuck);
     for unsupported in [
         code.replace("offset(0)", "offset(1)"),
         code.replace("pw_shell.offset", "pw_name.offset"),
@@ -3197,6 +3210,36 @@ pub fn main() {{
 }
 
 #[test]
+fn getopt_keeps_an_argument_name_read_by_an_uncalled_diagnostic() {
+    let code = getopt_program(
+        r#"
+static mut NAME: *const i8 = std::ptr::null();
+unsafe fn report() -> usize {
+    std::ffi::CStr::from_ptr(NAME).to_bytes_with_nul().len()
+}
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    NAME = args[0];
+    while getopt(n, args.as_ptr(), b"f\0" as *const u8 as *const i8) != -1 {}
+    0
+}
+"#,
+    );
+    run_test(
+        &code,
+        &["NAME: &'static [i8]", ".to_vec().leak()"],
+        &["from_ptr(NAME)"],
+    );
+    run_test(
+        &code.replace(
+            "report() -> usize {",
+            "report() -> usize { NAME = std::ptr::null();",
+        ),
+        &["NAME: *const i8"],
+        &["NAME: &'static [i8]"],
+    );
+}
+
+#[test]
 fn getopt_retains_strings_from_options_environment_constants_and_boxes() {
     let code = getopt_program(
         r#"
@@ -3325,6 +3368,31 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
             .replace("consume(NAME)", "consume(NAME as *mut i8)"),
         &["static mut NAME: *const i8"],
         &["static mut NAME: &'static [i8]"],
+    );
+}
+
+#[test]
+fn saved_options_support_borrowed_paths_and_indexed_copy_sources() {
+    let code = getopt_program(
+        r#"
+extern "C" {
+    fn memcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void;
+}
+fn first(s: Option<&i8>) -> i8 { s.copied().unwrap_or_default() }
+static mut PATH: *const i8 = std::ptr::null();
+unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
+    while getopt(n, args.as_ptr(), b"p:\0" as *const u8 as *const i8) != -1 { PATH = optarg; }
+    if PATH.is_null() { return 0; }
+    let mut copy = [0i8;1];
+    memcpy(copy.as_mut_ptr() as *mut _, PATH as *const _, 1);
+    (first(PATH.as_ref()) == *PATH.offset(0) && *PATH == copy[0]) as i32
+}
+"#,
+    );
+    run_test(
+        &code,
+        &["static mut PATH: &'static [i8]", ".first()", "PATH)[0]"],
+        &["PATH.as_ref()", "PATH.offset(", "from_raw_parts"],
     );
 }
 
@@ -3584,6 +3652,40 @@ unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
             &["___word"],
         );
     }
+}
+
+#[test]
+fn getopt_borrows_argument_suffix_or_a_single_literal_slot() {
+    let code = getopt_program(
+        r#"
+extern "C" { fn strcmp(a:*const i8, b:*const i8)->i32; }
+unsafe fn entry(n: i32, v: &mut [*mut i8]) -> i32 {
+    static mut DEFAULT: *mut i8 = b"alt\0" as *const u8 as *mut i8;
+    let mut rest: &mut [*mut i8] = &mut [];
+    while getopt(n, v.as_ptr(), b"x\0" as *const u8 as *const i8) != -1 {}
+    if optind < n {
+        rest = &mut v[optind as usize..];
+    } else {
+        rest = std::slice::from_mut(&mut DEFAULT);
+    }
+    let bytes: &[i8] = bytemuck::cast_slice(std::ffi::CStr::from_ptr((&rest[0..])[0]).to_bytes_with_nul());
+    strcmp(rest[0], bytes.as_ptr())
+}"#,
+    );
+    run_test(
+        &code,
+        &[
+            "rest: &[&[i8]]",
+            "cast_slice(b\"alt\\0\")",
+            "let bytes: &[i8] =",
+        ],
+        &["___arg_ptrs", "from_ptr", "from_mut("],
+    );
+    let other = code.replace(
+        "strcmp(rest[0]",
+        "rest[0] = std::ptr::null_mut(); strcmp(rest[0]",
+    );
+    run_test(&other, &["___arg_ptrs", "from_mut("], &["rest: &[&[i8]]"]);
 }
 
 #[test]
@@ -4149,7 +4251,13 @@ unsafe fn render(dst: &mut [i8]) -> i32 {
             "save(dst, p, count)",
             "if count < 0 { return -1; } save(dst, p, count)",
         );
-    for source in [&code, &raw] {
+    let borrowed = code
+        .replace(
+            "memcpy(dst.as_mut_ptr()",
+            "{ let buf = &mut *dst; memcpy(buf.as_mut_ptr()",
+        )
+        .replace("wrapping_add(1));", "wrapping_add(1)) };");
+    for source in [&code, &raw, &borrowed] {
         run_test(
             source,
             &[
@@ -4169,6 +4277,10 @@ unsafe fn render(dst: &mut [i8]) -> i32 {
         format!("{code} unsafe fn other(dst: &mut [i8], data: &[i8]) {{ save(dst, data, 1); }}"),
         code.replace("unsafe fn save", "#[no_mangle] unsafe fn save"),
         code.replace("let mut p:", "let alias = save; let mut p:"),
+        code.replace(
+            "memcpy(dst.as_mut_ptr()",
+            "let _address = memcpy(dst.as_mut_ptr()",
+        ),
         code.replace("if count < 0", "let alias = text; if count < 0"),
         code.replace("save(dst,", "let alias = p; save(dst,"),
         code.replace("{ &[] }", "{ return -3; }"),
@@ -4795,4 +4907,100 @@ fn spawn_search_borrows_the_environment_while_the_cursor_advances() {
     );
     let conditional = code.replace("path = {", "path = if file.is_null() { &[] } else {");
     run_test(&conditional, &["::std::env::var_os"], &["getenv(b"]);
+}
+
+#[test]
+fn wrapped_record_prefix_is_copied_in_element_units() {
+    let input = r#"
+extern "C" { fn memcpy(dst: *mut Row, src: *const Row, size: usize) -> *mut Row; }
+struct Row { data: [i8; 512], used: usize }
+impl Copy for Row {}
+impl Clone for Row { fn clone(&self) -> Self { *self } }
+unsafe fn copy(mut rows: Box<[Row]>, old: isize, n: usize) {
+    memcpy(rows.as_mut_ptr().offset(old), rows.as_ptr(), n.wrapping_mul(core::mem::size_of::<Row>()));
+}
+unsafe fn copy_optional(mut rows: Option<Box<[Row]>>, old: usize, n: usize) {
+    memcpy((&mut rows.as_deref_mut().unwrap()[old..]).as_mut_ptr(), rows.as_deref().unwrap().as_ptr(),
+           n.wrapping_mul(core::mem::size_of::<Row>()));
+    memcpy(rows.as_deref_mut().unwrap_or(&mut [])[old..].as_mut_ptr(), rows.as_deref().unwrap_or(&[]).as_ptr(),
+           n.wrapping_mul(core::mem::size_of::<Row>()));
+}
+"#;
+    let res = run_test(
+        input,
+        &["copy_within"],
+        &["memcpy(rows", "memcpy((", "to_vec"],
+    );
+    assert_eq!(res.code.matches("copy_within").count(), 3);
+    for unsupported in [
+        input.replace("impl Copy for Row {}", "").replace(
+            "impl Clone for Row { fn clone(&self) -> Self { *self } }",
+            "",
+        ),
+        input.replace("size_of::<Row>", "size_of::<usize>"),
+        input.replace("    memcpy(", "    let result = memcpy("),
+    ] {
+        run_test(
+            &unsupported,
+            &["memcpy(rows"],
+            &["copy_within", "copy_from_slice"],
+        );
+    }
+}
+
+#[test]
+fn indexed_buffers_can_copy_between_rows_or_within_a_row() {
+    let res = run_test(
+        r#"
+extern "C" {
+    fn memcpy(dst: *mut i8, src: *const i8, n: usize);
+    fn memmove(dst: *mut i8, src: *const i8, n: usize);
+}
+struct Row { data: [i8; 64], used: usize }
+unsafe fn append(rows: &mut [Row], dst: usize, src: usize) {
+    memcpy(rows[dst].data.as_mut_ptr().wrapping_add(rows[dst].used),
+        rows[src].data.as_ptr(), rows[src].used);
+    memmove((&mut rows[dst..])[0].data.as_mut_ptr().add(1),
+        (&rows[src..])[0].data.as_ptr(), 10);
+}
+"#,
+        &["copy_within(", "get_disjoint_mut(", "copy_from_slice("],
+        &["memcpy(rows", "memmove((", ".to_vec()"],
+    );
+    assert_eq!(res.code.matches("get_disjoint_mut").count(), 2);
+}
+
+#[test]
+fn block_hoisted_copy_requires_a_discarded_result() {
+    let input = r#"
+extern "C" { fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8; }
+struct Row { data: [u8; 64], used: usize }
+unsafe fn append(a: &mut Option<Box<Row>>, b: &Option<Box<Row>>) {
+    {
+        let dst = a.as_deref_mut().unwrap();
+        let src = b.as_deref().unwrap();
+        memcpy((&mut dst.data[dst.used..]).as_mut_ptr(), src.data.as_ptr(), src.used)
+    };
+}
+"#;
+    run_test(input, &["copy_from_slice("], &["memcpy(("]);
+    let returned = input.replace("    {", "    let result = {");
+    run_test(&returned, &["memcpy(("], &["copy_from_slice("]);
+}
+
+#[test]
+fn offset_obtained_from_the_destination_record_is_read_first() {
+    run_test(
+        r#"
+extern "C" { fn memcpy(dst: *mut i8, src: *const i8, n: usize); }
+struct Row { data: [i8; 64], used: usize }
+unsafe fn append(rows: &mut [Option<Box<Row>>], i: usize, src: &Row, p: *mut usize) {
+    *p = i;
+    memcpy(rows[i].as_deref_mut().unwrap().data.as_mut_ptr().wrapping_add(rows[i].as_deref().unwrap().used),
+        src.data.as_ptr(), src.used);
+}
+"#,
+        &["copy_from_slice("],
+        &["memcpy(rows", ".to_vec()"],
+    );
 }

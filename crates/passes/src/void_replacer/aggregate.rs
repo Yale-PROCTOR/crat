@@ -88,19 +88,6 @@ fn field(tcx: TyCtxt<'_>, expr: &Expr<'_>) -> Option<LocalDefId> {
         .as_local()
 }
 
-fn is_null<'tcx>(tcx: TyCtxt<'tcx>, mut expr: &'tcx Expr<'tcx>) -> bool {
-    if let ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind
-        && let Res::Def(DefKind::Const, id) = path.res
-        && let Some(id) = id.as_local()
-    {
-        expr = tcx.hir_body_owned_by(id).value;
-    }
-    while let ExprKind::Cast(inner, _) = expr.kind {
-        expr = inner;
-    }
-    matches!(expr.kind, ExprKind::Lit(lit) if matches!(lit.node, ast::LitKind::Int(n, _) if n.0 == 0))
-}
-
 fn syntax(ty: ty::Ty<'_>, parameter: &str) -> (String, &'static str) {
     if ty.is_mutable_ptr() {
         (format!("*mut {parameter}"), "::core::ptr::null_mut()")

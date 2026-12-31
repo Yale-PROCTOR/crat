@@ -19,13 +19,7 @@ use utils::{expr, item};
 
 use crate::return_escape;
 
-mod arrays;
-
 pub fn replace_static(tcx: TyCtxt<'_>) -> String {
-    replace_static_with_dependencies(tcx).0
-}
-
-pub fn replace_static_with_dependencies(tcx: TyCtxt<'_>) -> (String, bool) {
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -41,47 +35,53 @@ pub fn replace_static_with_dependencies(tcx: TyCtxt<'_>) -> (String, bool) {
     let mut visitor = HirVisitor {
         tcx,
         statics,
-        record_users: FxHashMap::default(),
+        calls: return_escape::Calls::default(),
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
 
-    let mut arrays = arrays::Arrays::default();
     let mut immutables = FxHashSet::default();
     let mut cells = FxHashSet::default();
     let mut refcells = FxHashSet::default();
     let mut mutating_calls = FxHashSet::default();
+    let mut local_borrows = FxHashMap::default();
+    let mut shadows = FxHashMap::<HirId, FxHashSet<Symbol>>::default();
+    let mut assignments = FxHashMap::default();
+    let mut release = FxHashSet::default();
     for (def_id, exprs) in visitor.statics {
         if exprs.is_empty() || returned_statics.contains(&def_id) {
             continue;
         }
         let ty = tcx.type_of(def_id).instantiate_identity();
         let env = ty::TypingEnv::post_analysis(tcx, def_id);
-        if arrays.collect(tcx, def_id, &exprs, &visitor.record_users) {
-            refcells.insert(def_id);
-        } else if exprs.iter().all(|(_, mutated)| !*mutated) {
+        if exprs.iter().all(|(_, mutated)| !*mutated) {
             let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(env);
             if let Some(sync) = tcx.lang_items().sync_trait()
                 && type_known_to_meet_bound_modulo_regions(&infcx, param_env, ty, sync)
             {
                 immutables.insert(def_id);
             }
-        } else if exprs
-            .iter()
-            .any(|(e, _)| return_escape::borrow_stored_outside_statement(e, tcx))
-        {
-            // Only a mutable replacement would shorten a stored borrow
-            // to the lifetime of the thread-local access.
-            continue;
         } else if exprs.iter().all(|(e, _)| match e.kind {
             hir::ExprKind::AddrOf(..) | hir::ExprKind::MethodCall(..) => false,
             hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, _) => {
-                !matches!(lhs.kind, hir::ExprKind::Field(..))
+                matches!(lhs.kind, hir::ExprKind::Path(..))
+                    || matches!(lhs.kind, hir::ExprKind::Index(base, ..) if get_static_from_hir_expr(base).is_some())
             }
             _ => true,
         }) && tcx.type_is_copy_modulo_regions(env, ty)
         {
             cells.insert(def_id);
         } else {
+            let Some(scopes) = visitor.calls.scopes(tcx, &exprs) else {
+                continue;
+            };
+            assignments.extend(scopes.assignments);
+            release.extend(scopes.release.into_iter().map(|id| (id, def_id)));
+            for (scope, params) in scopes.shadows {
+                shadows.entry(scope).or_default().extend(params);
+            }
+            for block in scopes.blocks {
+                local_borrows.insert((block, def_id), None);
+            }
             refcells.insert(def_id);
             for (expr, mutated) in exprs {
                 if mutated {
@@ -106,7 +106,6 @@ pub fn replace_static_with_dependencies(tcx: TyCtxt<'_>) -> (String, bool) {
     }
 
     let mut visitor = AstVisitor {
-        arrays,
         startup: constant_startup(tcx, &cells),
         tcx,
         ast_to_hir,
@@ -114,14 +113,15 @@ pub fn replace_static_with_dependencies(tcx: TyCtxt<'_>) -> (String, bool) {
         cells,
         refcells,
         mutating_calls,
+        local_borrows,
+        shadows,
+        release,
+        assignments,
         borrows: FxHashMap::default(),
     };
     visitor.visit_crate(&mut krate);
 
-    (
-        pprust::crate_to_string_for_macros(&krate),
-        visitor.arrays.bytemuck,
-    )
+    pprust::crate_to_string_for_macros(&krate)
 }
 
 // C2Rust sometimes registers a constructor just to assign a scalar constant.
@@ -208,7 +208,6 @@ fn constant_scalar(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
 }
 
 struct AstVisitor<'tcx> {
-    arrays: arrays::Arrays,
     startup: Option<Startup>,
     tcx: TyCtxt<'tcx>,
     ast_to_hir: utils::ir::AstToHir,
@@ -217,12 +216,34 @@ struct AstVisitor<'tcx> {
     refcells: FxHashSet<LocalDefId>,
     mutating_calls: FxHashSet<(HirId, LocalDefId)>,
     borrows: FxHashMap<LocalDefId, Borrow>,
+    local_borrows: FxHashMap<(HirId, LocalDefId), Option<Borrow>>,
+    shadows: FxHashMap<HirId, FxHashSet<Symbol>>,
+    release: FxHashSet<(HirId, LocalDefId)>,
+    assignments: FxHashMap<HirId, String>,
 }
 
 struct Borrow {
     path: String,
     binding: String,
     mutable: bool,
+}
+
+impl Borrow {
+    fn wrap(&self, expr: &mut Expr) {
+        let method = self.method();
+        let path = &self.path;
+        let binding = &self.binding;
+        let e = pprust::expr_to_string(expr);
+        *expr = expr!("{path}.{method}(|{binding}| {e})");
+    }
+
+    fn method(&self) -> &'static str {
+        if self.mutable {
+            "with_borrow_mut"
+        } else {
+            "with_borrow"
+        }
+    }
 }
 
 impl<'tcx> AstVisitor<'tcx> {
@@ -233,10 +254,23 @@ impl<'tcx> AstVisitor<'tcx> {
         path: String,
         mutable: bool,
     ) -> &str {
-        if let Some(binding) = self.arrays.binding(id, source) {
-            return binding;
-        }
         let name = self.tcx.item_name(id.to_def_id());
+        if !self.local_borrows.is_empty()
+            && let Some(key) = self
+                .tcx
+                .hir_parent_id_iter(source)
+                .filter(|scope| self.local_borrows.contains_key(&(*scope, id)))
+                .last()
+            && let Some(slot) = self.local_borrows.get_mut(&(key, id))
+        {
+            let borrow = slot.get_or_insert_with(|| Borrow {
+                path,
+                binding: format!("{name}_{}_ref", id.local_def_index.as_u32()),
+                mutable: false,
+            });
+            borrow.mutable |= mutable;
+            return &borrow.binding;
+        }
         let mut binding = format!("{name}_ref");
         if self.borrows.values().any(|b| b.binding == binding) {
             binding = format!("{name}_{}_ref", id.local_def_index.as_u32());
@@ -252,15 +286,7 @@ impl<'tcx> AstVisitor<'tcx> {
 
     fn introduce_borrow(&mut self, expr: &mut Expr) {
         for (_, borrow) in self.borrows.drain() {
-            let path = borrow.path;
-            let binding = borrow.binding;
-            let method = if borrow.mutable {
-                "with_borrow_mut"
-            } else {
-                "with_borrow"
-            };
-            let e = pprust::expr_to_string(expr);
-            *expr = expr!("{path}.{method}(|{binding}| {e})");
+            borrow.wrap(expr);
         }
     }
 
@@ -283,20 +309,50 @@ impl<'tcx> AstVisitor<'tcx> {
 }
 
 impl mut_visit::MutVisitor for AstVisitor<'_> {
-    fn visit_local(&mut self, local: &mut Local) {
-        if let Some(&id) = self.ast_to_hir.local_map.get(&local.pat.id) {
-            self.arrays.rewrite_local(id, local);
+    fn visit_block(&mut self, body: &mut Block) {
+        mut_visit::walk_block(self, body);
+        let Some(&id) = self.ast_to_hir.local_map.get(&body.id) else {
+            return;
+        };
+        if let Some(params) = self.shadows.remove(&id) {
+            for name in params {
+                body.stmts
+                    .insert(0, utils::stmt!("let mut {name} = {name};"));
+            }
         }
-        mut_visit::walk_local(self, local);
+        for ((block, _), slot) in &self.local_borrows {
+            if *block != id {
+                continue;
+            }
+            let Some(borrow) = slot else {
+                continue;
+            };
+            let method = borrow.method();
+            let mut wrapper = expr!("{}.{method}(|{}| {{}})", borrow.path, borrow.binding);
+            let ExprKind::MethodCall(call) = &mut wrapper.kind else { unreachable!() };
+            let ExprKind::Closure(closure) = &mut call.args[0].kind else { unreachable!() };
+            let ExprKind::Block(inner, _) = &mut closure.body.kind else { unreachable!() };
+            std::mem::swap(&mut **inner, body);
+            // A function-local thread_local! and its type declarations
+            // must still be visible at the new borrow site.
+            inner.stmts.retain(|stmt| {
+                if matches!(stmt.kind, StmtKind::Item(..)) {
+                    body.stmts.push(stmt.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            body.stmts.push(Stmt {
+                id: DUMMY_NODE_ID,
+                kind: StmtKind::Expr(ptr::P(wrapper)),
+                span: body.span,
+            });
+        }
     }
 
     fn visit_item(&mut self, item: &mut Item) {
         mut_visit::walk_item(self, item);
-
-        if let Some(&id) = self.ast_to_hir.global_map.get(&item.id) {
-            self.arrays.rewrite_item(id, item);
-        }
-
         if let ItemKind::Static(box static_item) = &mut item.kind
             && let Some(def_id) = self.ast_to_hir.global_map.get(&item.id)
         {
@@ -320,15 +376,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 let name = static_item.ident.name;
                 let ty = pprust::ty_to_string(&static_item.ty);
                 let init = pprust::expr_to_string(static_item.expr.as_ref().unwrap());
-                let qualifier = if self.arrays.owns(*def_id) {
-                    ""
-                } else {
-                    "const "
-                };
                 *item = item!(
                     "thread_local! {{
                         {visibility} static {name}: std::cell::{cell}<{ty}> =
-                            {qualifier}{{ std::cell::{cell}::new({init}) }};
+                            const {{ std::cell::{cell}::new({init}) }};
                     }}"
                 );
             }
@@ -337,8 +388,24 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
 
     fn visit_expr(&mut self, expr: &mut Expr) {
         let had_previous_borrows = !self.borrows.is_empty();
-        if let Some(&id) = self.ast_to_hir.local_map.get(&expr.id) {
-            self.arrays.select_index(id, expr);
+        if let Some(&id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(ty) = self.assignments.remove(&id)
+            && let ExprKind::Assign(lhs, rhs, _) | ExprKind::AssignOp(_, lhs, rhs) = &mut expr.kind
+        {
+            let pending = std::mem::take(&mut self.borrows);
+            self.visit_expr(rhs);
+            self.introduce_borrow(rhs);
+            let value = pprust::expr_to_string(rhs);
+            let name = format!("__crat_rhs_{}", id.local_id.as_u32());
+            **rhs = expr!("{name}");
+            self.visit_expr(lhs);
+            self.introduce_borrow(expr);
+            *expr = expr!(
+                "{{let {name}: {ty} = {value}; {}}}",
+                pprust::expr_to_string(expr)
+            );
+            self.borrows = pending;
+            return;
         }
         mut_visit::walk_expr(self, expr);
 
@@ -346,22 +413,24 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
         match &mut expr.kind {
             ExprKind::Path(_, _) => {
                 if let Some(def_id) = get_static_from_hir_expr(hir_expr)
-                    && let Some((ctx, is_mut)) = find_context(hir_expr, self.tcx)
+                    && let Some((_, is_mut)) = find_context(hir_expr, self.tcx)
                 {
                     if self.cells.contains(&def_id)
                         && !is_mut
-                        && !matches!(ctx.kind, hir::ExprKind::Index(..))
+                        && !matches!(self.tcx.parent_hir_node(hir_expr.hir_id),
+                            hir::Node::Expr(hir::Expr {kind: hir::ExprKind::Index(base, ..), ..})
+                            if base.hir_id == hir_expr.hir_id &&
+                                matches!(self.tcx.type_of(def_id).instantiate_identity().kind(), ty::Array(..)))
                     {
                         let path = pprust::expr_to_string(expr);
                         *expr = expr!("{path}.get()");
                     } else if self.refcells.contains(&def_id) {
                         let parent = self.get_hir_parent(hir_expr.hir_id);
-                        let mutable = is_mut || self.arrays.writes.contains(&hir_expr.hir_id);
                         let binding = self.borrow_static(
                             def_id,
                             hir_expr.hir_id,
                             pprust::expr_to_string(expr),
-                            mutable,
+                            is_mut,
                         );
                         if matches!(parent, hir::Node::Expr(e)
                             if matches!(e.kind, hir::ExprKind::Field(base, _) | hir::ExprKind::Index(base, ..)
@@ -380,6 +449,10 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                 };
                 if let Some(def_id) = get_static_from_hir_expr(hir_base)
                     && self.cells.contains(&def_id)
+                    && matches!(
+                        self.tcx.type_of(def_id).instantiate_identity().kind(),
+                        ty::Array(..)
+                    )
                     && let Some((_, false)) = find_context(hir_expr, self.tcx)
                 {
                     let path = pprust::expr_to_string(base);
@@ -462,56 +535,21 @@ impl mut_visit::MutVisitor for AstVisitor<'_> {
                     };
                 }
             }
-            ExprKind::Call(box callee, args) => {
-                if let Some(box arg) = args.first()
-                    && pprust::expr_to_string(arg).ends_with("_ref")
-                {
-                    let callee_name = pprust::expr_to_string(callee);
-
-                    if callee_name.ends_with("SliceCursor::new") {
-                        assert!(args.len() == 1);
-                        let arg = pprust::expr_to_string(&args[0]);
-                        *expr = expr!(
-                            "crate::slice_cursor::SliceCursor::new(unsafe {{ std::slice::from_raw_parts(({arg}).as_ptr(), ({arg}).len()) }})"
-                        );
-                    } else if callee_name.ends_with("SliceCursorMut::new") {
-                        assert!(args.len() == 1);
-                        let arg = pprust::expr_to_string(&args[0]);
-                        *expr = expr!(
-                            "crate::slice_cursor::SliceCursorMut::new(unsafe {{ std::slice::from_raw_parts_mut(({arg}).as_mut_ptr(), ({arg}).len()) }})"
-                        );
-                    } else if callee_name.ends_with("SliceCursor::with_pos") {
-                        assert!(args.len() == 2);
-                        let arg = pprust::expr_to_string(&args[0]);
-                        let pos = pprust::expr_to_string(&args[1]);
-                        *expr = expr!(
-                            "crate::slice_cursor::SliceCursor::with_pos(unsafe {{ std::slice::from_raw_parts(({arg}).as_ptr(), ({arg}).len()) }}, {pos})"
-                        );
-                    } else if callee_name.ends_with("SliceCursorMut::with_pos") {
-                        assert!(args.len() == 2);
-                        let arg = pprust::expr_to_string(&args[0]);
-                        let pos = pprust::expr_to_string(&args[1]);
-                        *expr = expr!(
-                            "crate::slice_cursor::SliceCursorMut::with_pos(unsafe {{ std::slice::from_raw_parts_mut(({arg}).as_mut_ptr(), ({arg}).len()) }}, {pos})"
-                        );
-                    }
-                }
-            }
             _ => {}
         }
 
-        if let Some((owner, path, field)) = self.arrays.index_base(hir_expr.hir_id) {
-            let binding = self.borrow_static(owner, hir_expr.hir_id, path, false);
-            let index = match &expr.kind {
-                ExprKind::Unary(UnOp::Deref, index) => &**index,
-                _ => &*expr,
-            };
-            *expr = expr!("{binding}{field}[{}]", pprust::expr_to_string(index));
-        } else {
-            self.arrays.rewrite(hir_expr.hir_id, expr);
+        // A previous argument may still borrow a different static. Release
+        // only values copied out here before a call that reenters their owner.
+        if !self.release.is_empty() {
+            self.borrows.retain(|&id, borrow| {
+                if self.release.contains(&(hir_expr.hir_id, id)) {
+                    borrow.wrap(expr);
+                    false
+                } else {
+                    true
+                }
+            });
         }
-
-        // A pending borrow from an earlier sibling must enclose both expressions.
         if had_previous_borrows || self.borrows.is_empty() {
             return;
         }
@@ -605,7 +643,7 @@ fn enclosing_calls(tcx: TyCtxt<'_>, expr: HirId) -> impl Iterator<Item = HirId> 
         .map(|e| e.hir_id)
 }
 
-fn ty_contains_ref_or_raw_ptr(ty: Ty<'_>) -> bool {
+pub(super) fn ty_contains_ref_or_raw_ptr(ty: Ty<'_>) -> bool {
     match ty.kind() {
         ty::Ref(..) | ty::RawPtr(..) => true,
         ty::Array(ty, _) | ty::Slice(ty) => ty_contains_ref_or_raw_ptr(*ty),
@@ -631,7 +669,7 @@ fn get_static_from_hir_expr(expr: &hir::Expr<'_>) -> Option<LocalDefId> {
     }
 }
 
-fn is_copy_expr<'tcx>(tcx: TyCtxt<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
+pub(super) fn is_copy_expr<'tcx>(tcx: TyCtxt<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
     let owner = expr.hir_id.owner;
     tcx.type_is_copy_modulo_regions(
         ty::TypingEnv::post_analysis(tcx, owner),
@@ -689,46 +727,54 @@ fn find_context<'a, 'tcx>(
     mut expr: &'a hir::Expr<'tcx>,
     tcx: TyCtxt<'tcx>,
 ) -> Option<(&'a hir::Expr<'tcx>, bool)> {
+    // A shared reference stored in a static can be copied out of the
+    // slot. Indexing or borrowing its referent does not borrow the slot.
+    if matches!(
+        tcx.typeck(expr.hir_id.owner).expr_ty(expr).kind(),
+        ty::Ref(_, _, Mutability::Not)
+    ) && !matches!(
+        tcx.typeck(expr.hir_id.owner).expr_ty_adjusted(expr).kind(),
+        ty::Ref(_, _, Mutability::Mut)
+    ) && let Some(parent) = utils::hir::parent_expr(tcx, expr.hir_id)
+        && !matches!(
+            parent.kind,
+            hir::ExprKind::AddrOf(..) | hir::ExprKind::Assign(..) | hir::ExprKind::AssignOp(..)
+        )
+    {
+        return Some((expr, false));
+    }
     let mut mutated = false;
     for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
         match node {
             hir::Node::Expr(parent) => match parent.kind {
-                hir::ExprKind::MethodCall(method, receiver, _, _) => {
+                hir::ExprKind::MethodCall(_, receiver, _, _) => {
                     if receiver.hir_id == expr.hir_id {
-                        let method = method.ident.name.as_str();
-                        let owner = receiver.hir_id.owner;
-                        let typeck = tcx.typeck(owner);
-                        if typeck.expr_ty(receiver).is_raw_ptr()
-                            && typeck.expr_adjustments(receiver).is_empty()
+                        // Standard methods on Option, Box, Vec and slices can
+                        // borrow the owner through implicit derefs. Let rustc
+                        // distinguish a shared borrow from a mutable one.
+                        let typeck = tcx.typeck(receiver.hir_id.owner);
+                        if let ty::Ref(_, _, m) = typeck.expr_ty_adjusted(receiver).kind()
+                            && !typeck.expr_adjustments(receiver).is_empty()
+                            && let Some(def) = typeck.type_dependent_def_id(parent.hir_id)
+                            && matches!(
+                                tcx.crate_name(def.krate).as_str(),
+                                "core" | "alloc" | "std"
+                            )
                         {
-                            break;
-                        }
-                        match method {
-                            "as_mut" | "as_mut_ptr" | "copy_from_slice" | "fill" | "take" => {
-                                expr = parent;
-                                mutated = true;
-                            }
-                            "as_ptr" | "as_ref" => {
-                                expr = parent;
-                            }
-                            "is_null" | "is_none" | "is_some" | "unwrap" | "expect" => {}
-                            "is_empty" | "len" | "to_vec"
-                                if matches!(
-                                    typeck.expr_ty(receiver).peel_refs().kind(),
-                                    ty::Slice(_) | ty::Array(..)
-                                ) => {}
-                            _ if method.starts_with("wrapping_") => {}
-                            _ => {
-                                // A method taking a copy by value only reads the static.
-                                if !typeck.expr_adjustments(receiver).is_empty()
-                                    || !is_copy_expr(tcx, receiver)
-                                {
-                                    return None;
-                                }
-                            }
+                            expr = parent;
+                            mutated = m.is_mut();
+                        } else if !typeck.expr_adjustments(receiver).is_empty()
+                            || !is_copy_expr(tcx, receiver)
+                        {
+                            return None;
                         }
                     }
                     break;
+                }
+                hir::ExprKind::Unary(UnOp::Deref, target)
+                    if tcx.typeck(expr.hir_id.owner).expr_ty(target).is_box() =>
+                {
+                    expr = parent
                 }
                 hir::ExprKind::DropTemps(..) => {}
                 hir::ExprKind::Field(..) => {
@@ -770,9 +816,9 @@ fn find_context<'a, 'tcx>(
 }
 
 struct HirVisitor<'tcx> {
+    calls: return_escape::Calls,
     tcx: TyCtxt<'tcx>,
     statics: FxHashMap<LocalDefId, Vec<(&'tcx hir::Expr<'tcx>, bool)>>,
-    record_users: FxHashMap<LocalDefId, FxHashSet<LocalDefId>>,
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
@@ -782,19 +828,8 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         self.tcx
     }
 
-    fn visit_path(&mut self, path: &hir::Path<'tcx>, id: HirId) {
-        if let Res::Def(DefKind::Struct, def) = path.res
-            && let Some(record) = def.as_local()
-        {
-            self.record_users
-                .entry(record)
-                .or_default()
-                .insert(id.owner.def_id);
-        }
-        intravisit::walk_path(self, path);
-    }
-
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        self.calls.record(self.tcx, expr);
         if let Some(def_id) = get_static_from_hir_expr(expr)
             && let Some(uses) = self.statics.get_mut(&def_id)
         {
@@ -813,7 +848,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
 
 #[cfg(test)]
 mod tests {
-    fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
+    fn run_test(code: &str, includes: &[&str], excludes: &[&str]) -> String {
         let s = utils::compilation::run_compiler_on_str(code, super::replace_static).unwrap();
         utils::compilation::run_compiler_on_str(&s, utils::type_check).expect(&s);
         for include in includes {
@@ -825,6 +860,7 @@ mod tests {
                 "Expected not to find `{exclude}` in:\n{s}"
             );
         }
+        s
     }
 
     #[test]
@@ -1073,428 +1109,331 @@ fn touch(_: &mut i32) {}
     }
 
     #[test]
-    fn owns_indexed_heap_storage_and_borrows_read_only_suffixes() {
+    fn option_backed_buffer_accesses() {
         run_test(
             r#"
-extern "C" {
-    fn malloc(size: usize) -> *mut u8;
-    fn free(ptr: *mut u8);
-    fn memcmp(l: *const u8, r: *const u8, size: usize) -> i32;
-}
-static mut BYTES: *mut u8 = std::ptr::null_mut();
-unsafe fn update(i: usize) -> i32 {
-    BYTES = malloc(32);
-    if BYTES.is_null() { return -1; }
-    *BYTES.add(i) = *BYTES.offset(0);
-    let ordering = memcmp(BYTES.add(i), BYTES, 1);
-    free(BYTES);
-    ordering
-}
-unsafe fn scan(at: usize, n: usize) -> u8 {
-    let ptr = BYTES.add(at);
-    let bytes = std::slice::from_raw_parts(ptr, n);
-    *ptr.add(n - 1) ^ bytes[0]
+static mut DATA: Option<Box<[u32]>> = None;
+unsafe fn update(n: usize) -> usize {
+    let mut v = DATA.take().unwrap_or_default().into_vec();
+    v.resize(n, 0);
+    DATA = Some(v.into_boxed_slice());
+    DATA.as_mut().unwrap()[0] += 2;
+    DATA.as_deref_mut().unwrap()[1] = DATA.as_ref().unwrap()[0];
+    DATA.as_deref().unwrap_or(&[]).len()
 }
 "#,
             &[
-                "RefCell<Box<[u8]>>",
-                "BYTES.with_borrow_mut(",
-                ".is_empty()",
-                "cast_slice",
-                "BYTES.with_borrow(",
-            ],
-            &[
-                "BYTES.add(",
-                "BYTES.offset(",
-                "from_raw_parts(",
-                "free(BYTES",
-            ],
-        );
-    }
-
-    #[test]
-    fn reborrowed_offsets_use_the_same_byte_ranges() {
-        run_test(
-            r#"
-use core::ffi::c_void;
-extern "C" {
-    fn malloc(size: usize) -> *mut i8;
-    fn read(fd: i32, dst: *mut c_void, n: usize) -> isize;
-    fn memcmp(l: *const c_void, r: *const c_void, n: usize) -> i32;
-}
-static mut BYTES: *mut i8 = std::ptr::null_mut();
-unsafe fn update(i: isize) -> i32 {
-    BYTES = malloc(32);
-    *BYTES = 1;
-    read(0, &mut *BYTES.offset(i) as *mut i8 as *mut _, 3);
-    memcmp(&mut *BYTES.offset(i) as *mut i8 as *const _,
-           &mut *BYTES.add(4) as *mut i8 as *const _, 3)
-}
-unsafe fn scan(at: usize, n: usize) -> i8 {
-    let p = (&mut *BYTES.add(at) as *mut i8) as *const i8;
-    let bytes = std::slice::from_raw_parts(p, n);
-    *p.add(n - 1) ^ bytes[0]
-}
-"#,
-            &[
-                "Box<[i8]>",
-                "Read::read(",
-                ".cmp(",
-                "(at) as usize..",
-                "bytes[0]",
-            ],
-            &[
-                "BYTES.add(",
-                "BYTES.offset(",
-                "from_raw_parts(",
-                "&mut *BYTES",
-            ],
-        );
-    }
-
-    #[test]
-    fn copy_fixed_bytes_into_an_owned_buffer() {
-        let code = r#"
-use core::ffi::c_void;
-extern "C" {
-    fn malloc(size: usize) -> *mut i8;
-    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
-}
-static mut BUFFER: *mut i8 = std::ptr::null_mut();
-unsafe fn update(i: usize) -> i8 {
-    static mut PREFIX: [i8; 4] = [0; 4];
-    BUFFER = malloc(32);
-    memcpy(BUFFER.add(i) as *mut _, PREFIX.as_ptr() as *const _, core::mem::size_of::<[i8; 4]>());
-    *BUFFER.add(i)
-}
-"#;
-        run_test(
-            code,
-            &["Box<[i8]>", "static PREFIX:", "copy_from_slice("],
-            &["BUFFER.add(", "PREFIX.as_ptr()"],
-        );
-        for excluded in [
-            code.replace("memcpy(BUFFER", "let p = memcpy(BUFFER"),
-            code.replace("PREFIX: [i8;", "PREFIX: [i16;"),
-        ] {
-            run_test(&excluded, &["malloc(32)"], &["Box<[i8]>"]);
-        }
-    }
-
-    #[test]
-    fn read_only_byte_arguments_survive_a_switch_from_literal_to_heap() {
-        let code = r#"
-use core::ffi::c_void;
-extern "C" {
-    fn malloc(size: usize) -> *mut i8;
-    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
-    fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32;
-}
-static mut INPUT: *mut i8 = std::ptr::null_mut();
-unsafe fn update(dst: *mut c_void) -> i32 {
-    INPUT = b"abc\0" as *const u8 as *mut i8;
-    memcpy(dst, INPUT.add(1) as *const _, 2);
-    INPUT = malloc(32);
-    *INPUT = 1;
-    memcmp(INPUT as *const _, dst, 1);
-    memcmp(dst, INPUT as *const _, 1)
-}
-"#;
-        run_test(
-            code,
-            &[
-                "Box<[i8]>",
-                "Box::from(bytemuck::cast_slice",
-                ".as_ptr() as *const _",
-            ],
-            &["INPUT.add(", "malloc(32)"],
-        );
-        run_test(
-            &code.replace(
-                "memcpy(dst,",
-                "let p = dst as *mut *mut i8; *p.add(0) = INPUT; memcpy(dst,",
-            ),
-            &["malloc(32)"],
-            &["Box<[i8]>"],
-        );
-    }
-
-    #[test]
-    fn native_printf_borrows_an_offset_for_string_slots_only() {
-        let code = r#"
-extern "C" {
-    fn malloc(n: usize) -> *mut i8;
-    fn printf(fmt: *const i8, ...) -> i32;
-}
-static mut TEXT: *mut i8 = std::ptr::null_mut();
-unsafe fn print(i: usize) {
-    TEXT = malloc(20);
-    *TEXT = 0;
-    printf(b"%d %% %*.*s\0" as *const u8 as *const i8, 1, 2, 3, &mut *TEXT.add(i) as *mut i8);
-}
-"#;
-        run_test(
-            code,
-            &["Box<[i8]>", "TEXT.with_borrow(", "(i) as usize..].as_ptr()"],
-            &["TEXT.add(", "printf(TEXT.with_borrow("],
-        );
-        for excluded in [
-            code.replace("%*.*s", "%*.*n"),
-            code.replace("%*.*s", "%*.*ls"),
-            code.replace("fn printf", "#[link_name = \"other\"] fn printf"),
-        ] {
-            run_test(&excluded, &["malloc(20)"], &["Box<[i8]>"]);
-        }
-    }
-
-    #[test]
-    fn an_address_printed_as_an_integer_does_not_escape() {
-        let code = r#"
-extern "C" {
-    fn malloc(size: usize) -> *mut i64;
-    fn printf(fmt: *const i8, ...) -> i32;
-}
-static mut WORDS: *mut i64 = std::ptr::null_mut();
-unsafe fn init() {
-    WORDS = malloc(32);
-    *WORDS = 1;
-}
-unsafe fn show(mut i: i64) {
-    if i != 0 {
-        i = WORDS.offset(i as isize) as usize as i64;
-    }
-    let _ = std::fmt::format(format_args!("{}", i as i32));
-    printf(b"%d\0" as *const u8 as *const i8, i as i32);
-}
-"#;
-        run_test(
-            code,
-            &["Box<[i64]>", "(i as isize) as usize..].as_ptr() as usize"],
-            &["WORDS.offset("],
-        );
-        for alias in ["let _ = *(i as *const i64);", "let _ = || i as *const i64;"] {
-            run_test(
-                &code.replace("let _ =", &format!("{alias} let _ =")),
-                &["malloc(32)"],
-                &["Box<[i64]>"],
-            );
-        }
-    }
-
-    #[test]
-    fn keep_aliases_that_reinterpret_the_array_or_move_before_their_start() {
-        for usage in [
-            "let p = WORDS as *const u8; *p.add(1)",
-            "let p = WORDS.add(1); *p.offset(-1) as u8",
-        ] {
-            run_test(
-                &format!(
-                    r#"
-extern "C" {{ fn malloc(size: usize) -> *mut u32; }}
-static mut WORDS: *mut u32 = std::ptr::null_mut();
-unsafe fn load() -> u8 {{
-    WORDS = malloc(16);
-    {usage}
-}}
-"#
-                ),
-                &["malloc(16)"],
-                &["Box<[u32]>"],
-            );
-        }
-    }
-
-    #[test]
-    fn stored_cursor_borrows_the_global_until_the_scan_finishes() {
-        run_test(
-            r#"
-mod slice_cursor {
-    pub struct SliceCursor<'a, T>(pub &'a [T]);
-    impl<'a, T> SliceCursor<'a, T> {
-        pub fn new(s: &'a [T]) -> Self { Self(s) }
-        pub unsafe fn from_raw_parts(p: *const T, n: usize) -> Self { Self(std::slice::from_raw_parts(p, n)) }
-    }
-}
-extern "C" { fn malloc(n: usize) -> *mut i8; }
-static mut DATA: *mut i8 = std::ptr::null_mut();
-unsafe fn init() { DATA = malloc(16); }
-unsafe fn scan(i: usize) -> i8 {
-    let mut pos = slice_cursor::SliceCursor::from_raw_parts(DATA, 2_000_000);
-    let first = pos.0[0];
-    pos = slice_cursor::SliceCursor::from_raw_parts(DATA.add(i), 2_000_000);
-    pos.0[0] ^ first
-}
-"#,
-            &[
+                "RefCell<Option<Box<[u32]>>>",
+                "DATA.with_borrow_mut(",
                 "DATA.with_borrow(",
-                "SliceCursor::new(",
-                "let first = pos.0[0]",
             ],
-            &["from_raw_parts(DATA", "pos = DATA.with_borrow("],
+            &["static mut DATA:"],
         );
     }
 
     #[test]
-    fn global_byte_reads_borrow_files_and_keep_raw_descriptors() {
+    fn optional_elements_of_a_function_local_table() {
         run_test(
             r#"
-extern "C" {
-    fn malloc(n: usize) -> *mut i8;
-    fn read(fd: i32, dst: *mut i8, n: usize) -> isize;
-}
-static mut BUFFER: *mut i8 = std::ptr::null_mut();
-unsafe fn read_file(file: &std::fs::File, fd: i32) -> isize {
-    BUFFER = malloc(512);
-    *BUFFER = 0;
-    read(fd, BUFFER, 1);
-    read(std::os::fd::AsRawFd::as_raw_fd(file), BUFFER.offset(1), 511)
+unsafe fn put(i: usize, v: Box<[u8]>) -> Option<Box<[u8]>> {
+    struct Row { name: Option<Box<[u8]>> }
+    static mut TABLE: Option<Box<[Row]>> = None;
+    if TABLE.is_none() { TABLE = Some(Box::new([Row { name: None }])); }
+    let old = TABLE.as_deref_mut().unwrap()[i].name.take();
+    TABLE.as_deref_mut().unwrap()[i].name = Some(v);
+    old
 }
 "#,
-            &["Read::read(", "cast_slice_mut(", "as isize", "read(fd,"],
-            &["as_raw_fd(file)", "BUFFER.offset("],
+            &["RefCell<Option<Box<[Row]>>>", "TABLE.with_borrow_mut("],
+            &["static mut TABLE:"],
         );
     }
 
     #[test]
-    fn resizes_a_single_global_record_field() {
+    fn shared_local_views_of_a_boxed_field() {
         run_test(
             r#"
-struct Entry { offset: usize }
-impl Copy for Entry {}
-impl Clone for Entry { fn clone(&self) -> Entry { *self } }
-struct Table { rows: *mut Entry, len: usize }
-static mut TABLE: Table = (Table { rows: 0 as *mut Entry, len: 0 });
-extern "C" {
-    fn malloc(n: usize) -> *mut Entry;
-    fn realloc(p: *mut Entry, n: usize) -> *mut Entry;
+struct State { data: Option<Box<[u16]>>, n: usize }
+static mut STATE: State = State { data: None, n: 0 };
+unsafe fn init(x: Box<[u16]>) {
+    STATE.n = x.len();
+    STATE.data = Some(x);
 }
-unsafe fn append() {
-    TABLE.rows = malloc(64);
-    (*TABLE.rows.add(TABLE.len)).offset = 5;
-    TABLE.rows = realloc(TABLE.rows, 128);
+unsafe fn sum(i: usize) -> u16 {
+    let suffix = &STATE.data.as_ref().unwrap()[i..];
+    let last = STATE.n - i - 1;
+    suffix[last]
 }
 "#,
             &[
-                "rows: Box<[crate::Entry]>",
-                "TABLE.with_borrow_mut(",
-                ".resize(",
-                ".into_boxed_slice()",
+                "RefCell<State>",
+                "STATE.with_borrow(",
+                "let suffix = &STATE_",
             ],
-            &[".rows.add(", "realloc(TABLE_ref"],
+            &["static mut STATE:", "let suffix = STATE.with_borrow("],
         );
     }
 
     #[test]
-    fn keeps_selected_element_indices_across_calls() {
-        run_test(
-            r#"
-struct Entry { start: usize, end: usize }
-impl Copy for Entry {}
-impl Clone for Entry { fn clone(&self) -> Entry { *self } }
-struct Table { rows: *mut Entry, len: usize }
-static mut TABLE: Table = Table { rows: std::ptr::null_mut(), len: 0 };
-extern "C" { fn malloc(n: usize) -> *mut Entry; }
-unsafe fn setup() -> isize {
-    TABLE.rows = malloc(64);
-    (*TABLE.rows).start = 1;
-    0
-}
-fn read(e: &Entry) -> usize { e.start }
-unsafe fn scan() -> usize {
-    let mut p: *const Entry = std::ptr::null();
-    let i = setup();
-    p = &mut *TABLE.rows.offset(i) as *mut Entry;
-    let first = &*TABLE.rows.add(TABLE.len);
-    let direct = read(&*TABLE.rows.add(0));
-    (*p).end - (*p).start + first.start + direct
-}
-unsafe fn last() -> usize {
-    let mut p: *const Entry = std::ptr::null();
-    p = TABLE.rows.add(TABLE.len);
-    (*p).start
-}
-"#,
-            &[
-                "rows: Box<[crate::Entry]>",
-                "let mut p: usize = 0;",
-                "p = i as usize;",
-                "TABLE_ref.rows[p]",
-                "TABLE_ref.rows[first]",
-                "read(&",
-            ],
-            &[".rows.add(", ".rows.offset(", "*p", "as *mut Entry"],
-        );
-    }
-
-    #[test]
-    fn saved_element_does_not_follow_a_replaced_allocation() {
-        let code = r#"
-extern "C" { fn malloc(n: usize) -> *mut i32; }
-static mut DATA: *mut i32 = std::ptr::null_mut();
-unsafe fn reset() { DATA = malloc(16); }
-unsafe fn read() -> i32 {
-    DATA = malloc(16);
-    *DATA = 1;
-    let p = DATA.add(0);
-    *DATA = 2;
-    *p
-}
+    fn keep_escaping_or_invalidated_borrows() {
+        let setup = r#"
+static mut DATA: Option<Box<[u8]>> = None;
+unsafe fn init(x: Box<[u8]>) { DATA = Some(x); }
+unsafe fn indirect() { init(Box::new([42])); }
 "#;
-        run_test(code, &["Box<[i32]>", "DATA_ref[p]"], &["DATA.add(0)"]);
-        for replace in ["DATA = malloc(16);", "reset();"] {
-            run_test(
-                &code.replace("*DATA = 2;", &format!("{replace} *DATA = 2;")),
-                &["malloc(16)", "*p"],
-                &["Box<[i32]>"],
-            );
-        }
-    }
-
-    #[test]
-    fn escaped_or_modified_element_pointers_keep_raw_storage() {
-        for usage in [
-            "let p = &mut *DATA.add(i) as *mut i32; *p = 2;",
-            "let p = &*DATA.add(i); retain(p);",
-            "let p = &*DATA.add(i) as *const i32 as *const u8; let _ = *p;",
-            "let p = DATA.add(i); let _ = &raw const *p;",
+        for access in [
+            "unsafe fn escape() -> &'static [u8] { DATA.as_deref().unwrap() }",
+            "unsafe fn escape() -> &'static [u8] { return DATA.as_ref().unwrap(); }",
+            "unsafe fn escape() -> &'static [u8] { let view = DATA.as_deref().unwrap(); view }",
+            "unsafe fn escape() -> &'static [u8] { let view = DATA.as_deref().unwrap(); return view; }",
+            "unsafe fn get() -> u8 { let view = DATA.as_deref().unwrap(); DATA = None; view[0] }",
+            "unsafe fn get() -> u8 { let view = DATA.as_deref().unwrap(); indirect(); view[0] }",
         ] {
             run_test(
-                &format!(
-                    r#"
-extern "C" {{ fn malloc(n: usize) -> *mut i32; fn retain(p: *const i32); }}
-static mut DATA: *mut i32 = std::ptr::null_mut();
-unsafe fn load(i: usize) {{
-    DATA = malloc(64);
-    *DATA = 1;
-    {usage}
-}}
-"#
-                ),
-                &["malloc(64)"],
-                &["Box<[i32]>"],
+                &format!("{setup}{access}"),
+                &["static mut DATA:"],
+                &["DATA.with_borrow"],
             );
         }
     }
 
     #[test]
-    fn leaves_escaped_pointers_and_shared_record_types_unchanged() {
+    fn resize_vec_and_read_slice() {
         run_test(
             r#"
-extern "C" { fn malloc(n: usize) -> *mut i16; fn retain(p: *mut i16); }
-static mut BYTES: *mut i16 = 0 as *mut i16;
-struct Table { rows: *mut i16 }
-static mut TABLE: Table = Table { rows: 0 as *mut i16 };
-unsafe fn fill() {
-    BYTES = malloc(8);
-    *BYTES.offset(1) = 3;
-    retain(BYTES);
-    TABLE.rows = malloc(32);
-    *TABLE.rows.add(0) = 0;
+static mut DATA: Vec<u32> = Vec::new();
+unsafe fn push(v: u32) -> u32 {
+    DATA.resize(1, 0);
+    DATA.push(v);
+    DATA[0] = DATA.len() as u32;
+    DATA[1]
 }
-fn unrelated() -> Table { Table { rows: std::ptr::null_mut() } }
+unsafe fn head() -> u32 {
+    let view = DATA.as_slice();
+    view[0]
+}
 "#,
-            &["BYTES.get().offset(1)", "rows: *mut i16"],
-            &["Box<["],
+            &[
+                "RefCell<Vec<u32>>",
+                "DATA.with_borrow_mut(",
+                "DATA.with_borrow(",
+            ],
+            &["static mut DATA:"],
+        );
+    }
+
+    #[test]
+    fn copied_stable_string_references() {
+        run_test(
+            r#"
+static mut TEXT: &'static [u8] = b"";
+unsafe fn update(x: &'static [u8], i: usize) -> Option<&'static u8> {
+    TEXT = x;
+    let s = &TEXT[i..];
+    if s[0] == TEXT[0] { TEXT.first() } else { s.first() }
+}
+"#,
+            &[
+                "Cell<&'static [u8]>",
+                "TEXT.set(",
+                "TEXT.get().first()",
+                "&TEXT.get()[i..]",
+            ],
+            &["static mut TEXT", "RefCell", "as_array_of_cells()"],
+        );
+    }
+
+    #[test]
+    fn fallback_record_is_borrowed_through_the_last_read() {
+        run_test(
+            r#"
+struct Options { data: [u32; 8] }
+static mut DEFAULT: Options = Options { data: [0; 8] };
+unsafe fn update(mut opt: Option<&mut Options>, i: usize) -> u32 {
+    let field = (&mut (if opt.is_some() { opt.as_deref_mut() } else { Some(&mut DEFAULT) }).unwrap().data[i..]).first_mut();
+    let prior = *field.as_deref().unwrap();
+    *field.unwrap() += 1;
+    prior
+}
+"#,
+            &[
+                "RefCell<Options>",
+                "DEFAULT.with_borrow_mut(",
+                "let field =",
+            ],
+            &["static mut DEFAULT", "let field = DEFAULT.with_borrow_mut("],
+        );
+    }
+
+    #[test]
+    fn saved_views_after_initialization() {
+        run_test(
+            r#"
+unsafe fn update(data: Box<[i8]>, i: usize) -> i8 {
+    static mut DATA: Option<Box<[i8]>> = None;
+    drop(DATA.take());
+    DATA = Some(data);
+    DATA.as_mut().unwrap()[0] = 0;
+    let suffix = &DATA.as_deref().unwrap()[i..];
+    suffix[0]
+}
+"#,
+            &[
+                "RefCell<Option<Box<[i8]>>>",
+                "DATA.with_borrow_mut(",
+                "let suffix = &(*DATA_",
+            ],
+            &["static mut DATA:", "let suffix = DATA.with_borrow("],
+        );
+    }
+
+    #[test]
+    fn close_the_borrow_before_calls_that_may_reenter() {
+        let output = run_test(
+            r#"
+static mut BUF: Option<Box<[u8]>> = None;
+unsafe fn take() -> u8 { BUF.take().unwrap()[0] }
+unsafe fn choose(x: u8) -> u8 { x + take() }
+static mut N: u8 = 0;
+unsafe fn assign(n: &mut u8, x: u8) { *n = x + take(); }
+unsafe fn call() { assign(&mut N, BUF.as_mut().unwrap()[0]); }
+unsafe fn consume() -> u8 {
+    choose(BUF.as_mut().unwrap()[0])
+}
+unsafe fn new() -> Box<[u8]> { Box::new([take()]) }
+unsafe fn refresh() { BUF = Some(new()); }
+unsafe fn singleton() { BUF = Some(Box::new([take()])); }
+"#,
+            &[
+                "choose(BUF.with_borrow_mut(",
+                "let __crat_rhs_",
+                " = Some(new());",
+            ],
+            &[
+                "static mut BUF:",
+                "BUF_ref| choose(",
+                "*BUF_ref = Some(new())",
+            ],
+        );
+        assert!(
+            output
+                .split_whitespace()
+                .collect::<String>()
+                .contains("assign(N_ref,BUF.with_borrow_mut(")
+        );
+        run_test(
+            r#"
+static mut BUF: Option<Box<[u8]>> = None;
+unsafe fn replace() { BUF = None; }
+unsafe fn consume(x: &[u8]) -> u8 { replace(); x[0] }
+unsafe fn read() -> u8 { consume(BUF.as_deref().unwrap()) }
+"#,
+            &["static mut BUF:"],
+            &["BUF.with_borrow"],
+        );
+    }
+
+    #[test]
+    fn local_copy_finishes_before_the_next_resize() {
+        run_test(
+            r#"
+static mut DATA: Option<Box<[u8]>> = None;
+unsafe fn refresh() { DATA = Some(Box::new([1])); }
+unsafe fn copy() -> Box<[u8]> {
+    refresh();
+    let copy = {
+        let bytes = if DATA.is_none() { &[] } else { &DATA.as_ref().unwrap()[0..] };
+        let mut result = Vec::new();
+        result.extend_from_slice(bytes);
+        result.into_boxed_slice()
+    };
+    refresh();
+    copy
+}
+"#,
+            &[
+                "RefCell<Option<Box<[u8]>>>",
+                "DATA.with_borrow(",
+                "let bytes =",
+            ],
+            &["static mut DATA:", "let bytes = DATA.with_borrow("],
+        );
+    }
+
+    #[test]
+    fn scoped_view_can_replace_an_argument() {
+        run_test(
+            r#"
+static mut DATA: Option<Box<[u8]>> = None;
+unsafe fn read(mut arg: &[u8], x: Box<[u8]>) -> u8 {
+    DATA = Some(x);
+    if arg.is_empty() { arg = &DATA.as_ref().unwrap()[1..]; }
+    arg[0]
+}
+"#,
+            &[
+                "RefCell<Option<Box<[u8]>>>",
+                "DATA.with_borrow_mut(",
+                "let mut arg = arg;",
+            ],
+            &["static mut DATA:"],
+        );
+    }
+
+    #[test]
+    fn nested_arrays_in_copyable_records_mutate_the_record() {
+        run_test(
+            r#"
+struct Row { keys: [u32; 2] }
+impl Copy for Row {}
+impl Clone for Row { fn clone(&self) -> Row { *self } }
+static mut ROW: Row = Row { keys: [0; 2] };
+static mut TABLE: [Row; 3] = [Row { keys: [0; 2] }; 3];
+unsafe fn update(i: usize) -> [u32; 2] {
+    ROW.keys[i] += 1;
+    TABLE[0] = ROW;
+    TABLE[0].keys
+}
+"#,
+            &["RefCell<Row>", "ROW.with_borrow_mut(", "TABLE.with("],
+            &["static mut", "TABLE.get().with("],
+        );
+    }
+
+    #[test]
+    fn method_borrowing_a_shared_slice_slot_mutably() {
+        run_test(
+            r#"
+use std::io::Read;
+static mut INPUT: &'static [u8] = b"abc";
+unsafe fn consume(dst: &mut [u8]) -> usize { INPUT.read(dst).unwrap() }
+"#,
+            &["RefCell<&'static [u8]>", "INPUT.with_borrow_mut("],
+            &["static mut", "INPUT.get().read("],
+        );
+    }
+
+    #[test]
+    fn taking_the_owner_preserves_element_lifetimes() {
+        run_test(
+            r#"
+struct Entry<'a> { key: &'a [u8] }
+static mut TABLE: Option<Box<[Entry<'static>]>> = None;
+unsafe fn append(key: &'static [u8]) {
+    let mut rows = TABLE.take().unwrap_or_default().into_vec();
+    rows.push(Entry { key });
+    TABLE = Some(rows.into_boxed_slice());
+}
+unsafe fn key(i: usize) -> &'static [u8] {
+    TABLE.as_deref().unwrap()[i].key
+}
+"#,
+            &[
+                "RefCell<Option<Box<[Entry<'static>]>>>",
+                "TABLE.with_borrow_mut(",
+                "TABLE.with_borrow(",
+            ],
+            &["static mut TABLE:"],
         );
     }
 
@@ -2050,6 +1989,44 @@ unsafe fn g(x: &mut i32, y: &mut i32) { *x = 1; *y = 2; }
             code,
             &["thread_local", "std::cell::RefCell", ".with_borrow_mut("],
             &["static mut"],
+        );
+    }
+
+    #[test]
+    fn embedded_if_drops_its_guard_before_reentry() {
+        let output = run_test(
+            r#"
+static mut V: Vec<u8> = Vec::new();
+unsafe fn grow() -> usize { V.push(1); 1 }
+unsafe fn read() -> usize { 1 + if V.is_empty() { grow() } else { 0 } }
+unsafe fn read_else() -> usize { 1 + if V.is_empty() { grow() } else { V.len() } }
+unsafe fn pop() -> usize { 1 + if V.pop().is_some() { V.len() } else { grow() } }
+fn set(n: u8, v: &mut Vec<u8>) { v.push(n); }
+unsafe fn append() { set(if V.is_empty() { 1 } else { 0 }, &mut V); }
+"#,
+            &["RefCell<Vec<u8>>"],
+            &["static mut V:"],
+        );
+        let compact = output.split_whitespace().collect::<String>();
+        assert_eq!(compact.matches("1+ifV.with_borrow(").count(), 2, "{output}");
+        assert!(compact.contains("1+ifV.with_borrow_mut("), "{output}");
+        assert_eq!(compact.matches("{V.with_borrow(").count(), 2, "{output}");
+        assert!(
+            compact.contains("V.with_borrow_mut(|V_ref|set(if(*V_ref).is_empty()"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn if_let_preserves_bindings_from_the_scrutinee() {
+        run_test(
+            r#"
+static mut V: Vec<u8> = Vec::new();
+unsafe fn grow() -> u8 { V.push(1); 1 }
+unsafe fn read() -> u8 { 1 + if let Some(x) = V.first() { *x } else { grow() } }
+"#,
+            &["static mut V:"],
+            &["V.with_borrow"],
         );
     }
 

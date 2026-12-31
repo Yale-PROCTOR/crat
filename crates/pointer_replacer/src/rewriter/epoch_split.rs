@@ -43,6 +43,7 @@ pub(crate) struct PointerEpochSplitPlan {
     pub assignment_replacements: FxHashMap<HirId, EpochLetIntro>,
     // Dead scratch declarations and assignments.
     pub original_inits_to_remove: FxHashSet<HirId>,
+    stored_views: FxHashSet<HirId>,
     end_slots: end_slot::EndSlots,
     in_place_params: FxHashMap<LocalDefId, usize>,
     in_place_args: FxHashMap<HirId, usize>,
@@ -621,6 +622,11 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
         self.plan
             .partitions
             .collect(self.tcx, block, &mut self.plan.original_inits_to_remove);
+        for pair in block.stmts.windows(2) {
+            if let Some(id) = stored_view(self.tcx, pair) {
+                self.plan.stored_views.insert(id);
+            }
+        }
         intravisit::walk_block(self, block);
     }
 
@@ -628,6 +634,46 @@ impl<'tcx> Visitor<'tcx> for Driver<'_, 'tcx> {
         analyze_body(self.tcx, body, self.plan, self.skip_reused_locals);
         intravisit::walk_body(self, body);
     }
+}
+
+// A local that views a field sometimes becomes the temporary owning a
+// replacement buffer. Store the checked allocation directly into the field
+// and then refresh the view. Restrict both accesses to the same unchanged
+// receiver, so reading it twice cannot repeat a side effect.
+fn stored_view<'tcx>(tcx: TyCtxt<'tcx>, pair: &[hir::Stmt<'tcx>]) -> Option<HirId> {
+    use hir::ExprKind as E;
+    fn field(e: &hir::Expr<'_>) -> Option<(HirId, Symbol)> {
+        let E::Field(base, name) = e.kind else { return None };
+        let E::Unary(hir::UnOp::Deref, ptr) = base.kind else { return None };
+        Some((binding(ptr)?, name.name))
+    }
+    let (hir::StmtKind::Semi(first), hir::StmtKind::Semi(second)) = (pair[0].kind, pair[1].kind)
+    else {
+        return None;
+    };
+    let E::Assign(lhs, call, _) = first.kind else { return None };
+    let E::Assign(dst, src, _) = second.kind else { return None };
+    let view = binding(lhs)?;
+    let (owner, name) = field(dst)?;
+    let hir::Node::LetStmt(local) = tcx.parent_hir_node(view) else { return None };
+    let read = local.init?;
+    if binding(src)? != view
+        || field(read)? != (owner, name)
+        || super::growth::checked_allocation(tcx, call).is_none()
+        || captured(tcx, owner)
+        || !path_uses(tcx, Res::Local(owner))
+            .into_iter()
+            .filter(|&id| (read.span.lo()..second.span.hi()).contains(&tcx.hir_span(id).lo()))
+            .all(|id| {
+                matches!(
+                    parent(tcx, id).map(|e| e.kind),
+                    Some(E::Unary(hir::UnOp::Deref, _))
+                )
+            })
+    {
+        return None;
+    }
+    Some(first.hir_id)
 }
 
 fn analyze_body<'tcx>(
@@ -867,6 +913,26 @@ impl MutVisitor for EpochSplitApplier<'_, '_> {
     fn visit_block(&mut self, b: &mut Block) {
         mut_visit::walk_block(self, b);
 
+        if !self.plan.stored_views.is_empty() {
+            for i in 1..b.stmts.len() {
+                let (before, after) = b.stmts.split_at_mut(i);
+                if let StmtKind::Semi(first) = &mut before[i - 1].kind
+                    && self
+                        .ast_to_hir
+                        .local_map
+                        .get(&first.id)
+                        .is_some_and(|id| self.plan.stored_views.contains(id))
+                    && let StmtKind::Semi(second) = &mut after[0].kind
+                    && let ExprKind::Assign(view, _, _) = &mut first.kind
+                    && let ExprKind::Assign(dst, src, _) = &mut second.kind
+                {
+                    // view = new(n); field = view;  ->  field = new(n); view = field;
+                    std::mem::swap(view, dst);
+                    *src = view.clone();
+                }
+            }
+        }
+
         // replace base-changing assignments (`x = rhs;`) with epoch `let`s
         // (`let mut x_N: TY = rhs;`). the rhs is taken from the already-walked
         // statement, so nested renames are in place.
@@ -934,7 +1000,8 @@ pub fn rewrite_epoch_split(config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
     }
     plan.disjoint = disjoint::plan(tcx, config);
     block_loop::collect(config, tcx, &mut plan.disjoint);
-    let changed = !plan.partitions.statements.is_empty()
+    let changed = !plan.stored_views.is_empty()
+        || !plan.partitions.statements.is_empty()
         || !plan.path_renames.is_empty()
         || !plan.assignment_replacements.is_empty()
         || !plan.original_inits_to_remove.is_empty()

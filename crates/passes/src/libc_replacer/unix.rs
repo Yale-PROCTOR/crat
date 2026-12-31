@@ -454,7 +454,12 @@ fn lookup(
 
 // Keep the destination and its allocator intact. Lend a temporary C string
 // only to a direct consumer, never to a stored pointer or a write.
-fn account_string_read(tcx: TyCtxt<'_>, source: HirId, bytes: &str) -> Option<(HirId, Expr)> {
+fn account_string_read(
+    tcx: TyCtxt<'_>,
+    source: HirId,
+    bytes: &str,
+    views: &mut Vec<(HirId, String)>,
+) -> Option<(HirId, Expr)> {
     let call = parent_expr(tcx, source)?;
     if is_cstr_from_ptr(tcx, call) {
         if !matches!(parent_expr(tcx, call.hir_id)?.kind, hir::ExprKind::Call(..)) {
@@ -467,10 +472,16 @@ fn account_string_read(tcx: TyCtxt<'_>, source: HirId, bytes: &str) -> Option<(H
     }
     match (foreign_name(tcx, call)?.as_str(), call.kind) {
         ("strlen", hir::ExprKind::Call(_, [_])) => Some((call.hir_id, expr!("{bytes}.len()"))),
-        ("strcpy", hir::ExprKind::Call(_, [_, src])) if src.hir_id == source => Some((
-            source,
-            expr!("::std::ffi::CString::new({bytes}).unwrap().as_ptr()"),
-        )),
+        ("strcpy", hir::ExprKind::Call(_, [_, src])) if src.hir_id == source => {
+            // The destination can now be a slice owned by a record field.
+            // Give the string rewrite a view while keeping the raw ABI fallback.
+            let string = format!("::std::ffi::CString::new({bytes}).unwrap()");
+            views.push((
+                source,
+                format!("::bytemuck::cast_slice::<_, i8>({string}.as_bytes_with_nul())"),
+            ));
+            Some((source, expr!("{string}.as_ptr()")))
+        }
         _ => None,
     }
 }
@@ -579,6 +590,7 @@ impl TransformVisitor<'_> {
         let account = stmt.pat.hir_id;
         let name = tcx.hir_name(account);
         let mut replacements = Vec::new();
+        let mut views = Vec::new();
         let mut env = None;
         let mut ty = None;
         let mut bytemuck = false;
@@ -692,9 +704,14 @@ impl TransformVisitor<'_> {
                             "{name}.as_ref().map_or({fallback:?}.as_bytes(), |entry| {})",
                             bytes("entry")
                         );
-                        replacements.push(account_string_read(tcx, source.hir_id, &value)?);
+                        replacements.push(account_string_read(
+                            tcx,
+                            source.hir_id,
+                            &value,
+                            &mut views,
+                        )?);
                     } else {
-                        replacements.push(account_string_read(tcx, id, &bytes(&base))?);
+                        replacements.push(account_string_read(tcx, id, &bytes(&base), &mut views)?);
                     }
                 }
                 _ => return None,
@@ -707,7 +724,8 @@ impl TransformVisitor<'_> {
             self.statement_replacements.insert(set, capture);
             self.command_envs.insert(exec, key);
         }
-        self.bytemuck |= bytemuck;
+        self.bytemuck |= bytemuck || !views.is_empty();
+        self.option_views.extend(views);
         self.replacements.extend(replacements);
         Some(ty)
     }

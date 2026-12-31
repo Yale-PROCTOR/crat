@@ -256,7 +256,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let kind = self.output_arrays.parameters.get(&id)?;
         let ty = self.tcx.typeck(did).node_type(id);
         let elem = self.ty_name(ty.builtin_deref(true)?.builtin_deref(true)?);
-        let inner = if kind.is_optional() {
+        let inner = if *kind == PtrKind::OptBox {
+            format!("Option<Box<{elem}>>")
+        } else if kind.is_optional() {
             format!("Option<Box<[{elem}]>>")
         } else {
             format!("Box<[{elem}]>")

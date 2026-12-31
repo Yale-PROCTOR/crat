@@ -2,10 +2,13 @@
 
 use super::*;
 
+mod transfers;
+
 #[derive(Default)]
 pub(super) struct RecursiveLinks {
     pub(super) fields: FxHashSet<StructFieldSlot>,
     pub(super) moves: FxHashSet<HirId>,
+    pub(super) forwarded: FxHashMap<HirId, Symbol>,
     pub(super) snapshots: FxHashMap<HirId, Symbol>,
 }
 
@@ -15,6 +18,7 @@ struct Uses<'tcx> {
     calls: Vec<&'tcx hir::Expr<'tcx>>,
     initializers: FxHashMap<HirId, &'tcx hir::Expr<'tcx>>,
     returns: Vec<&'tcx hir::Expr<'tcx>>,
+    fields: Vec<&'tcx hir::Expr<'tcx>>,
     paths: FxHashMap<HirId, Vec<HirId>>,
 }
 
@@ -31,6 +35,7 @@ impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         match expr.kind {
+            hir::ExprKind::Field(..) => self.fields.push(expr),
             hir::ExprKind::Assign(lhs, rhs, _) => self.stores.push((lhs, rhs)),
             hir::ExprKind::Call(..) => self.calls.push(expr),
             hir::ExprKind::Ret(Some(value)) => self.returns.push(value),
@@ -80,7 +85,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         Some(field)
     }
 
-    pub(super) fn infer_recursive_links(&mut self, program: &RustProgram<'tcx>) {
+    pub(super) fn infer_recursive_links(
+        &mut self,
+        program: &RustProgram<'tcx>,
+        exposed: &FxHashSet<String>,
+    ) {
         let tcx = self.tcx;
         let mut candidates = FxHashMap::<_, FxHashSet<_>>::default();
         for field in local_struct_fields(tcx) {
@@ -110,7 +119,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         for fields in candidates.into_values() {
-            self.try_recursive_links(&uses, &fields);
+            if self.try_recursive_links(&uses, &fields).is_none() && fields.len() == 1 {
+                self.try_link_transfers(&uses, *fields.iter().next().unwrap(), exposed);
+            }
         }
     }
 

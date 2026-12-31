@@ -14,7 +14,6 @@ pub(super) struct FreshBuffers {
     pub(super) fields: FxHashSet<StructFieldSlot>,
     pub(super) markers: FxHashSet<HirId>,
     pub(super) callbacks: FxHashSet<HirId>,
-    pub(super) callback_args: FxHashSet<HirId>,
     pub(super) callback_calls: FxHashSet<HirId>,
     pub(super) reborrows: FxHashMap<HirId, Symbol>,
     pub(super) allocations: FxHashMap<HirId, PtrKind>,
@@ -213,13 +212,13 @@ fn byte_pointer(ty: ty::Ty<'_>) -> bool {
 
 // The raw bridge only needs to know where the length comes from. Replacing
 // a call also requires proving the wrapper does nothing else on success.
-fn checked_allocator(
+pub(in crate::rewriter) fn checked_allocator(
     tcx: TyCtxt<'_>,
     did: LocalDefId,
-    allocators: &FxHashSet<LocalDefId>,
+    allocators: Option<&FxHashSet<LocalDefId>>,
     resize: bool,
 ) -> Option<()> {
-    let body = tcx.hir_body_owned_by(did);
+    let body = tcx.hir_maybe_body_owned_by(did)?;
     let (mut stmts, ptr, cond, failure) = utils::hir::allocation_check(body)?;
     let size = callee_input_param_binding(tcx, did, usize::from(resize))?;
     if body.params.len() != 1 + usize::from(resize) || !tcx.typeck(did).node_type(size).is_usize() {
@@ -237,9 +236,13 @@ fn checked_allocator(
         let hir::StmtKind::Semi(e) = stmt.kind else { return None };
         let E::Ret(Some(call)) = e.kind else { return None };
         let E::Call(_, [bytes]) = call.kind else { return None };
+        let inner = hir_called_local_fn(tcx, call)?;
         if !utils::hir::tests_null(cond, ptr)
             || returns.pop()?.hir_id != call.hir_id
-            || !allocators.contains(&hir_called_local_fn(tcx, call)?)
+            || !match allocators {
+                Some(known) => known.contains(&inner),
+                None => checked_allocator(tcx, inner, None, false).is_some(),
+            }
             || !matches!(bytes.kind, E::Path(_))
             || hir_unwrapped_local_id(bytes) != Some(size)
         {
@@ -264,7 +267,8 @@ fn checked_allocator(
     };
     let E::Call(_, args) = hir_unwrap_casts(call).kind else { return None };
     let bytes = args.last()?;
-    if !hir_call_matches_foreign_name(tcx, call, if resize { "realloc" } else { "malloc" })
+    if (resize && hir_unwrapped_local_id(args.first()?) != Some(ptr))
+        || !hir_call_matches_foreign_name(tcx, call, if resize { "realloc" } else { "malloc" })
         || !matches!(bytes.kind, E::Path(_))
         || hir_unwrapped_local_id(bytes)? != size
     {
@@ -285,6 +289,12 @@ fn checked_allocator(
     } else {
         cond
     };
+    // An extracted diagnostic needs to be callable from outside the original frame.
+    if allocators.is_none() && tcx.hir_owner_nodes(ptr.owner).nodes.iter().any(|node| {
+        matches!(node.node, hir::Node::Expr(e) if failure.span.contains(e.span) && utils::hir::local_id(e).is_some())
+    }) {
+        return None;
+    }
     let exit = failure.expr.or_else(|| match failure.stmts.last()?.kind {
         hir::StmtKind::Semi(e) => Some(e),
         _ => None,
@@ -294,7 +304,10 @@ fn checked_allocator(
 
 // A C pointer copy can move an owner only if the source is dead afterwards,
 // including paths around a loop. MIR often copies into a temporary first.
-fn buffer_moves(tcx: TyCtxt<'_>, did: LocalDefId) -> FxHashSet<(HirId, rustc_span::Span)> {
+pub(super) fn buffer_moves(
+    tcx: TyCtxt<'_>,
+    did: LocalDefId,
+) -> FxHashSet<(HirId, rustc_span::Span)> {
     let body = tcx.mir_drops_elaborated_and_const_checked(did).borrow();
     let bindings: FxHashMap<_, _> = utils::ir::map_thir_to_mir(did, false, tcx)
         .binding_to_local
@@ -359,32 +372,6 @@ impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
     }
 }
 
-// Identify a closed optional callback parameter. C2Rust may wrap Some(f as fn(...))
-// in transmute when a C call adds const to both byte pointers. Neither cast is
-// needed once the source and destination agree on the new signature.
-fn getter_target<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    arg: &'tcx hir::Expr<'tcx>,
-) -> Option<(LocalDefId, HirId)> {
-    let mut some = arg;
-    if let E::Call(f, [inner]) = arg.kind
-        && let ty::FnDef(def, _) = tcx.typeck(arg.hir_id.owner).expr_ty(f).kind()
-        && tcx.is_diagnostic_item(rustc_span::sym::transmute, *def)
-    {
-        some = inner;
-    }
-    let E::Call(f, [target]) = some.kind else { return None };
-    let E::Path(hir::QPath::Resolved(_, ctor)) = f.kind else { return None };
-    let Res::Def(DefKind::Ctor(..), ctor) = ctor.res else { return None };
-    if !tcx.is_lang_item(tcx.parent(ctor), LangItem::OptionSome) {
-        return None;
-    }
-    let target = hir_unwrap_casts(target);
-    let E::Path(hir::QPath::Resolved(_, path)) = target.kind else { return None };
-    let Res::Def(DefKind::Fn, def) = path.res else { return None };
-    Some((def.as_local()?, target.hir_id))
-}
-
 impl<'tcx> TransformVisitor<'_, 'tcx> {
     fn getter_targets(
         &self,
@@ -420,7 +407,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 return None;
             }
             let arg = args.get(index)?;
-            let (target, site) = getter_target(tcx, arg)?;
+            let (target, site) = callbacks::optional_target(tcx, arg)?;
             let target_sig = tcx.fn_sig(target).instantiate_identity().skip_binder();
             if target_sig.abi != sig.abi
                 || target_sig.safety != sig.safety
@@ -552,14 +539,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             })
     }
 
-    fn buffer_use(&self, path: HirId, kind: PtrKind) -> bool {
+    pub(super) fn buffer_use(&self, path: HirId, kind: PtrKind) -> bool {
         let path = raw_argument(self.tcx, path);
         let writable = kind.is_mut();
         let tcx = self.tcx;
         let Some(expr) = parent_expr(tcx, path) else { return false };
         match expr.kind {
             E::Unary(hir::UnOp::Deref, _) if writable => {
-                tcx.typeck(path.owner).expr_ty(expr) == tcx.types.i8
+                ty_is_byte_sized_raw_inner(tcx.typeck(path.owner).expr_ty(expr))
                     && !matches!(
                         parent_expr(tcx, expr.hir_id).map(|e| e.kind),
                         Some(E::AddrOf(..))
@@ -571,7 +558,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             E::MethodCall(m, base, [offset], _)
                 if (writable || !hir_expr_is_syntactically_negative(tcx, offset))
                     && base.hir_id == path
-                    && byte_pointer(tcx.typeck(path.owner).expr_ty(expr))
+                    && ty_is_raw_byte_pointer(tcx.typeck(path.owner).expr_ty(expr))
                     && matches!(m.ident.as_str(), "offset" | "add") =>
             {
                 self.buffer_use(expr.hir_id, kind)
@@ -676,7 +663,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         }
         for (&did, info) in &self.alloc_wrappers {
             if matches!(info, AllocWrapperInfo::Bytes { bytes_param: 0 })
-                && checked_allocator(tcx, did, &flow.allocators, false).is_some()
+                && checked_allocator(tcx, did, Some(&flow.allocators), false).is_some()
             {
                 flow.allocators.insert(did);
             }
@@ -688,7 +675,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     ptr_param: 0,
                     bytes_param: 1
                 }
-            ) && checked_allocator(tcx, did, &flow.allocators, true).is_some()
+            ) && checked_allocator(tcx, did, Some(&flow.allocators), true).is_some()
             {
                 flow.growers.insert(did);
             }
@@ -996,9 +983,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     .annotation_decisions
                     .insert(id, vec![Some(PtrKind::Slice(false))]);
                 self.fresh_buffers.callbacks.insert(id);
-                self.fresh_buffers
-                    .callback_args
-                    .extend(&flow.callbacks[&id]);
+                self.callbacks.constructors.extend(&flow.callbacks[&id]);
                 self.fresh_buffers.callback_calls.extend(
                     flow.calls
                         .iter()
@@ -1056,7 +1041,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     }
 }
 
-fn raw_argument(tcx: TyCtxt<'_>, mut path: HirId) -> HirId {
+pub(super) fn raw_argument(tcx: TyCtxt<'_>, mut path: HirId) -> HirId {
     while let Some(expr) = parent_expr(tcx, path)
         && matches!(expr.kind, E::Cast(..))
         && tcx.typeck(path.owner).expr_ty(expr).is_raw_ptr()

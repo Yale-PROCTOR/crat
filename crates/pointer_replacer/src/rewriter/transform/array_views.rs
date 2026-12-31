@@ -57,7 +57,7 @@ fn indexed_owner(
     Some((utils::hir::local_id(base)?, field.hir_id))
 }
 
-fn view_binding(tcx: TyCtxt<'_>, call: HirId) -> Option<HirId> {
+pub(super) fn view_binding(tcx: TyCtxt<'_>, call: HirId) -> Option<HirId> {
     match tcx.parent_hir_node(call) {
         hir::Node::LetStmt(local) => {
             let hir::PatKind::Binding(_, id, _, None) = local.pat.kind else { return None };
@@ -148,7 +148,7 @@ pub(super) fn fill_view(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> Option<HirId> 
     .then_some(view.hir_id)
 }
 
-fn tail<'a>(mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
+pub(super) fn tail<'a>(mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
     loop {
         e = match e.kind {
             hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr?,

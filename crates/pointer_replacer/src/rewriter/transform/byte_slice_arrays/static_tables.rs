@@ -101,7 +101,7 @@ fn array_base<'a>(value: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
     }
 }
 
-fn literal(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<String> {
+pub(super) fn literal(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<String> {
     let lit = array_base(value);
     let hir::ExprKind::Lit(l) = lit.kind else { return None };
     if !matches!(&l.node, LitKind::ByteStr(s, _) if s.last() == Some(&0)) {

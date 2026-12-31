@@ -117,6 +117,33 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 return Some(copy);
             }
             if ptr1.ty == ptr2.ty
+                && is_i8_or_u8(ptr1.ty, self.tcx)
+                && let Some(offset) = ptr1.offset
+                && matches!(
+                    utils::ast::unwrap_paren(ptr1.array).kind,
+                    ExprKind::Field(..)
+                )
+                && let Some(input) = self.ast_to_hir.get_expr(s2.id, self.tcx)
+                && !self.overlaps_mutable_input(input, &[P(s1.clone())])
+            {
+                // An append may read the offset and length through the same
+                // optional records that supply the byte buffers.
+                let dst = pprust::expr_to_string(ptr1.array);
+                let offset = pprust::expr_to_string(offset);
+                let src = ptr2.slice(false);
+                let n = pprust::expr_to_string(n);
+                return Some(utils::expr!(
+                    "{{
+                        let (___dst, ___len) = (({offset}) as usize, ({n}) as usize);
+                        (&mut ({dst}))[___dst..][..___len].copy_from_slice(&({src})[..___len]);
+                    }}"
+                ));
+            }
+            if ptr1.ty == ptr2.ty
+                && self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, hir_n.hir_id.owner.def_id),
+                    ptr1.ty,
+                )
                 && let Some(len_expr) =
                     self.get_len_from_size(n, ptr1.ty, hir_n.hir_id.owner.def_id)
             {
@@ -545,19 +572,29 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         n: &Expr,
         owner: LocalDefId,
     ) -> Option<Expr> {
-        if dst.ty != src.ty || !dst.ty.is_numeric() {
+        if dst.ty != src.ty
+            || !self
+                .tcx
+                .type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, owner), dst.ty)
+        {
             return None;
         }
         let to = dst.copy_range()?;
         let from = src.copy_range()?;
-        if self.copy_place(from.base)? != self.copy_place(to.base)? {
-            return None;
-        }
         let count = if is_i8_or_u8(dst.ty, self.tcx) {
             pprust::expr_to_string(n)
         } else {
             pprust::expr_to_string(&self.get_len_from_size(n, dst.ty, owner)?)
         };
+        if dst.slice_expr.is_none()
+            && src.slice_expr.is_none()
+            && let Some(copy) = self.copy_record_bytes(&to, &from, &count)
+        {
+            return Some(copy);
+        }
+        if self.copy_place(from.base)? != self.copy_place(to.base)? {
+            return None;
+        }
         let base = pprust::expr_to_string(to.base);
         // A reborrowed cursor can step behind its current position.
         // Move a temporary to the earlier endpoint before taking a slice.
@@ -582,6 +619,41 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
+    // Indexing the same table twice borrows the entire slice, even when the
+    // chosen records are distinct. Capture the indices and byte counts first.
+    fn copy_record_bytes(
+        &self,
+        to: &CopyRange<'_>,
+        from: &CopyRange<'_>,
+        count: &str,
+    ) -> Option<Expr> {
+        let (rows, dst_index, field) = to.indexed_field()?;
+        let (other, src_index, source_field) = from.indexed_field()?;
+        if field != source_field || self.copy_place(rows)? != self.copy_place(other)? {
+            return None;
+        }
+        let table = self.ast_to_hir.get_expr(rows.id, self.tcx)?;
+        let table_ty = self.tcx.typeck(table.hir_id.owner).expr_ty(table);
+        utils::ir::buffer_element(self.tcx, table_ty)?;
+        let rows = pprust::expr_to_string(rows);
+        let dst = to.position(false);
+        let src = from.position(false);
+        Some(utils::expr!(
+            "{{
+                let (___i, ___dst, ___j, ___src, ___len) =
+                    ({dst_index}, {dst}, {src_index}, {src}, ({count}) as usize);
+                let ___rows = &mut ({rows})[..];
+                if ___i == ___j {{
+                    ___rows[___i].{field}.copy_within(___src..___src + ___len, ___dst);
+                }} else {{
+                    let [___to, ___from] = ___rows.get_disjoint_mut([___i, ___j]).unwrap();
+                    ___to.{field}[___dst..___dst + ___len]
+                        .copy_from_slice(&___from.{field}[___src..___src + ___len]);
+                }}
+            }}"
+        ))
+    }
+
     // An explicit (*s).field and an auto-dereferenced s.field denote the
     // same place for references and boxes. Other Deref impls can run code.
     fn copy_place(&self, base: &Expr) -> Option<(Res, Vec<Symbol>)> {
@@ -600,6 +672,30 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                     }
                     fields.push(name.name);
                     expr = owner;
+                }
+                hir::ExprKind::MethodCall(unwrap, view, fallback, _) => {
+                    // Nullable slices generated by pointer can use an empty
+                    // fallback. Other defaults need not be the same buffer.
+                    match (unwrap.ident.as_str(), fallback) {
+                        ("unwrap", []) => {}
+                        ("unwrap_or", [empty])
+                            if matches!(empty.kind, hir::ExprKind::AddrOf(_, _, array)
+                                if matches!(array.kind, hir::ExprKind::Array([]))) => {}
+                        _ => return None,
+                    }
+                    let hir::ExprKind::MethodCall(method, slot, [], _) = view.kind else {
+                        return None;
+                    };
+                    let ty::Adt(adt, args) = typeck.expr_ty(slot).peel_refs().kind() else {
+                        return None;
+                    };
+                    if !matches!(method.ident.as_str(), "as_deref" | "as_deref_mut")
+                        || !utils::ir::is_option(adt.did(), self.tcx)
+                        || !(args.type_at(0).is_box() || args.type_at(0).is_ref())
+                    {
+                        return None;
+                    }
+                    expr = slot;
                 }
                 hir::ExprKind::Unary(hir::UnOp::Deref, inner)
                     if typeck.expr_ty(inner).is_ref() || typeck.expr_ty(inner).is_box() =>
@@ -677,7 +773,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 offset: None,
             });
         }
-        if matches!(call.seg.ident.as_str(), "offset" | "add")
+        if matches!(call.seg.ident.as_str(), "offset" | "add" | "wrapping_add")
             && call.args.len() == 1
             && let Some((array, ty)) =
                 utils::ir::array_of_as_ptr(&call.receiver, &self.ast_to_hir, self.tcx)
@@ -733,7 +829,49 @@ struct CopyRange<'e> {
     relative: bool,
 }
 
-impl CopyRange<'_> {
+impl<'e> CopyRange<'e> {
+    fn slice(base: &'e Expr, mut offset: Option<&'e Expr>, relative: bool) -> Option<Self> {
+        let mut base = utils::ast::unwrap_paren(base);
+        loop {
+            match &base.kind {
+                ExprKind::AddrOf(BorrowKind::Ref, _, value) => {
+                    base = utils::ast::unwrap_paren(value)
+                }
+                ExprKind::Index(array, index, _) => {
+                    let ExprKind::Range(start, None, _) = &utils::ast::unwrap_paren(index).kind
+                    else {
+                        return None;
+                    };
+                    if start.is_some() && offset.is_some() {
+                        return None;
+                    }
+                    offset = offset.or(start.as_deref());
+                    base = utils::ast::unwrap_paren(array);
+                }
+                _ => break,
+            }
+        }
+        Some(CopyRange {
+            base,
+            offset,
+            relative,
+        })
+    }
+
+    fn indexed_field(&self) -> Option<(&Expr, String, Symbol)> {
+        let ExprKind::Field(row, field) = &self.base.kind else { return None };
+        let ExprKind::Index(rows, index, _) = &utils::ast::unwrap_paren(row).kind else {
+            return None;
+        };
+        let mut index = format!("({}) as usize", pprust::expr_to_string(index));
+        // Pointer sometimes expresses rows[i] as (&rows[i..])[0].
+        let range = CopyRange::slice(rows, None, false)?;
+        if range.offset.is_some() {
+            index = format!("{} + {index}", range.position(false));
+        }
+        Some((range.base, index, field.name))
+    }
+
     fn position(&self, signed: bool) -> String {
         let ty = if signed { "isize" } else { "usize" };
         match self.offset {
@@ -804,30 +942,7 @@ impl ArrayPtr<'_, '_> {
             base = utils::ast::unwrap_paren(&view.receiver);
             offset = Some(index);
         }
-        loop {
-            match &base.kind {
-                ExprKind::AddrOf(BorrowKind::Ref, _, value) => {
-                    base = utils::ast::unwrap_paren(value)
-                }
-                ExprKind::Index(array, index, _) => {
-                    let ExprKind::Range(start, None, _) = &utils::ast::unwrap_paren(index).kind
-                    else {
-                        return None;
-                    };
-                    if start.is_some() && offset.is_some() {
-                        return None;
-                    }
-                    offset = offset.or(start.as_deref());
-                    base = utils::ast::unwrap_paren(array);
-                }
-                _ => break,
-            }
-        }
-        Some(CopyRange {
-            base,
-            offset,
-            relative,
-        })
+        CopyRange::slice(base, offset, relative)
     }
 
     fn same_array(&self, other: &Self) -> bool {

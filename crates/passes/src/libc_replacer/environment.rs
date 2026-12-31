@@ -465,8 +465,7 @@ impl TransformVisitor<'_> {
                     expr!("()")
                 }
                 ("memcpy", [_, src, _])
-                    if pointer_source(src) == id
-                        && matches!(tcx.parent_hir_node(call.hir_id), hir::Node::Stmt(_)) =>
+                    if pointer_source(src) == id && discards_call_result(tcx, call.hir_id) =>
                 {
                     let [dst, _, n] = *args.get(&call.hir_id)? else { return None };
                     let dst = self.c_byte_slice_mut(dst)?;

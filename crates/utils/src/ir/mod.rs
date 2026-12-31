@@ -71,10 +71,14 @@ pub fn path_uses(tcx: TyCtxt<'_>, target: Res) -> Vec<HirId> {
     uses.1
 }
 
-pub(crate) fn buffer_element<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+pub fn buffer_element<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
     match ty.peel_refs().kind() {
         ty::Array(elem, _) | ty::Slice(elem) => Some(*elem),
         ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did()) => Some(args.type_at(0)),
+        ty::Adt(def, args) if def.is_box() => match args.type_at(0).kind() {
+            ty::Slice(elem) => Some(*elem),
+            _ => None,
+        },
         _ => None,
     }
 }

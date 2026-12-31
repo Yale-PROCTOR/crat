@@ -166,6 +166,20 @@ struct TransformVisitor<'tcx> {
     forwarding: variadic::Forwarding,
 }
 
+// Pointer can hoist borrows into a block whose final expression is the call.
+// A slice operation returns () instead of the original destination pointer.
+fn discards_call_result(tcx: TyCtxt<'_>, id: HirId) -> bool {
+    for (_, parent) in tcx.hir_parent_iter(id) {
+        match parent {
+            hir::Node::Block(_) => continue,
+            hir::Node::Expr(e) if matches!(e.kind, hir::ExprKind::Block(_, None)) => continue,
+            hir::Node::Stmt(stmt) => return matches!(stmt.kind, hir::StmtKind::Semi(_)),
+            _ => return false,
+        }
+    }
+    false
+}
+
 impl MutVisitor for TransformVisitor<'_> {
     fn visit_local(&mut self, local: &mut Local) {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
@@ -293,8 +307,11 @@ impl MutVisitor for TransformVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
         self.counter_word(expr);
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
-            && let Some(replacement) = self.replacements.remove(id)
+            && let Some(mut replacement) = self.replacements.remove(id)
         {
+            if self.option_views.contains_key(id) {
+                replacement.id = expr.id;
+            }
             *expr = replacement;
             return;
         }
@@ -504,9 +521,7 @@ impl MutVisitor for TransformVisitor<'_> {
                 }
                 "strncpy" => {
                     if let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
-                        && let rustc_hir::Node::Stmt(stmt) =
-                            self.tcx.parent_hir_node(hir_expr.hir_id)
-                        && matches!(stmt.kind, rustc_hir::StmtKind::Semi(_))
+                        && discards_call_result(self.tcx, hir_expr.hir_id)
                         && let [arg1, arg2, arg3] = args.as_slice()
                         && let Some(e) = self.transform_strncpy(arg1, arg2, arg3)
                     {
@@ -519,9 +534,19 @@ impl MutVisitor for TransformVisitor<'_> {
                         *expr = e;
                     }
                 }
-                "memcpy" => {
-                    let [arg1, arg2, arg3] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_memcpy(arg1, arg2, arg3) {
+                name @ ("memcpy" | "memmove") => {
+                    let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx) else { return };
+                    if foreign_name(self.tcx, call).is_none()
+                        || !discards_call_result(self.tcx, call.hir_id)
+                    {
+                        return;
+                    }
+                    let [arg1, arg2, arg3] = args.as_slice() else { return };
+                    if name == "memmove" {
+                        if let Some(e) = self.transform_memmove(arg1, arg2, arg3) {
+                            *expr = e;
+                        }
+                    } else if let Some(e) = self.transform_memcpy(arg1, arg2, arg3) {
                         *expr = e;
                     } else if let ExprKind::MethodCall(ptr) =
                         &utils::ast::unwrap_cast_and_paren(arg1).kind
@@ -530,10 +555,6 @@ impl MutVisitor for TransformVisitor<'_> {
                             unwrap_paren(arg3).kind,
                             ExprKind::Path(..) | ExprKind::Lit(..)
                         )
-                        && let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
-                        && foreign_name(self.tcx, call).is_some()
-                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
-                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
                         && let Some(src) = self.conditional_bytes(arg2, false)
                         && let Some(dst) = self.c_byte_slice_mut(arg1)
                         && let Some(input) = self.ast_to_hir.get_expr(arg2.id, self.tcx)
@@ -548,23 +569,9 @@ impl MutVisitor for TransformVisitor<'_> {
                         );
                     }
                 }
-                "memmove" => {
-                    // A slice copy doesn't return the destination pointer.
-                    if let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
-                        && foreign_name(self.tcx, call).is_some()
-                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
-                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
-                        && let [arg1, arg2, arg3] = args.as_slice()
-                        && let Some(e) = self.transform_memmove(arg1, arg2, arg3)
-                    {
-                        *expr = e;
-                    }
-                }
                 "memset" => {
-                    // Slice fill returns (), while memset returns its destination.
                     if let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
-                        && let hir::Node::Stmt(stmt) = self.tcx.parent_hir_node(call.hir_id)
-                        && matches!(stmt.kind, hir::StmtKind::Semi(_))
+                        && discards_call_result(self.tcx, call.hir_id)
                         && let [arg1, arg2, arg3] = args.as_slice()
                         && let Some(e) = self.transform_memset(arg1, arg2, arg3)
                     {

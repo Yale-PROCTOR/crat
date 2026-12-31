@@ -386,11 +386,15 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let tcx = self.tcx;
         let Some((did, idx)) = param_index_for_binding(tcx, id) else { return };
         let kind = PtrKind::Ref(true);
-        self.sig_decs
-            .data
-            .get_mut(&did)
-            .unwrap()
-            .set_input_dec(idx, Some(kind));
+        let sig = self.sig_decs.data.get_mut(&did).unwrap();
+        sig.set_input_dec(idx, Some(kind));
+        // A raw receiver had no declared borrowing lifetime. Once recovered,
+        // a returned view tied to this record needs a matching input.
+        if let Some(lifetime) = sig.output_lifetime
+            && !sig.input_lifetimes.contains(&Some(lifetime))
+        {
+            sig.input_lifetimes[idx] = Some(lifetime);
+        }
         self.set_ownership_binding(id, kind, DecisionReason::ReturnBorrowLifetimePlan);
         for path in path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id())) {
             if let Some(call) = parent_expr(tcx, path)

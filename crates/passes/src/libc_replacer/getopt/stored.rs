@@ -161,11 +161,13 @@ impl Sites<'_> {
         };
         let mut uses = slots.into_iter();
         while let Some(id) = uses.next() {
-            if !reachable.contains(&id.owner.def_id) {
+            let usage = use_of(tcx, id)?;
+            // A diagnostic in an uncalled allocation wrapper still reads the
+            // saved string. It needs its length, but no option-parser state.
+            if !reachable.contains(&id.owner.def_id) && !is_cstr_from_ptr(tcx, usage) {
                 return None;
             }
             let name = self.text(tcx.hir_expect_expr(id))?;
-            let usage = use_of(tcx, id)?;
             match usage.kind {
                 E::Assign(lhs, value, _) if lhs.hir_id == id => {
                     if same_array(value) {
@@ -194,6 +196,14 @@ impl Sites<'_> {
                     } else {
                         plan.edits.insert(usage.hir_id, expr!("{name}.is_empty()"));
                     }
+                }
+                E::MethodCall(m, _, _, _)
+                    if matches!(m.ident.as_str(), "as_ref" | "add" | "offset") =>
+                {
+                    self.read_view(tcx, plan, id, name, false)?;
+                }
+                E::Unary(hir::UnOp::Deref, _) => {
+                    self.read_view(tcx, plan, id, name, false)?;
                 }
                 // Keep pointer identity for comparisons against a built-in
                 // string. Equal user-provided bytes need not mean the same mode.
@@ -406,6 +416,9 @@ fn read_only_string_arg(tcx: TyCtxt<'_>, call: &hir::Expr<'_>, id: HirId) -> boo
         .expr_ty(callee)
         .fn_sig(tcx)
         .skip_binder();
+    if matches!(name.as_str(), "memcpy" | "memmove" | "memcmp") && index == 1 {
+        return true;
+    }
     match sig.inputs().get(index) {
         Some(ty) => {
             matches!(ty.kind(), TyKind::RawPtr(elem, Mutability::Not) if *elem == tcx.types.i8)

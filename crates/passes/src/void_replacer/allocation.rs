@@ -182,14 +182,25 @@ fn analyze<'tcx>(
 // Push one caller's concrete element through a nested call or conditional
 // expression. Commit the edits together only if every branch is compatible.
 fn specialize<'tcx>(
-    typeck: &ty::TypeckResults<'tcx>,
+    tcx: TyCtxt<'tcx>,
     e: &'tcx hir::Expr<'tcx>,
     calls: &FxHashMap<HirId, Option<usize>>,
     elem: ty::Ty<'tcx>,
     name: &str,
     edits: &mut Plan,
 ) -> Option<()> {
-    let mut recurse = |e| specialize(typeck, e, calls, elem, name, edits);
+    let typeck = tcx.typeck(e.hir_id.owner);
+    // A null input to a resizing wrapper imposes no element constraint.
+    // Type it from the result just like an allocation with no input.
+    if let ty::RawPtr(_, m) = typeck.expr_ty(e).kind()
+        && is_null(tcx, e)
+    {
+        edits
+            .replace
+            .insert(e.hir_id, format!("0 as {}", pointer(*m, name)));
+        return Some(());
+    }
+    let mut recurse = |e| specialize(tcx, e, calls, elem, name, edits);
     match e.kind {
         E::Block(block, _) => recurse(block.expr?),
         E::If(_, yes, Some(no)) => {
@@ -267,10 +278,11 @@ fn instantiate<'tcx>(
     let mut name = String::new();
     utils::ir::format_mir_ty(&mut name, *elem, tcx).ok()?;
     let mut edits = Plan::default();
-    specialize(typeck, root, calls, *elem, &name, &mut edits)?;
+    specialize(tcx, root, calls, *elem, &name, &mut edits)?;
     if matches!(typeck.expr_ty(root).kind(),ty::RawPtr(_,k) if k==m) {
         plan.strip.insert(target.hir_id);
     }
+    plan.replace.extend(edits.replace);
     plan.args.extend(edits.args);
     plan.types.extend(edits.types);
     plan.strip.extend(edits.strip);
@@ -377,6 +389,40 @@ mod tests {
             "release::<*mut i8>(q)",
         ] {
             assert!(s.contains(piece), "{s}");
+        }
+    }
+
+    #[test]
+    fn null_base_is_specialized_from_the_allocation_result() {
+        let s = check(
+            r#"
+            use std::ffi::c_void as V;
+            extern "C" { fn realloc(p: *mut V, n: usize) -> *mut V; }
+            unsafe fn resize(p: *mut V, n: usize) -> *mut V { realloc(p, n) }
+            const EMPTY: *mut V = 0 as *mut V;
+            const SENTINEL: *mut V = 1 as *mut V;
+            unsafe fn table(n: usize) -> *mut *mut u8 {
+                resize(EMPTY, n) as *mut *mut u8
+            }
+            unsafe fn choose(n: usize, p: *mut i32, init: bool) -> *mut i32 {
+                resize(if init { 0 as *const V as *mut V } else { p as *mut V }, n) as *mut i32
+            }
+            unsafe fn words(n: usize) -> *mut u16 {
+                resize(std::ptr::null_mut(), n) as *mut u16
+            }
+            unsafe fn other(n: usize) -> *mut u64 {
+                resize(SENTINEL, n) as *mut u64
+            }
+        "#,
+            &[],
+        );
+        for instance in [
+            "resize::<*mut u8>(0 as *mut *mut u8, n)",
+            "resize::<i32>(if init { 0 as *mut i32 } else { p }, n)",
+            "resize::<u16>(0 as *mut u16, n)",
+            "resize::<::core::ffi::c_void>(SENTINEL, n) as *mut u64",
+        ] {
+            assert!(s.contains(instance), "{s}");
         }
     }
 

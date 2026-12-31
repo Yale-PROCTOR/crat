@@ -34,9 +34,9 @@ pub mod utils;
 pub use analyses::ownership::whole_program::OwnershipSolver;
 pub use rewriter::{
     BytemuckDependency, Config, InitialPointerDecisions, PointerDecisionOptions, PtrKind,
-    SigDecision, SigDecisions, initial_pointer_decisions, replace_local_borrows,
-    rewrite_array_local_provenance, rewrite_epoch_split, rewrite_struct_arrays,
-    rewrite_struct_param_fields,
+    SigDecision, SigDecisions, has_global_array_candidates, initial_pointer_decisions,
+    replace_local_borrows, rewrite_array_local_provenance, rewrite_epoch_split,
+    rewrite_global_arrays, rewrite_struct_arrays, rewrite_struct_param_fields,
 };
 
 #[cfg(test)]
