@@ -4525,3 +4525,222 @@ unsafe fn inspect()->i32 {
         &["BorrowedFd"],
     );
 }
+
+const CHECKED_OUTPUTS: &str = r#"
+extern "C" {
+    fn __fpending(s: *mut FILE) -> usize;
+    fn __errno_location() -> *mut i32;
+    fn _exit(code: i32) -> !;
+}
+const EOF: i32 = -1;
+const EBADF: i32 = 9;
+unsafe fn finish(s: *mut FILE) -> i32 {
+    let pending = __fpending(s) != 0;
+    let failed = ferror(s) != 0;
+    let closed = fclose(s) != 0;
+    if failed || closed && (pending || *__errno_location() != EBADF) {
+        if !closed { *__errno_location() = 0; }
+        return EOF;
+    }
+    return 0;
+}
+unsafe fn report() {
+    if finish(stdout) != 0 && *__errno_location() != 32 {
+        fputc(33, stderr);
+        _exit(2);
+    }
+    if finish(stderr) != 0 { _exit(3); }
+}
+static __CRAT_ATEXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn __crat_before_exit(status: i32) -> i32 {
+    if __CRAT_ATEXIT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
+        unsafe { report() };
+    }
+    status
+}
+unsafe fn run() {
+    putchar(65);
+    ::std::process::exit(__crat_before_exit(0));
+}
+"#;
+
+#[test]
+fn checked_outputs_in_terminal_hook() {
+    run_test(
+        &(CHECKED_OUTPUTS.to_string() + "unsafe fn other() { finish(stdin); _exit(4); }"),
+        &[
+            "crate::c_lib::STDOUT_ERROR = 1",
+            "crate::c_lib::STDERR_ERROR = 1",
+            "let ___failed = crate::c_lib::STDOUT_ERROR != 0",
+            "let ___failed = crate::c_lib::STDERR_ERROR != 0",
+            "match ::std::io::Write::flush",
+            "::nix::errno::Errno::set_raw(0)",
+            "e.raw_os_error().unwrap_or(0)",
+            "__errno_location() != 32",
+            "::std::process::exit(2)",
+            "::std::process::exit(3)",
+            "_exit(4)",
+            "finish(stdin)",
+        ],
+        &[
+            "let _ = ::std::io::Write::flush",
+            "finish(stdout)",
+            "finish(stderr)",
+            "_exit(2)",
+            "_exit(3)",
+        ],
+    );
+}
+
+#[test]
+fn terminal_output_failure_discards_a_pending_retry_only_on_the_failure_path() {
+    let source = CHECKED_OUTPUTS.to_string()
+        + r#"
+extern "C" {
+    fn __fpurge(s: *mut FILE);
+    fn error(code: i32, err: i32, fmt: *const i8, ...);
+}
+unsafe fn discard(s: *mut FILE) -> i32 { __fpurge(s); return 0; }
+unsafe fn failure() {
+    fflush(stdout);
+    discard(stdout);
+    clearerr(stdout);
+    {
+        let status = 1;
+        error(0, 5, b"failed\0".as_ptr().cast());
+        if status != 0 { ::std::process::exit(__crat_before_exit(status)); }
+    };
+}
+"#;
+    for code in [
+        source.clone(),
+        source.replace(
+            "discard(stdout);\n    clearerr(stdout);",
+            "clearerr(stdout); discard(stdout);",
+        ),
+    ] {
+        run_test(
+            &code,
+            &[
+                "crate::c_lib::STDOUT_DISCARDED = true;",
+                "if crate::c_lib::STDOUT_DISCARDED",
+                "crate::c_lib::STDOUT_ERROR = 0;",
+                "error(0, 5,",
+                "__crat_before_exit(status)",
+            ],
+            &["discard(stdout);"],
+        );
+    }
+    for code in [
+        source.replace("let status = 1;", "let status = 0;"),
+        source.replace("let status = 1;", "let mut status = 1; status = 0;"),
+        source.replace("let status = 1;", "let status = 1; putchar(77);"),
+        source.replace("clearerr(stdout);", "clearerr(stdout); putchar(77);"),
+        source.replace("clearerr(stdout);", "clearerr(stderr);"),
+    ] {
+        run_test(&code, &["discard(stdout);"], &["STDOUT_DISCARDED"]);
+    }
+}
+
+#[test]
+fn only_acknowledge_a_short_stdout_write_before_a_fatal_report() {
+    let source = CHECKED_OUTPUTS.to_string()
+        + r#"
+extern "C" { fn error(code: i32, err: i32, fmt: *const i8, ...); }
+unsafe fn warn(mut status: i32) {
+    error(0, 5, b"write\0".as_ptr().cast());
+    if status != 0 { ::std::process::exit(__crat_before_exit(status)); }
+}
+unsafe fn send(data: *const libc::c_void, n: libc::c_ulong) {
+    if n != 0 && fwrite(data, 1, n, stdout) < n {
+        clearerr(stdout);
+        warn(1);
+    }
+}
+"#;
+    run_test(&source, &["STDOUT_DISCARDED", "STDOUT_ERROR != 0"], &[]);
+    for code in [
+        source.replace("warn(1)", "warn(0)"),
+        source.replace("1, n, stdout", "1, n, stderr"),
+        source.replace("< n {", "< 100 {"),
+        source.replace("error(0, 5,", "putchar(77); error(0, 5,"),
+        source.replace("if status != 0", "status = 0; if status != 0"),
+    ] {
+        run_test(&code, &["warn("], &["STDOUT_DISCARDED"]);
+    }
+}
+
+#[test]
+fn checked_outputs_through_close_wrapper() {
+    let source = CHECKED_OUTPUTS
+        .replace(
+            "unsafe fn report() {",
+            r#"
+struct State { data: [i8; 2], ptr: *mut i8 }
+unsafe fn report() {
+    let mut state = {
+        let init = State { data: [0, 0], ptr: 0 as *mut i8 };
+        init
+    };"#,
+        )
+        .replace("fclose(s)", "rpl_fclose(s)")
+        .replace("ferror(s)", "ferror_unlocked(s)")
+        .replace(
+            "if failed || closed && (pending ||",
+            "if failed as i32 != 0 || closed as i32 != 0 && (pending as i32 != 0 ||",
+        )
+        .replace("if finish(stderr)", "if 0u32 as i32 == 0 && finish(stderr)")
+        + r#"
+extern "C" {
+    fn ferror_unlocked(s: *mut FILE) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+}
+unsafe fn rpl_fclose(s: *mut FILE) -> i32 {
+    let fd = fileno(s);
+    if fd < 0 { return fclose(s); }
+    if lseek(fd, 0, 1) != -1 { fflush(s); }
+    fclose(s)
+}
+"#;
+    run_test(
+        &source,
+        &["::std::process::exit(2)", "::std::process::exit(3)"],
+        &["finish(stdout)", "finish(stderr)"],
+    );
+    for other in [
+        source.replace("return fclose(s);", "return fclose(stdin);"),
+        source.replace("fflush(s);", "putchar(1);"),
+        source.replace("lseek(fd, 0, 1)", "lseek(fd, 10, 1)"),
+        source.replace("let mut state =", "let c = putchar(1); let mut state ="),
+    ] {
+        run_test(
+            &other,
+            &["finish(stdout)", "finish(stderr)"],
+            &["::std::process::exit(2)"],
+        );
+    }
+}
+
+#[test]
+fn preserve_other_close_protocols_and_shared_handlers() {
+    for source in [
+        CHECKED_OUTPUTS.replace("failed || closed", "failed && closed"),
+        CHECKED_OUTPUTS.replace("if !closed", "if closed"),
+        CHECKED_OUTPUTS.replace("putchar(65);", "report();"),
+        CHECKED_OUTPUTS.replace("swap(false,", "swap(true,"),
+        CHECKED_OUTPUTS.replace("putchar(65);", "printf(42 as *const i8);"),
+    ] {
+        run_test(
+            &source,
+            &[
+                "finish(stdout)",
+                "finish(stderr)",
+                "_exit(2)",
+                "_exit(3)",
+                "let _ = ::std::io::Write::flush",
+            ],
+            &["::std::process::exit(2)"],
+        );
+    }
+}

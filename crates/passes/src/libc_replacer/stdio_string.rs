@@ -17,6 +17,35 @@ use utils::{
     },
 };
 
+// The I/O pass emits only the error indicators that the program observes.
+// A later flush cannot reveal an earlier failed write, even on stderr.
+#[derive(Default)]
+pub(super) struct StreamErrors {
+    stdout: bool,
+    stderr: bool,
+    discarded: bool,
+}
+
+impl StreamErrors {
+    pub(super) fn collect(tcx: ty::TyCtxt<'_>) -> Self {
+        let mut errors = Self::default();
+        for item in tcx.hir_free_items() {
+            let id = item.owner_id.to_def_id();
+            if !tcx.is_mutable_static(id) || !tcx.visibility(id).is_public() {
+                continue;
+            }
+            let ty = tcx.type_of(id).instantiate_identity();
+            match tcx.def_path_str(id).as_str() {
+                "c_lib::STDOUT_ERROR" => errors.stdout = ty == tcx.types.i32,
+                "c_lib::STDERR_ERROR" => errors.stderr = ty == tcx.types.i32,
+                "c_lib::STDOUT_DISCARDED" => errors.discarded = ty == tcx.types.bool,
+                _ => {}
+            }
+        }
+        errors
+    }
+}
+
 impl<'tcx> super::TransformVisitor<'tcx> {
     // A helper can return a borrowed string that pointer immediately turns
     // back into a raw temporary to end the borrow. Recover consecutive,
@@ -392,6 +421,36 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                     .map_or({program}, |s| s.to_bytes())"
             );
         }
+        let flush = if self.stream_errors.stdout {
+            let guard = if self.stream_errors.discarded {
+                "!crate::c_lib::STDOUT_DISCARDED &&"
+            } else {
+                ""
+            };
+            format!(
+                "if {guard} ::std::io::Write::flush(&mut ::std::io::stdout()).is_err() {{
+                crate::c_lib::STDOUT_ERROR = 1;
+            }}"
+            )
+        } else {
+            "let _ = ::std::io::Write::flush(&mut ::std::io::stdout());".to_owned()
+        };
+        // Accumulate without short-circuiting any of the diagnostic writes.
+        let (start, write, result, finish) = if self.stream_errors.stderr {
+            (
+                "let mut ___failed = false;",
+                "___failed |=",
+                ".is_err()",
+                "if ___failed { crate::c_lib::STDERR_ERROR = 1; }",
+            )
+        } else {
+            ("", "let _ =", "", "")
+        };
+        let formatted = if self.stream_errors.stderr {
+            ".1.is_err()"
+        } else {
+            ""
+        };
         // GNU error takes an explicit error number and returns on status zero.
         // A string argument can borrow a temporary CString. Keep the argument
         // expressions alive until fprintf has consumed all of them.
@@ -401,19 +460,21 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 let ___errnum = {errnum};
                 match [{values}] {{
                     ___args => {{
-                        let _ = ::std::io::Write::flush(&mut ::std::io::stdout());
+                        {flush}
                         let ___program = ::std::env::args_os().next().unwrap_or_default();
                         let mut ___stderr = ::std::io::stderr().lock();
-                        let _ = ::std::io::Write::write_all(&mut ___stderr, {program});
-                        let _ = ::std::io::Write::write_all(&mut ___stderr, b": ");
-                        let _ = ::proctor_libc::fprintf(&mut ___stderr, {fmt}, &___args);
+                        {start}
+                        {write} ::std::io::Write::write_all(&mut ___stderr, {program}){result};
+                        {write} ::std::io::Write::write_all(&mut ___stderr, b": "){result};
+                        {write} ::proctor_libc::fprintf(&mut ___stderr, {fmt}, &___args){formatted};
                         if ___errnum != 0 {{
                             let ___error = ::std::io::Error::from_raw_os_error(___errnum).to_string();
                             let ___text = ___error.split(" (os error ").next().unwrap();
-                            let _ = ::std::io::Write::write_all(&mut ___stderr, b": ");
-                            let _ = ::std::io::Write::write_all(&mut ___stderr, ___text.as_bytes());
+                            {write} ::std::io::Write::write_all(&mut ___stderr, b": "){result};
+                            {write} ::std::io::Write::write_all(&mut ___stderr, ___text.as_bytes()){result};
                         }}
-                        let _ = ::std::io::Write::write_all(&mut ___stderr, b"\n");
+                        {write} ::std::io::Write::write_all(&mut ___stderr, b"\n"){result};
+                        {finish}
                     }}
                 }}
                 if ___status != 0 {{ ::std::process::exit(___status); }}

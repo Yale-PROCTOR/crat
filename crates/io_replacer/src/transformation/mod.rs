@@ -1,6 +1,7 @@
 use super::*;
 
 mod binary_io;
+mod cleanup;
 mod close;
 mod fflush;
 mod fgetc;

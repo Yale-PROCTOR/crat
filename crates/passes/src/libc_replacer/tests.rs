@@ -481,6 +481,48 @@ unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8)
 }
 
 #[test]
+fn gnu_error_records_failed_flushes_and_writes_for_tracked_streams() {
+    let code = r#"
+mod c_lib {
+    pub static mut STDOUT_ERROR: i32 = 0;
+    pub static mut STDERR_ERROR: i32 = 0;
+    pub static mut STDOUT_DISCARDED: bool = false;
+}
+extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
+unsafe fn warn(number: i32) {
+    error(0, number, b"failure %d\0" as *const u8 as *const i8, number);
+}
+"#;
+    for (input, stdout, stderr, discarded) in [
+        (code.to_owned(), true, true, true),
+        (code.replace("STDOUT_ERROR", "OTHER"), false, true, false),
+        (code.replace("STDOUT_DISCARDED", "OTHER"), true, true, false),
+        (
+            code.replace("mut STDERR_ERROR", "STDERR_ERROR"),
+            true,
+            false,
+            true,
+        ),
+        (code.replace("mod c_lib", "mod user"), false, false, false),
+    ] {
+        let result = utils::compilation::run_compiler_on_str(&input, super::replace_libc).unwrap();
+        let output = result.code;
+        utils::compilation::run_compiler_on_str(&output, utils::type_check).expect(&output);
+        assert!(output.contains("::proctor_libc::fprintf("));
+        assert_eq!(output.contains("crate::c_lib::STDOUT_ERROR = 1"), stdout);
+        assert_eq!(output.contains("crate::c_lib::STDERR_ERROR = 1"), stderr);
+        assert_eq!(
+            output.contains("!crate::c_lib::STDOUT_DISCARDED"),
+            discarded
+        );
+        assert_eq!(
+            output.matches("___failed |=").count(),
+            if stderr { 6 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn gnu_error_infers_string_arguments_through_private_format_helpers() {
     let code = r#"
 extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }

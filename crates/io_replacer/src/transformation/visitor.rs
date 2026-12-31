@@ -40,6 +40,7 @@ pub(super) struct TransformVisitor<'tcx, 'a, 'b> {
     pub(super) type_arena: &'a TypeArena<'a>,
     pub(super) analysis_res: &'a file_analysis::AnalysisResult<'a>,
     pub(super) hir: &'a HirCtx,
+    pub(super) cleanup: Option<super::cleanup::Cleanup>,
 
     pub(super) error_returning_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
     pub(super) error_taking_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
@@ -894,6 +895,22 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
     }
 
     fn flat_map_stmt(&mut self, stmt: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let Some(plan) = &self.cleanup
+            && let StmtKind::Semi(call) = &stmt.kind
+            && plan
+                .discards
+                .iter()
+                .any(|(_, purge)| *purge == Some(call.span))
+        {
+            return smallvec![];
+        }
+        if let Some(plan) = &self.cleanup
+            && let StmtKind::Let(local) = &stmt.kind
+            && let LocalKind::Init(flush) = &local.kind
+            && flush.span == plan.discarded_flush
+        {
+            return smallvec![];
+        }
         if let StmtKind::Semi(call) = &stmt.kind
             && self.hir.unbuffered_outputs.contains(&call.span)
         {
@@ -961,6 +978,19 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(new) = self.checked_output(expr.span) {
+            self.replace_expr(expr, new);
+            return;
+        }
+        if let Some(plan) = &self.cleanup
+            && plan.exits.contains(&expr.span)
+            && let ExprKind::Call(f, _) = &mut expr.kind
+        {
+            // This is a terminal failure inside the disarmed exit hook.
+            **f = expr!("::std::process::exit");
+            mut_visit::walk_expr(self, expr);
+            return;
+        }
         if let ExprKind::If(_, t, Some(f)) = &expr.kind
             && let Some(loc) = self.loc_if_unsupported(expr)
         {
@@ -1413,12 +1443,22 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             // C exit flushes libc streams, but cannot see Rust's buffered stdout.
                             let status = pprust::expr_to_string(&args[0]);
                             let callee = pprust::expr_to_string(callee);
+                            let flush = "let _ = std::io::Write::flush(&mut std::io::stdout());";
+                            let flush = if self
+                                .cleanup
+                                .as_ref()
+                                .is_some_and(|p| !p.discards.is_empty())
+                            {
+                                format!("if !crate::c_lib::STDOUT_DISCARDED {{ {flush} }}")
+                            } else {
+                                flush.to_owned()
+                            };
                             self.replace_expr(
                                 expr,
                                 expr!(
                                     "{{
                                 let ___status = {status};
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                                {flush}
                                 {callee}(___status)
                             }}"
                                 ),

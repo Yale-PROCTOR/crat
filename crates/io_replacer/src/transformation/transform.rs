@@ -115,6 +115,16 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
         .unsupported
         .contains(analysis_res.loc_ind_map[&MirLoc::Stderr]);
 
+    let cleanup = if !is_stdout_unsupported
+        && !is_stderr_unsupported
+        && analysis_res.unsupported_stdout_errors
+        && analysis_res.unsupported_stderr_errors
+    {
+        super::cleanup::plan(tcx, &hir_ctx)
+    } else {
+        None
+    };
+
     // all unsupported spans
     let mut unsupported = FxHashMap::default();
     let mut unsupported_returns = FxHashSet::default();
@@ -517,6 +527,7 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
         type_arena: &type_arena,
         analysis_res: &analysis_res,
         hir: &hir_ctx,
+        cleanup,
 
         error_returning_fns: &error_returning_fns,
         error_taking_fns: &error_taking_fns,
@@ -662,6 +673,7 @@ pub(super) enum LibItem {
     Stderr,
     StdoutError,
     StderrError,
+    StdoutDiscarded,
     Getdelim,
     Getline,
     Lock,
@@ -689,6 +701,10 @@ static LIB_ITEMS_ARRAY: &[(LibItem, &str)] = &[
     (
         LibItem::StderrError,
         "pub static mut STDERR_ERROR: i32 = 0;",
+    ),
+    (
+        LibItem::StdoutDiscarded,
+        "pub static mut STDOUT_DISCARDED: bool = false;",
     ),
     (LibItem::Getdelim, super::getdelim::GETDELIM),
     (LibItem::Getline, super::getdelim::GETLINE),

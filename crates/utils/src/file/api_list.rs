@@ -151,7 +151,7 @@ lazy_static! {
     pub static ref API_MAP: FxHashMap<&'static str, ApiInfo> = API_LIST.iter().copied().collect();
 }
 
-pub static API_LIST: [(&str, ApiInfo); 102] = [
+pub static API_LIST: [(&str, ApiInfo); 103] = [
     // stdio.h
     // Open (6)
     ("fopen", ApiInfo::new(Open(File), true)),
@@ -234,6 +234,7 @@ pub static API_LIST: [(&str, ApiInfo); 102] = [
     ("ctermid", ApiInfo::new(FileSysOperation, true)),
     // GNU libc / Linux / 3rd-party
     ("__fpending", ApiInfo::new(NonPosix, true)),
+    ("__fpurge", ApiInfo::new(NonPosix, true)),
     ("__freading", ApiInfo::new(NonPosix, true)),
     ("__fwriting", ApiInfo::new(NonPosix, true)),
     ("fpurge", ApiInfo::new(NonPosix, true)),
