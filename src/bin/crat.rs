@@ -552,6 +552,7 @@ fn main() {
         std::process::exit(1);
     });
     let file = dir.join(&lib_path);
+    let executable = config.bin.name.is_some() || !config.bin.targets.is_empty();
 
     for pass in config.passes {
         if config.verbose {
@@ -577,13 +578,16 @@ fn main() {
             }
             Pass::Unsafe => {
                 let s = run_compiler_on_path(&file, |tcx| {
-                    unsafe_resolver::resolve_unsafe(&config.r#unsafe, tcx)
+                    unsafe_resolver::resolve_unsafe_with_executable_scope(
+                        &config.r#unsafe,
+                        tcx,
+                        executable,
+                    )
                 })
                 .unwrap();
                 std::fs::write(&file, s).unwrap();
             }
             Pass::Preprocess => {
-                let executable = config.bin.name.is_some() || !config.bin.targets.is_empty();
                 let s = run_compiler_on_path(&file, |tcx| {
                     preprocessor::preprocess_with_executable_scope(tcx, executable)
                 })

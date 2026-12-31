@@ -36,6 +36,14 @@ pub struct Config {
 }
 
 pub fn resolve_unsafe(config: &Config, tcx: TyCtxt<'_>) -> String {
+    resolve_unsafe_with_executable_scope(config, tcx, false)
+}
+
+pub fn resolve_unsafe_with_executable_scope(
+    config: &Config,
+    tcx: TyCtxt<'_>,
+    executable: bool,
+) -> String {
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -49,7 +57,7 @@ pub fn resolve_unsafe(config: &Config, tcx: TyCtxt<'_>) -> String {
         used_locals: FxHashSet::default(),
         item_mods: FxHashMap::default(),
         extern_c_fn_ptrs: FxHashSet::default(),
-        callbacks: Callbacks::new(tcx),
+        callbacks: Callbacks::default(),
         used_attr_items: vec![],
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
@@ -163,6 +171,11 @@ pub fn resolve_unsafe(config: &Config, tcx: TyCtxt<'_>) -> String {
         })
         .collect();
 
+    visitor.callbacks.resolve_inputs(
+        tcx,
+        executable && config.c_exposed_fns.is_empty(),
+        config.remove_unused.then_some(&used_items),
+    );
     let unsafe_fns = find_unsafe_fns(tcx, &visitor.callbacks);
     let safe_callbacks = visitor.callbacks.safe_signatures(&unsafe_fns);
 
@@ -392,7 +405,9 @@ impl mut_visit::MutVisitor for AstVisitor<'_, '_> {
             && matches!(block.rules, ast::BlockCheckMode::Unsafe(..))
             && let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let owner = id.owner.def_id
-            && matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
+            && (matches!(self.tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn)
+                || callbacks::static_signature(self.tcx, owner)
+                    .is_some_and(|sig| self.safe_callbacks.contains(&sig)))
             && !self.unsafe_fns.contains(&owner)
         {
             block.rules = ast::BlockCheckMode::Default;
@@ -466,7 +481,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         self.add_item_mod(item.owner_id.def_id);
         if matches!(item.kind, hir::ForeignItemKind::Fn(..)) {
             self.callbacks
-                .exclude_signature(self.tcx, item.owner_id.def_id);
+                .observe_signature(self.tcx, item.owner_id.def_id);
         }
         intravisit::walk_foreign_item(self, item);
     }
@@ -476,7 +491,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
         match item.kind {
             hir::ItemKind::Fn { ident, .. } => {
                 self.callbacks
-                    .exclude_signature(self.tcx, item.owner_id.def_id);
+                    .observe_signature(self.tcx, item.owner_id.def_id);
                 self.fns.push(item.owner_id.def_id);
                 if ident.name == sym::main {
                     self.mains.push(item.owner_id.def_id);
@@ -735,7 +750,10 @@ fn find_unsafe_fns(tcx: TyCtxt<'_>, callbacks: &Callbacks) -> FxHashSet<LocalDef
     let mut call_graph = FxHashMap::default();
     let mut self_unsafe_fns = FxHashSet::default();
     for def_id in tcx.hir_body_owners() {
-        if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+        // A callback initializer may itself contain an unsafe block. Check
+        // its operations before dropping that block along with the cast.
+        let function = matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn);
+        if !function && callbacks::static_signature(tcx, def_id).is_none() {
             continue;
         }
         let mut handler = UnsafetyHandler::default();
@@ -748,7 +766,7 @@ fn find_unsafe_fns(tcx: TyCtxt<'_>, callbacks: &Callbacks) -> FxHashSet<LocalDef
             }
         }
         call_graph.insert(def_id, handler.callees);
-        if handler.is_unsafe || tcx.fn_sig(def_id).skip_binder().c_variadic() {
+        if handler.is_unsafe || (function && tcx.fn_sig(def_id).skip_binder().c_variadic()) {
             self_unsafe_fns.insert(def_id);
         }
     }

@@ -11,7 +11,7 @@ use rustc_span::{
     Span, Symbol,
     def_id::{DefId, LocalDefId},
 };
-use utils::ir::callbacks::{input_groups, option_arg};
+use utils::ir::callbacks::{option_arg, plain_record, safety_input_groups, some_arg};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Signature(ExternAbi, Vec<Argument>);
@@ -19,6 +19,8 @@ pub(super) struct Signature(ExternAbi, Vec<Argument>);
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Argument {
     Scalar(Symbol),
+    Unit,
+    Record(DefId),
     Slice {
         element: Symbol,
         mutable: Mutability,
@@ -55,6 +57,12 @@ pub(super) fn signature(tcx: TyCtxt<'_>, ty: &hir::Ty<'_>) -> Option<Signature> 
     // for call sites, including aliases for the buffer or its element.
     let owner = ty.hir_id.owner.def_id;
     let parent = tcx.parent_hir_id(ty.hir_id);
+    if let hir::Node::Item(item) = tcx.hir_node_by_def_id(owner)
+        && let hir::ItemKind::Static(_, _, declared, _) = item.kind
+        && (declared.hir_id == ty.hir_id || declared.hir_id == parent)
+    {
+        return static_signature(tcx, owner);
+    }
     if let hir::Node::Item(item) = tcx.hir_node_by_def_id(owner)
         && let hir::ItemKind::Fn { sig, .. } = item.kind
         && let Some((i, formal)) = sig
@@ -118,6 +126,20 @@ pub(super) fn signature(tcx: TyCtxt<'_>, ty: &hir::Ty<'_>) -> Option<Signature> 
     Some(Signature(bare.abi, types))
 }
 
+pub(super) fn static_signature(tcx: TyCtxt<'_>, id: LocalDefId) -> Option<Signature> {
+    if !matches!(
+        tcx.def_kind(id),
+        DefKind::Static {
+            mutability: Mutability::Not,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let declared = tcx.type_of(id).instantiate_identity();
+    pointer_signature(tcx, option_arg(tcx, declared).unwrap_or(declared))
+}
+
 fn pointer_signature<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Signature> {
     let ty::FnPtr(_, header) = ty.kind() else { return None };
     if !header.safety.is_unsafe()
@@ -137,6 +159,12 @@ fn signature_from_types<'tcx>(tcx: TyCtxt<'tcx>, sig: ty::FnSig<'tcx>) -> Option
         .map(|(i, t)| {
             if let Some(s) = t.primitive_symbol() {
                 return Some(Argument::Scalar(s));
+            }
+            if i == sig.inputs().len() && t.is_unit() {
+                return Some(Argument::Unit);
+            }
+            if i < sig.inputs().len() && plain_record(tcx, t) {
+                return Some(Argument::Record(t.ty_adt_def()?.did()));
             }
             let inner = option_arg(tcx, t).unwrap_or(t);
             if i == sig.inputs().len()
@@ -195,40 +223,66 @@ impl Signature {
     }
 }
 
+// These operations either move a callback already observed in the input
+// or produce None. An arbitrary call returning Option<fn> can add a target.
+fn known_option_operation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &ty::TypeckResults<'tcx>,
+    e: &hir::Expr<'tcx>,
+    result: Ty<'tcx>,
+) -> bool {
+    match e.kind {
+        hir::ExprKind::Call(func, []) if option_arg(tcx, result).is_some() => {
+            let ty::FnDef(id, _) = types.expr_ty(func).kind() else { return false };
+            tcx.trait_of_item(*id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Default, tr))
+        }
+        hir::ExprKind::Call(..) => some_arg(tcx, e).is_some(),
+        hir::ExprKind::MethodCall(m, receiver, ..) => {
+            matches!(m.ident.as_str(), "unwrap" | "expect")
+                && option_arg(tcx, types.expr_ty(receiver)) == Some(result)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Callbacks {
     closed: FxHashSet<Signature>,
+    boundary: FxHashSet<Signature>,
     targets: FxHashMap<Signature, FxHashSet<LocalDefId>>,
     unknown: FxHashSet<Signature>,
     calls: FxHashMap<Span, Signature>,
 }
 
 impl Callbacks {
-    pub(super) fn new(tcx: TyCtxt<'_>) -> Self {
-        let mut group = Self::default();
-        for (ty, closed) in input_groups(tcx) {
+    pub(super) fn resolve_inputs(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        executable: bool,
+        live: Option<&FxHashSet<LocalDefId>>,
+    ) {
+        for (ty, closed) in safety_input_groups(tcx, executable, live) {
             if let Some(key) = signature_from_types(tcx, ty.skip_binder()) {
                 if closed {
-                    group.closed.insert(key);
+                    self.closed.insert(key);
                 } else {
-                    group.unknown.insert(key);
+                    self.unknown.insert(key);
                 }
             }
         }
-        group
     }
 
     // A callback crossing a function boundary directly or via Option
     // may have a source outside the group of local casts.
-    pub(super) fn exclude_signature(&mut self, tcx: TyCtxt<'_>, did: LocalDefId) {
+    pub(super) fn observe_signature(&mut self, tcx: TyCtxt<'_>, did: LocalDefId) {
         let signature = tcx.fn_sig(did).instantiate_identity().skip_binder();
         for ty in signature.inputs_and_output {
             for arg in ty.walk() {
                 if let Some(t) = arg.as_type()
                     && let Some(sig) = pointer_signature(tcx, t)
-                    && !self.closed.contains(&sig)
                 {
-                    self.unknown.insert(sig);
+                    self.boundary.insert(sig);
                 }
             }
         }
@@ -238,17 +292,20 @@ impl Callbacks {
         let source = match e.kind {
             hir::ExprKind::Cast(inner, _) => inner,
             hir::ExprKind::Path(_) => e,
-            hir::ExprKind::Call(func, _) => {
+            hir::ExprKind::Call(..)
+            | hir::ExprKind::MethodCall(..)
+            | hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
                 let types = tcx.typeck(tcx.hir_enclosing_body_owner(e.hir_id));
-                if let Some(sig) = types
-                    .expr_ty_opt(func)
-                    .and_then(|ty| pointer_signature(tcx, ty))
+                if let hir::ExprKind::Call(func, _) = e.kind
+                    && let Some(sig) = types
+                        .expr_ty_opt(func)
+                        .and_then(|ty| pointer_signature(tcx, ty))
                 {
                     self.calls.insert(e.span, sig);
                 }
-                if let Some(sig) = types
-                    .expr_ty_opt(e)
-                    .and_then(|ty| pointer_signature(tcx, ty))
+                if let Some(ty) = types.expr_ty_opt(e)
+                    && let Some(sig) = pointer_signature(tcx, option_arg(tcx, ty).unwrap_or(ty))
+                    && !known_option_operation(tcx, types, e, ty)
                 {
                     self.unknown.insert(sig);
                 }
@@ -275,7 +332,9 @@ impl Callbacks {
     }
 
     fn known(&self, sig: &Signature) -> bool {
-        !self.unknown.contains(sig) && (!sig.requires_closed_group() || self.closed.contains(sig))
+        !self.unknown.contains(sig)
+            && (self.closed.contains(sig)
+                || (!sig.requires_closed_group() && !self.boundary.contains(sig)))
     }
 
     pub(super) fn targets(&self, span: Span) -> Option<&FxHashSet<LocalDefId>> {

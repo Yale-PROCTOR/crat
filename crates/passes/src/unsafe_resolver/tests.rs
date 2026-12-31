@@ -13,9 +13,20 @@ fn run_transformation_test(code: &str, remove_unused: bool, includes: &[&str], e
 }
 
 fn run_with_config(code: &str, config: super::Config, includes: &[&str], excludes: &[&str]) {
-    let transformed =
-        utils::compilation::run_compiler_on_str(code, |tcx| super::resolve_unsafe(&config, tcx))
-            .unwrap();
+    run_with_scope(code, config, false, includes, excludes);
+}
+
+fn run_with_scope(
+    code: &str,
+    config: super::Config,
+    executable: bool,
+    includes: &[&str],
+    excludes: &[&str],
+) {
+    let transformed = utils::compilation::run_compiler_on_str(code, |tcx| {
+        super::resolve_unsafe_with_executable_scope(&config, tcx, executable)
+    })
+    .unwrap();
     utils::compilation::run_compiler_on_str(&transformed, |tcx| {
         utils::type_check(tcx);
     })
@@ -956,6 +967,30 @@ unsafe fn caller(flag: bool) -> f64 {
 }
 
 #[test]
+fn optional_callback_default_has_no_target() {
+    let code = r#"
+type Callback = Option<unsafe extern "C" fn(f64) -> f64>;
+struct Model { callback: Callback }
+unsafe extern "C" fn identity(x: f64) -> f64 { x }
+unsafe fn apply() -> f64 {
+    let mut m = Model { callback: <Callback as Default>::default() };
+    m.callback = Some(identity);
+    m.callback.unwrap()(1.0)
+}
+"#;
+    run_extern_c_test(code, &["Option<extern \"C\" fn(f64) -> f64>"], &["unsafe"]);
+    let opaque = format!(
+        "struct Other; impl Other {{ unsafe fn default<T>() -> T {{ std::mem::zeroed() }} }}\n{}",
+        code.replace("<Callback as Default>::default()", "Other::default()")
+    );
+    run_extern_c_test(
+        &opaque,
+        &["Option<unsafe extern \"C\" fn", "unsafe fn apply"],
+        &[],
+    );
+}
+
+#[test]
 fn scalar_callbacks_require_every_target_to_be_safe_and_local() {
     let code = r#"
 type Callback = Option<unsafe extern "C" fn(i32) -> i32>;
@@ -979,6 +1014,143 @@ unsafe fn invoke() -> i32 {
                 "Option<unsafe extern \"C\" fn(i32) -> i32>",
                 "unsafe fn invoke",
             ],
+            &[],
+        );
+    }
+}
+
+const NOTIFICATION: &str = r#"
+type Notify = Option<unsafe extern "C" fn()>;
+unsafe extern "C" fn notify() {}
+static ACTIVE: Notify = unsafe { Some(notify as unsafe extern "C" fn() -> ()) };
+unsafe fn invoke(cb: Notify) { Some(cb.expect("callback")).expect("callback")(); }
+fn main() { unsafe { invoke(ACTIVE); } }
+"#;
+
+#[test]
+fn unit_callbacks_follow_immutable_static_initializers() {
+    run_extern_c_test(
+        NOTIFICATION,
+        &[
+            "Option<extern \"C\" fn()>",
+            "extern \"C\" fn notify",
+            "Some(notify as extern \"C\" fn()",
+        ],
+        &["unsafe"],
+    );
+    run_extern_c_test(
+        r#"
+unsafe extern "C" fn notify() {}
+static ACTIVE: unsafe extern "C" fn() = notify;
+unsafe fn invoke(cb: unsafe extern "C" fn() -> ()) { cb(); }
+fn main() { unsafe { invoke(ACTIVE); } }
+"#,
+        &["static ACTIVE: extern \"C\" fn()", "extern \"C\" fn notify"],
+        &["unsafe"],
+    );
+}
+
+#[test]
+fn public_callback_static_requires_executable_scope_and_unused_tables_must_be_pruned() {
+    let code = NOTIFICATION.replace("static ACTIVE", "pub static ACTIVE");
+    let with_array = format!("{code}\nstatic OTHER: [unsafe extern \"C\" fn(); 1] = [notify];");
+    let cfg = super::Config {
+        remove_unused: true,
+        remove_extern_c: true,
+        ..Default::default()
+    };
+    run_with_scope(
+        &with_array,
+        cfg.clone(),
+        true,
+        &["extern \"C\" fn notify"],
+        &["unsafe", "OTHER"],
+    );
+    let blocked = ["Option<unsafe extern \"C\" fn()>", "unsafe fn invoke"];
+    run_with_config(&code, cfg.clone(), &blocked, &[]);
+    run_with_scope(&with_array, super::Config::default(), true, &blocked, &[]);
+    run_with_scope(
+        &code,
+        super::Config {
+            c_exposed_fns: FxHashSet::from_iter(["main".to_string()]),
+            ..cfg
+        },
+        true,
+        &blocked,
+        &[],
+    );
+}
+
+#[test]
+fn unknown_or_unsafe_unit_callback_retains_indirect_unsafety() {
+    for src in [
+        NOTIFICATION.replace("static ACTIVE", "static mut ACTIVE"),
+        NOTIFICATION.replace("static ACTIVE", "#[no_mangle] static ACTIVE"),
+        NOTIFICATION.replace("type Notify", "pub type Notify"),
+        NOTIFICATION.replace("unsafe fn invoke", "pub unsafe fn invoke"),
+        NOTIFICATION.replace(
+            "unsafe extern \"C\" fn notify() {}",
+            "extern \"C\" { fn notify(); }",
+        ),
+        NOTIFICATION.replace(
+            "fn notify() {}",
+            "fn notify() { unsafe_action(); } extern \"C\" { fn unsafe_action(); }",
+        ),
+        format!("{NOTIFICATION}\nfn escape() -> Notify {{ ACTIVE }}"),
+        format!("{NOTIFICATION}\nextern \"C\" {{ static OTHER: Notify; }}"),
+        format!(
+            "{NOTIFICATION}\nunsafe fn load(n: usize) {{ let f: Notify = std::mem::transmute(n); f.unwrap()(); }}"
+        ),
+        format!(
+            "{NOTIFICATION}\nunsafe fn load(p: *const u8) {{ let f: Notify = p.cast::<Notify>().read(); f.unwrap()(); }}"
+        ),
+        format!(
+            "{NOTIFICATION}\nunsafe fn load(n: usize) {{ let f = *(n as *const Notify); f.unwrap()(); }}"
+        ),
+    ] {
+        run_extern_c_test(
+            &src,
+            &["Option<unsafe extern \"C\" fn()>", "unsafe fn invoke"],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn predicate_accepts_plain_records_by_value_and_distinguishes_struct_identity() {
+    let code = r#"
+#[repr(C)] struct Rune { code: u32, length: u8 }
+unsafe extern "C" fn matches(r: Rune) -> bool { r.code == 32 }
+unsafe fn select(r: Rune, f: Option<unsafe extern "C" fn(Rune) -> bool>) -> bool {
+    f.expect("test")(r)
+}
+unsafe fn caller(r: Rune) -> bool {
+    select(r, Some(matches as unsafe extern "C" fn(Rune) -> bool))
+}
+"#;
+    let safe = [
+        "Option<extern \"C\" fn(Rune) -> bool>",
+        "extern \"C\" fn matches",
+    ];
+    run_extern_c_test(code, &safe, &["unsafe"]);
+    run_extern_c_test(
+        &format!(
+            r#"{code}
+            #[repr(C)] struct Other {{ code: u32, length: u8 }}
+            extern "C" {{ static FOREIGN: unsafe extern "C" fn(Other) -> bool; }}"#
+        ),
+        &safe,
+        &["unsafe fn select"],
+    );
+    for src in [
+        code.replace("length: u8", "data: *const u8"),
+        code.replace("r.code == 32", "*(r.code as *const u8) == 32"),
+        code.replace("unsafe fn select", "pub unsafe fn select"),
+        format!("{code}\nextern \"C\" {{ static FOREIGN: unsafe extern \"C\" fn(Rune) -> bool; }}"),
+    ] {
+        run_extern_c_test(
+            &src,
+            &["Option<unsafe extern \"C\" fn(Rune)", "unsafe fn select"],
             &[],
         );
     }

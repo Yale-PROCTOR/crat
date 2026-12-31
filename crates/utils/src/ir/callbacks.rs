@@ -16,6 +16,18 @@ pub fn option_arg<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         .then(|| args.type_at(0))
 }
 
+pub fn plain_record<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> bool {
+    let ty::Adt(def, args) = t.kind() else { return false };
+    def.is_struct()
+        && def.did().is_local()
+        && args.is_empty()
+        && def
+            .non_enum_variant()
+            .fields
+            .iter()
+            .all(|f| f.ty(tcx, args).primitive_symbol().is_some())
+}
+
 fn parent(tcx: TyCtxt<'_>, id: HirId) -> Option<&hir::Expr<'_>> {
     let hir::Node::Expr(p) = tcx.parent_hir_node(id) else { return None };
     Some(p)
@@ -39,17 +51,18 @@ fn editable_callback(tcx: TyCtxt<'_>, t: &hir::Ty<'_>) -> bool {
         && matches!(tcx.hir_expect_item(id).kind, hir::ItemKind::TyAlias(_, _, rhs) if editable_callback(tcx, rhs))
 }
 
-// Incoming arguments must be local functions (observed below) or direct
-// forwards of another checked parameter. Never infer targets from an alias,
-// field, or external function with a coincidentally identical signature.
-fn source(tcx: TyCtxt<'_>, mut e: &hir::Expr<'_>) -> bool {
-    if let E::Call(ctor, [arg]) = e.kind
-        && let E::Path(hir::QPath::Resolved(_, path)) = ctor.kind
-        && let Res::Def(DefKind::Ctor(..), id) = path.res
-        && tcx.is_lang_item(tcx.parent(id), hir::LangItem::OptionSome)
-    {
-        e = arg;
-    }
+pub fn some_arg<'a>(tcx: TyCtxt<'_>, e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
+    let E::Call(ctor, [arg]) = e.kind else { return None };
+    let E::Path(hir::QPath::Resolved(_, path)) = ctor.kind else { return None };
+    let Res::Def(DefKind::Ctor(..), id) = path.res else { return None };
+    tcx.is_lang_item(tcx.parent(id), hir::LangItem::OptionSome)
+        .then_some(arg)
+}
+
+// A parameter can forward another checked parameter or a local function.
+// The safety pass also checks the initializer and all uses of static sources.
+fn source(tcx: TyCtxt<'_>, e: &hir::Expr<'_>, allow_static: bool) -> bool {
+    let mut e = some_arg(tcx, e).unwrap_or(e);
     if let E::Cast(inner, t) = e.kind {
         if !editable_callback(tcx, t) {
             return false;
@@ -59,6 +72,9 @@ fn source(tcx: TyCtxt<'_>, mut e: &hir::Expr<'_>) -> bool {
     let E::Path(hir::QPath::Resolved(_, path)) = e.kind else { return false };
     match path.res {
         Res::Def(DefKind::Fn, id) => id.is_local() && !tcx.is_foreign_item(id),
+        Res::Def(DefKind::Static { .. }, id) => {
+            allow_static && id.is_local() && !tcx.is_foreign_item(id)
+        }
         Res::Local(id) if tcx.def_kind(id.owner) == DefKind::Fn => tcx
             .hir_body_owned_by(id.owner.def_id)
             .params
@@ -68,7 +84,65 @@ fn source(tcx: TyCtxt<'_>, mut e: &hir::Expr<'_>) -> bool {
     }
 }
 
-fn closed_parameter(tcx: TyCtxt<'_>, did: LocalDefId, index: usize) -> bool {
+// Follow only calls or forwarding to another local callback parameter.
+// C2Rust can rewrap an unwrapped pointer in Some before calling it.
+fn closed_use(tcx: TyCtxt<'_>, mut id: HirId, safety: bool) -> bool {
+    while let Some(p) = parent(tcx, id) {
+        match p.kind {
+            E::Call(f, _) if f.hir_id == id => return true,
+            E::Call(..) if safety && some_arg(tcx, p).is_some() => {}
+            E::Call(_, args) => {
+                let Some(d) = crate::hir::called_function(p) else { return false };
+                if !d.is_local() || tcx.is_foreign_item(d) {
+                    return false;
+                }
+                if !safety {
+                    return true;
+                }
+                let Some(i) = args.iter().position(|arg| arg.hir_id == id) else { return false };
+                let sig = tcx.fn_sig(d).instantiate_identity().skip_binder();
+                return sig
+                    .inputs()
+                    .get(i)
+                    .is_some_and(|&t| option_arg(tcx, t).unwrap_or(t).is_fn_ptr());
+            }
+            E::MethodCall(m, r, ..)
+                if r.hir_id == id && matches!(m.ident.as_str(), "unwrap" | "expect") =>
+            {
+                if !safety {
+                    return matches!(parent(tcx,p.hir_id).map(|c| c.kind), Some(E::Call(f,_)) if f.hir_id==p.hir_id);
+                }
+                if option_arg(tcx, tcx.typeck(id.owner).expr_ty(r)).is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        id = p.hir_id;
+    }
+    false
+}
+
+fn closed_static(tcx: TyCtxt<'_>, did: LocalDefId, executable: bool) -> bool {
+    let hir::Node::Item(item) = tcx.hir_node_by_def_id(did) else { return false };
+    let hir::ItemKind::Static(hir::Mutability::Not, _, ty, body) = item.kind else { return false };
+    if (!executable && tcx.visibility(did).is_public())
+        || tcx.codegen_fn_attrs(did).contains_extern_indicator()
+        || tcx.has_attr(did, sym::used)
+        || tcx.has_attr(did, sym::link_section)
+        || !editable_callback(tcx, ty)
+    {
+        return false;
+    }
+    let init = tcx.hir_body(body).value;
+    let target = Res::Def(tcx.def_kind(did), did.to_def_id());
+    source(tcx, init.peel_blocks(), false)
+        && path_uses(tcx, target)
+            .into_iter()
+            .all(|id| closed_use(tcx, id, true))
+}
+
+fn closed_parameter(tcx: TyCtxt<'_>, did: LocalDefId, index: usize, safety: bool) -> bool {
     if tcx.is_foreign_item(did)
         || tcx.visibility(did).is_public()
         || tcx.fn_sig(did).skip_binder().skip_binder().abi != ExternAbi::Rust
@@ -91,41 +165,43 @@ fn closed_parameter(tcx: TyCtxt<'_>, did: LocalDefId, index: usize) -> bool {
     {
         return false;
     }
-    // A callback may only be called or forwarded to another local
-    // function whose corresponding parameter will be checked in turn.
-    for path in path_uses(tcx, Res::Local(id)) {
-        let Some(p) = parent(tcx, path) else { return false };
-        match p.kind {
-            E::Call(f, _) if f.hir_id == path => {}
-            E::Call(f, _) => {
-                let E::Path(hir::QPath::Resolved(_, dest)) = f.kind else { return false };
-                let Res::Def(DefKind::Fn, d) = dest.res else { return false };
-                if !d.is_local() || tcx.is_foreign_item(d) {
-                    return false;
-                }
-            }
-            E::MethodCall(m, r, ..)
-                if r.hir_id == path && matches!(m.ident.as_str(), "unwrap" | "expect") =>
-            {
-                if !matches!(parent(tcx,p.hir_id).map(|c| c.kind), Some(E::Call(f,_)) if f.hir_id==p.hir_id)
-                {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
+    if !path_uses(tcx, Res::Local(id))
+        .into_iter()
+        .all(|p| closed_use(tcx, p, safety))
+    {
+        return false;
     }
     let callers = path_uses(tcx, Res::Def(DefKind::Fn, did.to_def_id()));
     !callers.is_empty()
         && callers.into_iter().all(|id| {
             let Some(E::Call(f, args)) = parent(tcx, id).map(|p| p.kind) else { return false };
-            f.hir_id == id && args.get(index).is_some_and(|e| source(tcx, e))
+            f.hir_id == id && args.get(index).is_some_and(|e| source(tcx, e, safety))
         })
 }
 
 // Group callback parameters by type. A signature shared with a field,
 // global, return value or external boundary cannot be changed as a unit.
 pub fn input_groups<'tcx>(tcx: TyCtxt<'tcx>) -> FxHashMap<ty::PolyFnSig<'tcx>, bool> {
+    collect_groups(tcx, None)
+}
+
+struct Safety<'a> {
+    executable: bool,
+    live: Option<&'a FxHashSet<LocalDefId>>,
+}
+
+pub fn safety_input_groups<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    executable: bool,
+    live: Option<&FxHashSet<LocalDefId>>,
+) -> FxHashMap<ty::PolyFnSig<'tcx>, bool> {
+    collect_groups(tcx, Some(Safety { executable, live }))
+}
+
+fn collect_groups<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    safety: Option<Safety<'_>>,
+) -> FxHashMap<ty::PolyFnSig<'tcx>, bool> {
     let mut groups = FxHashMap::default();
     let mut escaped = FxHashSet::default();
     let mut block = |t: Ty<'tcx>| {
@@ -139,8 +215,26 @@ pub fn input_groups<'tcx>(tcx: TyCtxt<'tcx>) -> FxHashMap<ty::PolyFnSig<'tcx>, b
     };
     for did in tcx.iter_local_def_id() {
         match tcx.def_kind(did) {
-            DefKind::Field | DefKind::Static { .. } => {
+            DefKind::Field => block(tcx.type_of(did).instantiate_identity()),
+            DefKind::TyAlias
+                if safety.as_ref().is_some_and(|s| !s.executable)
+                    && tcx.visibility(did).is_public() =>
+            {
                 block(tcx.type_of(did).instantiate_identity())
+            }
+            DefKind::Static { .. } => {
+                let ty = tcx.type_of(did).instantiate_identity();
+                if let Some(scope) = &safety {
+                    // A removed declaration cannot expose a callback. Every other
+                    // static blocks the group unless its source and uses are closed.
+                    if scope.live.is_some_and(|items| !items.contains(&did))
+                        || option_arg(tcx, ty).unwrap_or(ty).is_fn_ptr()
+                            && closed_static(tcx, did, scope.executable)
+                    {
+                        continue;
+                    }
+                }
+                block(ty);
             }
             DefKind::Fn | DefKind::AssocFn => {
                 let sig = tcx.fn_sig(did).instantiate_identity().skip_binder();
@@ -152,18 +246,26 @@ pub fn input_groups<'tcx>(tcx: TyCtxt<'tcx>) -> FxHashMap<ty::PolyFnSig<'tcx>, b
                         continue;
                     }
                     let key = tcx.anonymize_bound_vars(cb.fn_sig(tcx));
-                    if key.skip_binder().inputs().iter().any(|&t| {
-                        match option_arg(tcx, t).unwrap_or(t).kind() {
-                            ty::Ref(_, t, _) => {
-                                t.is_adt()
-                                    || matches!(t.kind(),
+                    let sig = key.skip_binder();
+                    let value_callback = safety.is_some()
+                        && sig.safety.is_unsafe()
+                        && (sig.output().is_unit()
+                            || sig.inputs().iter().any(|&t| plain_record(tcx, t)));
+                    if value_callback
+                        || sig.inputs().iter().any(|&t| {
+                            match option_arg(tcx, t).unwrap_or(t).kind() {
+                                ty::Ref(_, t, _) => {
+                                    t.is_adt()
+                                        || matches!(t.kind(),
                                 ty::Slice(element) if element.primitive_symbol().is_some())
+                                }
+                                ty::RawPtr(t, _) => t.is_adt(),
+                                _ => false,
                             }
-                            ty::RawPtr(t, _) => t.is_adt(),
-                            _ => false,
-                        }
-                    }) {
-                        *groups.entry(key).or_insert(true) &= closed_parameter(tcx, did, index);
+                        })
+                    {
+                        *groups.entry(key).or_insert(true) &=
+                            closed_parameter(tcx, did, index, value_callback);
                     }
                 }
             }
@@ -174,4 +276,36 @@ pub fn input_groups<'tcx>(tcx: TyCtxt<'tcx>) -> FxHashMap<ty::PolyFnSig<'tcx>, b
         *closed &= !escaped.contains(key);
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_callbacks_do_not_expand_pointer_inference() {
+        let code = r#"
+struct Item { n: i32 }
+type Hook = Option<unsafe extern "C" fn()>;
+unsafe extern "C" fn done() {}
+pub static HOOK: Hook = Some(done);
+unsafe extern "C" fn valid(x: Item) -> bool { x.n != 0 }
+unsafe fn apply(h: Hook, check: unsafe extern "C" fn(Item) -> bool) {
+    if check(Item { n: 1 }) { Some(h.unwrap()).expect("hook")() }
+}
+unsafe fn run() { apply(HOOK, valid); }
+"#;
+        crate::compilation::run_compiler_on_str(code, |tcx| {
+            crate::type_check(tcx);
+            assert!(input_groups(tcx).is_empty());
+            let executable = safety_input_groups(tcx, true, None);
+            assert_eq!(executable.len(), 2);
+            assert!(executable.values().all(|&closed| closed));
+            let library = safety_input_groups(tcx, false, None);
+            for (signature, closed) in library {
+                assert_eq!(closed, !signature.skip_binder().output().is_unit());
+            }
+        })
+        .unwrap();
+    }
 }
