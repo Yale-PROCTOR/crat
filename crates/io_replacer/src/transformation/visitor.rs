@@ -41,6 +41,8 @@ pub(super) struct TransformVisitor<'tcx, 'a, 'b> {
     pub(super) analysis_res: &'a file_analysis::AnalysisResult<'a>,
     pub(super) hir: &'a HirCtx,
     pub(super) cleanup: Option<super::cleanup::Cleanup>,
+    pub(super) redirects: crate::descriptor::redirect::Redirects,
+    pub(super) temporary: super::temporary::Plan,
 
     pub(super) error_returning_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
     pub(super) error_taking_fns: &'a FxHashMap<LocalDefId, Vec<(&'a ExprLoc, Indicator)>>,
@@ -219,7 +221,7 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
         *self.current_fns.last().unwrap()
     }
 
-    fn indicator_check(&self, expr: &Expr) -> IndicatorCheck<'_> {
+    fn indicator_check(&self, expr: &Expr) -> IndicatorCheck<'a> {
         if let Some(expr_loc) = self.analysis_res.span_to_expr_loc.get(&expr.span) {
             let name = Some(*expr_loc);
             let func = self.current_fn();
@@ -235,10 +237,28 @@ impl<'tcx, 'a> TransformVisitor<'tcx, 'a, '_> {
                     }
                 }
             }
-            IndicatorCheck { name, eof, error }
+            IndicatorCheck {
+                name,
+                eof,
+                error,
+                check_stdin: false,
+            }
         } else {
             IndicatorCheck::default()
         }
+    }
+
+    fn read_indicators(&mut self, stream: &Expr) -> IndicatorCheck<'a> {
+        let mut check = self.indicator_check(stream);
+        if check.error
+            && self
+                .bound_expr_origins(stream)
+                .is_some_and(|origins| origins.count() == 1 && origins.contains(Origin::Stdin))
+        {
+            check.check_stdin = true;
+            self.dependencies.nix_fs = true;
+        }
+        check
     }
 
     #[inline]
@@ -722,10 +742,28 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
     }
 
     fn visit_item(&mut self, item: &mut Item) {
+        if self.temporary_helper(item) {
+            return;
+        }
         if let ItemKind::Fn(box Fn { ident, .. }) = item.kind
             && self.api_ident_spans.contains(&ident.span)
         {
             return;
+        }
+
+        // A Rust tail expression must return the same indicators as an
+        // explicit return. Keep the original expression's identity so the
+        // ordinary call and return visitors can transform both together.
+        if let ItemKind::Fn(f) = &mut item.kind
+            && matches!(f.sig.decl.output, FnRetTy::Ty(_))
+            && let Some(id) = self.ast_to_hir.global_map.get(&item.id)
+            && self.error_returning_fns.contains_key(id)
+            && let Some(last) = f.body.as_mut().and_then(|body| body.stmts.last_mut())
+            && let StmtKind::Expr(value) = &mut last.kind
+            && !matches!(value.kind, ExprKind::Ret(_))
+        {
+            let original = std::mem::replace(value, P(expr!("return")));
+            value.kind = ExprKind::Ret(Some(original));
         }
 
         mut_visit::walk_item(self, item);
@@ -978,6 +1016,14 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(new) = self.redirects.replace(expr.span, &mut self.dependencies) {
+            self.replace_expr(expr, new);
+            return;
+        }
+        if let Some(new) = self.temporary_stream(expr) {
+            self.replace_expr(expr, new);
+            return;
+        }
         if let Some(new) = self.checked_output(expr.span) {
             self.replace_expr(expr, new);
             return;
@@ -1149,7 +1195,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             upgrade_deref_mut(&mut args[0]);
                             let ty = self.bound_expr_pot(&args[0]).unwrap().ty;
                             let stream = TypedExpr::new(&args[0], ty);
-                            let ic = self.indicator_check(&args[0]);
+                            let ic = self.read_indicators(&args[0]);
                             let new_expr = self.transform_fgetc(&stream, ic);
                             self.replace_expr(expr, new_expr);
                         }
@@ -1173,7 +1219,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             upgrade_deref_mut(&mut args[2]);
                             let ty = self.bound_expr_pot(&args[2]).unwrap().ty;
                             let stream = TypedExpr::new(&args[2], ty);
-                            let ic = self.indicator_check(&args[2]);
+                            let ic = self.read_indicators(&args[2]);
                             let new_expr =
                                 self.transform_fgets(&stream, &args[0], &args[1], ic, fgets_as_mut);
                             self.replace_expr(expr, new_expr);
@@ -1187,7 +1233,7 @@ impl MutVisitor for TransformVisitor<'_, '_, '_> {
                             upgrade_deref_mut(&mut args[3]);
                             let ty = self.bound_expr_pot(&args[3]).unwrap().ty;
                             let stream = TypedExpr::new(&args[3], ty);
-                            let ic = self.indicator_check(&args[3]);
+                            let ic = self.read_indicators(&args[3]);
                             let new_expr =
                                 self.transform_binary_io(&stream, name, args, *def_id, ic);
                             self.replace_expr(expr, new_expr);
@@ -2077,12 +2123,35 @@ impl TransformVisitor<'_, '_, '_> {
         if ic.error {
             write!(update, "if ___status.is_err() {{ ___v_{ind}_error = 1; }}").unwrap();
         }
-        if ic.eof {
+        if ic.eof && !ic.check_stdin {
             write!(
                 update,
                 "if ___status.is_ok() && ({eof}) {{ ___v_{ind}_eof = 1; }}"
             )
             .unwrap();
+        } else if ic.check_stdin {
+            write!(update, "if ___status.is_ok() && ({eof}) {{").unwrap();
+            // Stdin maps EBADF to a successful empty read. Only probe the
+            // descriptor on apparent EOF, including in generic Read helpers.
+            write!(
+                update,
+                "
+                    use ::nix::fcntl::{{fcntl, FcntlArg, OFlag}};
+                    use ::nix::errno::Errno;
+                    if match fcntl(::std::io::stdin(), FcntlArg::F_GETFL) {{
+                        Ok(flags) => flags & OFlag::O_ACCMODE.bits() == OFlag::O_WRONLY.bits()
+                            || flags & OFlag::O_PATH.bits() != 0,
+                        Err(e) => e == Errno::EBADF,
+                    }} {{
+                        Errno::EBADF.set();
+                        ___v_{ind}_error = 1;
+                    }}"
+            )
+            .unwrap();
+            if ic.eof {
+                write!(update, " else {{ ___v_{ind}_eof = 1; }}").unwrap();
+            }
+            update.push('}');
         }
         expr!("{{ let (___v, ___status) = {call}; {update} ___v }}")
     }
@@ -2093,4 +2162,5 @@ pub(super) struct IndicatorCheck<'a> {
     name: Option<&'a ExprLoc>,
     pub(super) eof: bool,
     error: bool,
+    check_stdin: bool,
 }

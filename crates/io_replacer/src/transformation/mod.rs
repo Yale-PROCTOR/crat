@@ -18,6 +18,7 @@ mod handles;
 mod hir_ctx;
 mod popen;
 mod stream_ty;
+mod temporary;
 pub mod transform;
 mod visitor;
 

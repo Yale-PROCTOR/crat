@@ -2521,6 +2521,85 @@ unsafe fn f() {
 }
 
 #[test]
+fn borrowed_input_tracks_unlocked_indicators_through_read_and_close() {
+    let code = r#"
+extern "C" {
+    fn feof_unlocked(input: *mut FILE) -> i32;
+    fn ferror_unlocked(input: *mut FILE) -> i32;
+}
+unsafe fn rpl_fclose(input: *mut FILE) -> i32 { fclose(input) }
+unsafe fn next_byte(input: *mut FILE) -> i32 {
+    if feof_unlocked(input) != 0 { return -1; }
+    getc_unlocked(input)
+}
+unsafe fn read() -> bool {
+    while feof_unlocked(stdin) == 0 && next_byte(stdin) != -1 {}
+    ferror_unlocked(stdin) != 0 || rpl_fclose(stdin) != 0
+}
+"#;
+    run_test(
+        code,
+        &[
+            "::proctor_libc::fgetc",
+            "_error",
+            "_eof",
+            "F_GETFL",
+            "Errno::EBADF",
+        ],
+        &[
+            "ferror_unlocked(stdin)",
+            "feof_unlocked(stdin)",
+            "rpl_fclose(stdin)",
+        ],
+    );
+    run_test(
+        &code.replace("while feof", "ungetc(0, stdin); while feof"),
+        &[
+            "ferror_unlocked(stdin)",
+            "feof_unlocked(stdin)",
+            "rpl_fclose(stdin)",
+        ],
+        &["::proctor_libc::fgetc"],
+    );
+}
+
+#[test]
+fn stdin_errors_follow_implicit_and_explicit_reader_arguments() {
+    run_test(
+        r#"
+unsafe fn next_byte(input: *mut FILE) -> i32 { getc_unlocked(input) }
+unsafe fn read_byte() -> i32 { next_byte(stdin) }
+unsafe fn read() -> bool {
+    while read_byte() != -1 {}
+    ferror(stdin) != 0
+}
+"#,
+        &["fn read_byte() -> (i32, i32)", "F_GETFL", "_error = 1"],
+        &["ferror(stdin)", "getc_unlocked(input)"],
+    );
+}
+
+#[test]
+fn checking_stdin_read_errors_does_not_require_eof_tracking() {
+    for read in [
+        "fgets(data.as_mut_ptr(), 8, stdin)",
+        "fread(data.as_mut_ptr() as *mut libc::c_void, 1, 8, stdin)",
+    ] {
+        run_test(
+            &format!(
+                "unsafe fn read() -> i32 {{
+                let mut data = [0i8; 8];
+                {read};
+                ferror(stdin)
+            }}"
+            ),
+            &["F_GETFL", "Errno::EBADF"],
+            &["___reader.limit()", "ferror(stdin)"],
+        );
+    }
+}
+
+#[test]
 fn test_ferror() {
     run_test(
         r#"
@@ -2536,7 +2615,7 @@ unsafe fn f() {
     fclose(stream);
 }"#,
         &["::proctor_libc::fgetc", "_error ="],
-        &["FILE", "ferror"],
+        &["FILE", "ferror", "F_GETFL"],
     );
 }
 

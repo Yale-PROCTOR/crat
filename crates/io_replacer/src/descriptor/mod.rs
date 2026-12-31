@@ -28,6 +28,8 @@ mod files;
 mod metadata_tests;
 mod numbered;
 mod open;
+pub(crate) use open::{safer, safer_file};
+pub(crate) mod redirect;
 mod resolver;
 mod socket;
 mod standard;
@@ -73,7 +75,7 @@ pub(crate) fn rewrite(
 
         nix: false,
         nix_fs: false,
-        rustix_features: Default::default(),
+        rustix_features: dependencies.rustix_features.drain(..).collect(),
         bytemuck: false,
         bytemuck_derives: BytemuckDerivePlan::default(),
         bytemuck_classifier: BytemuckTypeClassifier::new(tcx),
@@ -110,7 +112,7 @@ pub(crate) fn rewrite(
     }
     dependencies.socket2 = !visitor.sockets.is_empty() || !visitor.socket_addresses.is_empty();
     dependencies.nix |= visitor.nix;
-    dependencies.nix_fs = visitor.nix_fs;
+    dependencies.nix_fs |= visitor.nix_fs;
     dependencies.rustix_features = visitor.rustix_features.into_iter().collect();
 }
 

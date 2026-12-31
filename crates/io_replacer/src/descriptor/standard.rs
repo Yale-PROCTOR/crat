@@ -9,6 +9,34 @@ use utils::hir::{
 
 use super::*;
 
+pub(super) fn stream_static(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<i32> {
+    if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
+        && let Res::Def(DefKind::Static { .. }, id) = path.res
+        && tcx.is_foreign_item(id)
+    {
+        // freopen may redirect a standard stream in place, but
+        // replacing the FILE pointer can change its descriptor.
+        for path in utils::ir::path_uses(tcx, path.res) {
+            match parent_expr(tcx, path)?.kind {
+                E::Assign(lhs, _, _) if lhs.hir_id == path => return None,
+                E::AddrOf(..) => return None,
+                _ => {}
+            }
+        }
+        let symbol = tcx
+            .codegen_fn_attrs(id)
+            .link_name
+            .unwrap_or_else(|| tcx.item_name(id));
+        return match symbol.as_str() {
+            "stdin" => Some(0),
+            "stdout" => Some(1),
+            "stderr" => Some(2),
+            _ => None,
+        };
+    }
+    None
+}
+
 impl TransformVisitor<'_> {
     // C2Rust marks parameters mut even if the value is only ever copied.
     // Require direct callers and reject assignments, address-taking, and
@@ -67,29 +95,8 @@ impl TransformVisitor<'_> {
     ) -> Option<i32> {
         let tcx = self.tcx;
         if stream {
-            if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
-                && let Res::Def(DefKind::Static { .. }, id) = path.res
-                && tcx.is_foreign_item(id)
-            {
-                // freopen may redirect a standard stream in place, but
-                // replacing the FILE pointer can change its descriptor.
-                for path in utils::ir::path_uses(tcx, path.res) {
-                    match parent_expr(tcx, path)?.kind {
-                        E::Assign(lhs, _, _) if lhs.hir_id == path => return None,
-                        E::AddrOf(..) => return None,
-                        _ => {}
-                    }
-                }
-                let symbol = tcx
-                    .codegen_fn_attrs(id)
-                    .link_name
-                    .unwrap_or_else(|| tcx.item_name(id));
-                return match symbol.as_str() {
-                    "stdin" => Some(0),
-                    "stdout" => Some(1),
-                    "stderr" => Some(2),
-                    _ => None,
-                };
+            if let Some(number) = stream_static(tcx, e) {
+                return Some(number);
             }
         } else {
             // A signedness cast preserves all 32 bits on either side of a call.
@@ -141,27 +148,34 @@ impl TransformVisitor<'_> {
                 continue;
             }
             let Some(number) = self.control_integer(target) else { continue };
-            let Some(duplicate) = duplicate("&___file", number) else { continue };
-            let Some(open) = self.open_file(open::Open::Direct, tail) else { continue };
-            self.replacements.insert(
-                id,
-                expr!(
-                    "match {open} {{
-                    None => -1i32,
-                    Some(___file) if ::std::os::fd::AsRawFd::as_raw_fd(&___file) == {number} =>
-                        ::std::os::fd::IntoRawFd::into_raw_fd(___file),
-                    Some(___file) => {{
-                        let ___result = {duplicate};
-                        let ___saved = ::nix::errno::Errno::last_raw();
-                        drop(___file);
-                        ::nix::errno::Errno::set_raw(___saved);
-                        ___result
-                    }}
-                }}"
-                ),
-            );
+            if (0..=2).contains(&number)
+                && let Some(open) = self.open_file(open::Open::Direct, tail)
+                && let Some(code) = install(&open, number)
+            {
+                self.replacements.insert(id, expr!("{}", code));
+            }
         }
     }
+}
+
+// If open itself returned the requested descriptor, give it to the stream.
+// Otherwise preserve dup2's errno across the temporary file's implicit close.
+pub(super) fn install(open: &str, number: i32) -> Option<String> {
+    let duplicate = duplicate("&___file", number)?;
+    Some(format!(
+        "match {open} {{
+            None => -1i32,
+            Some(___file) if ::std::os::fd::AsRawFd::as_raw_fd(&___file) == {number} =>
+                ::std::os::fd::IntoRawFd::into_raw_fd(___file),
+            Some(___file) => {{
+                let ___result = {duplicate};
+                let ___saved = ::nix::errno::Errno::last_raw();
+                drop(___file);
+                ::nix::errno::Errno::set_raw(___saved);
+                ___result
+            }}
+        }}"
+    ))
 }
 
 pub(super) fn duplicate(file: &str, target: i32) -> Option<String> {

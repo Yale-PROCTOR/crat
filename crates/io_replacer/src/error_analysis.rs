@@ -21,11 +21,31 @@ use utils::file::api_list;
 
 use super::mir_loc::MirLoc;
 
-pub(super) fn analyze<'a>(arena: &'a Arena<ExprLoc>, tcx: TyCtxt<'_>) -> AnalysisResult<'a> {
+pub(super) fn analyze<'a>(
+    arena: &'a Arena<ExprLoc>,
+    tcx: TyCtxt<'_>,
+    replaced: &FxHashSet<Span>,
+) -> AnalysisResult<'a> {
     let mut result = AnalysisResult::default();
 
     let mut visitor = HirVisitor::new(arena, tcx);
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
+    for span in replaced {
+        visitor.ctx.call_span_to_args.remove(span);
+    }
+
+    // A reader can use stdin without an explicit stream parameter. Track
+    // that implicit input along ordinary calls, just like a passed FILE.
+    let mut work: Vec<_> = visitor.ctx.stdin_users.iter().copied().collect();
+    while let Some(callee) = work.pop() {
+        if let Some(callers) = visitor.ctx.callee_to_callers.get(&callee) {
+            for &caller in callers {
+                if visitor.ctx.stdin_users.insert(caller) {
+                    work.push(caller);
+                }
+            }
+        }
+    }
 
     for def_id in &visitor.ctx.error_handling_fns {
         let body = tcx.optimized_mir(*def_id);
@@ -293,25 +313,41 @@ fn analyze_sink<'a>(
         if let TerminatorKind::Call { func, .. } = &term.kind
             && let Some(args) = ctx.call_span_to_args.get(&term.source_info.span)
         {
+            let callee = operand_to_def_id(func);
+            let mut follow = |callee: LocalDefId, arg: &'a ExprLoc| {
+                let Some(bb) = *func_to_return_bb.entry(callee).or_insert_with(|| {
+                    tcx.optimized_mir(callee)
+                        .basic_blocks
+                        .iter_enumerated()
+                        .rev()
+                        .find(|(_, b)| matches!(b.terminator().kind, TerminatorKind::Return))
+                        .map(|(bb, _)| bb)
+                }) else {
+                    return;
+                };
+                let next = Label::new(callee, bb, arg);
+                call_graph
+                    .entry(label.func_loc)
+                    .or_default()
+                    .insert(next.func_loc);
+                worklist.push(next);
+            };
+            if let Some(callee) = callee
+                && label.func_loc.loc.base == ExprBase::Stdin
+                && ctx.stdin_users.contains(&callee)
+                && !ctx.ptr_used_fns.contains(&callee)
+                && !api_list::is_def_id_api(callee, tcx)
+            {
+                follow(callee, label.func_loc.loc);
+            }
             for (i, arg) in args.iter().enumerate() {
                 let arg = some_or!(arg, continue);
                 if !arg.is_prefix_of(label.func_loc.loc) {
                     continue;
                 }
 
-                if let Some(callee) = operand_to_def_id(func) {
+                if let Some(callee) = callee {
                     if !api_list::is_def_id_api(callee, tcx) {
-                        // intra call
-                        let return_bb = *func_to_return_bb.entry(callee).or_insert_with(|| {
-                            let body = tcx.optimized_mir(callee);
-                            for (bb, bbd) in body.basic_blocks.iter_enumerated().rev() {
-                                let term = bbd.terminator();
-                                if matches!(term.kind, TerminatorKind::Return) {
-                                    return bb;
-                                }
-                            }
-                            panic!()
-                        });
                         let node = tcx.hir_get_if_local(callee.to_def_id()).unwrap();
                         let Node::Item(item) = node else { panic!() };
                         let ItemKind::Fn { body, .. } = item.kind else { panic!() };
@@ -320,12 +356,7 @@ fn analyze_sink<'a>(
                         let PatKind::Binding(_, id, _, _) = param.pat.kind else { panic!() };
                         let base = ExprBase::Local(id);
                         let new_arg = arena.alloc(label.func_loc.loc.subst_prefix(base, arg));
-                        let new_label = Label::new(callee, return_bb, new_arg);
-                        call_graph
-                            .entry(label.func_loc)
-                            .or_default()
-                            .insert(new_label.func_loc);
-                        worklist.push(new_label);
+                        follow(callee, new_arg);
                     } else if handling_api_indicator(callee, tcx).is_none() {
                         // api call
                         sources.push(label.func_loc);
@@ -366,7 +397,9 @@ fn analyze_sink<'a>(
                     continue;
                 }
 
-                let args = &ctx.call_span_to_args[&term.source_info.span];
+                let Some(args) = ctx.call_span_to_args.get(&term.source_info.span) else {
+                    continue;
+                };
                 let arg = args[*param_idx].as_ref().unwrap();
                 let loc = sink_label.func_loc.loc.change_base(arg);
                 let caller_label = Label::new(*caller, bb, arena.alloc(loc));
@@ -619,6 +652,7 @@ pub(super) fn expr_to_path(mut expr: &Expr<'_>, tcx: TyCtxt<'_>) -> Option<ExprL
 
 #[derive(Debug, Default)]
 struct HirCtx<'a> {
+    stdin_users: FxHashSet<LocalDefId>,
     call_span_to_args: FxHashMap<Span, Vec<Option<&'a ExprLoc>>>,
     span_to_loc: FxHashMap<Span, &'a ExprLoc>,
     error_handling_fns: FxHashSet<LocalDefId>,
@@ -669,12 +703,13 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'_, 'tcx> {
                     let loc = expr_to_path(arg, self.tcx).map(|loc| &*self.arena.alloc(loc));
                     v.push(loc);
                     if let Some(loc) = loc {
+                        if loc.base == ExprBase::Stdin {
+                            self.ctx.stdin_users.insert(expr.hir_id.owner.def_id);
+                        }
                         self.ctx.span_to_loc.insert(arg.span, loc);
                     }
                 }
-                if !v.is_empty() {
-                    self.ctx.call_span_to_args.insert(expr.span, v);
-                }
+                self.ctx.call_span_to_args.insert(expr.span, v);
 
                 let ExprKind::Path(QPath::Resolved(_, path)) = path.kind else { return };
                 let Res::Def(DefKind::Fn, def_id) = path.res else { return };

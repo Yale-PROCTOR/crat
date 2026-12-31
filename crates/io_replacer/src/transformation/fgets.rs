@@ -45,14 +45,15 @@ impl TransformVisitor<'_, '_, '_> {
         } else {
             reader
         };
-        let result = self.read_result(
-            ic,
-            format!("::proctor_libc::fgets({buf}, {reader})"),
+        let eof = if ic.eof {
             "___v.as_ref().is_none_or(|s| {
                 let remaining = ___reader.limit() as usize;
                 remaining > 1 && s[___len - remaining - 1] != 10
-            })",
-        );
+            })"
+        } else {
+            "___len > 1 && ___v.is_none()"
+        };
+        let result = self.read_result(ic, format!("::proctor_libc::fgets({buf}, {reader})"), eof);
         let result = pprust::expr_to_string(&result);
         let convert = if as_mut {
             "and_then(|s| s.first_mut())"

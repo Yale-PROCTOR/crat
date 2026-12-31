@@ -63,10 +63,14 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
     let mut hir_ctx = hir_visitor.ctx;
     super::fprintf::collect_formats(&krate, tcx, &mut hir_ctx);
 
-    let arena = Arena::new();
-    let analysis_res = file_analysis::analyze(&arena, tcx, &hir_ctx.native_variadic);
-
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
+    let redirects = crate::descriptor::redirect::collect(tcx, &krate, &ast_to_hir);
+    // A descriptor redirection passes no FILE to the original helper.
+    // Exclude that edge from both stream typing and indicator propagation.
+    let arena = Arena::new();
+    let analysis_res =
+        file_analysis::analyze(&arena, tcx, &hir_ctx.native_variadic, &redirects.calls);
+
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
     let start = std::time::Instant::now();
@@ -531,6 +535,8 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
         analysis_res: &analysis_res,
         hir: &hir_ctx,
         cleanup,
+        redirects,
+        temporary: super::temporary::plan(tcx, &hir_ctx, &hir_loc_to_pot),
 
         error_returning_fns: &error_returning_fns,
         error_taking_fns: &error_taking_fns,

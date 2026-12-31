@@ -69,9 +69,10 @@ pub(super) fn analyze<'a>(
     arena: &'a Arena<ExprLoc>,
     tcx: TyCtxt<'_>,
     native_variadic: &FxHashSet<Span>,
+    replaced: &FxHashSet<Span>,
 ) -> AnalysisResult<'a> {
     let start = std::time::Instant::now();
-    let error_analysis = error_analysis::analyze(arena, tcx);
+    let error_analysis = error_analysis::analyze(arena, tcx, replaced);
     let error_analysis_time = start.elapsed().as_millis();
 
     let start = std::time::Instant::now();
@@ -182,7 +183,9 @@ pub(super) fn analyze<'a>(
                 analyzer.transfer_stmt(stmt, ctx);
             }
             tracing::info!("{:?}", bbd.terminator().kind);
-            analyzer.transfer_term(bbd.terminator(), ctx);
+            if !replaced.contains(&bbd.terminator().source_info.span) {
+                analyzer.transfer_term(bbd.terminator(), ctx);
+            }
         }
     }
 
@@ -696,6 +699,12 @@ impl<'tcx> Analyzer<'_, 'tcx> {
                                 _ => UnsupportedReason::NonPosix,
                             };
                             let sig = self.tcx.fn_sig(def_id).skip_binder().skip_binder();
+                            // A native reopen returns a FILE pointer that can be
+                            // stored and used independently of the argument.
+                            if utils::file::contains_file_ty(sig.output(), self.tcx) {
+                                self.unsupported
+                                    .add(self.transfer_place(*destination, ctx), reason);
+                            }
                             for (t, arg) in sig.inputs().iter().zip(args) {
                                 if utils::file::contains_file_ty(*t, self.tcx) {
                                     let x = self.transfer_operand(&arg.node, ctx);

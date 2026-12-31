@@ -14,7 +14,31 @@ pub(super) enum Open {
     Safer,
 }
 
-fn is_errno(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
+// Pointer promotion can leave just the first byte in a helper's formal
+// parameter. Recover the full path before entering that helper.
+pub(super) fn first_path<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: rustc_middle::ty::Ty<'tcx>,
+    base: &str,
+    bytemuck: &mut bool,
+) -> Option<String> {
+    let (TyKind::Array(elem, _) | TyKind::Slice(elem)) = ty.peel_refs().kind() else {
+        return None;
+    };
+    let bytes = if *elem == tcx.types.i8 {
+        *bytemuck = true;
+        format!("::bytemuck::cast_slice(&({base})[..])")
+    } else if *elem == tcx.types.u8 {
+        format!("&({base})[..]")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "::std::ffi::CStr::from_bytes_until_nul({bytes}).ok()"
+    ))
+}
+
+pub(super) fn is_errno(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
     matches!(e.kind, E::Unary(UnOp::Deref, p)
         if called_function(p).and_then(|d| foreign_c_symbol(tcx, d))
             .is_some_and(|s| s.as_str() == "__errno_location"))
@@ -37,7 +61,7 @@ pub(super) fn saved_close(tcx: TyCtxt<'_>, stmts: &[hir::Stmt<'_>], fd: HirId) -
 
 // Recognize the range test, duplicate, close and errno preservation together.
 // The outer wrapper forwards descriptors above stderr and failures unchanged.
-fn safer(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<()> {
+pub(crate) fn safer(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<()> {
     let body = tcx.hir_maybe_body_owned_by(called_function(call)?.as_local()?)?;
     let [fd] = body.params else { return None };
     let fd = fd.pat.hir_id;
@@ -193,17 +217,7 @@ impl TransformVisitor<'_> {
             let ty = tcx.typeck(hir.hir_id.owner).expr_ty(hir);
             let base = pprust::expr_to_string(base);
             let path = match (call.seg.ident.as_str(), ty.peel_refs().kind()) {
-                ("first", TyKind::Array(elem, _) | TyKind::Slice(elem))
-                    if *elem == tcx.types.i8 || *elem == tcx.types.u8 =>
-                {
-                    let bytes = if *elem == tcx.types.i8 {
-                        self.bytemuck = true;
-                        format!("::bytemuck::cast_slice(&({base})[..])")
-                    } else {
-                        format!("&({base})[..]")
-                    };
-                    format!("::std::ffi::CStr::from_bytes_until_nul({bytes}).ok()")
-                }
+                ("first", _) => first_path(tcx, ty, &base, &mut self.bytemuck)?,
                 ("as_ref", TyKind::RawPtr(elem, _))
                     if *elem == tcx.types.i8 || *elem == tcx.types.u8 =>
                 {
@@ -281,28 +295,31 @@ impl TransformVisitor<'_> {
             )
         })?;
         self.nix_fs = true;
-        let open = if kind == Open::Safer {
-            // Linux rustix returns an OwnedFd for F_DUPFD_CLOEXEC. Clear
-            // close-on-exec to preserve the wrapper's F_DUPFD semantics.
+        if kind == Open::Safer {
             self.rustix_features.insert("fs");
-            format!("{open}.and_then(|___fd| {{
-                if ::std::os::fd::AsRawFd::as_raw_fd(&___fd) > 2 {{
-                    Some(___fd)
-                }} else {{
-                    let ___dup = ::rustix::io::fcntl_dupfd_cloexec(&___fd, 3).and_then(|fd| {{
-                        ::rustix::io::fcntl_setfd(&fd, ::rustix::io::FdFlags::empty()).map(|_| fd)
-                    }});
-                    let ___saved = ___dup.as_ref().err().map_or_else(::nix::errno::Errno::last_raw, |e| e.raw_os_error());
-                    ::std::mem::drop(___fd);
-                    ::nix::errno::Errno::set_raw(___saved);
-                    ___dup.ok()
-                }}
-            }})")
+            Some(safer_file(&open))
         } else {
-            open
-        };
-        Some(format!("{open}.map(::std::fs::File::from)"))
+            Some(format!("{open}.map(::std::fs::File::from)"))
+        }
     }
+}
+
+// Linux rustix returns an OwnedFd for F_DUPFD_CLOEXEC. Clear
+// close-on-exec to preserve the wrapper's F_DUPFD semantics.
+pub(crate) fn safer_file(open: &str) -> String {
+    format!("{open}.and_then(|___fd| {{
+        if ::std::os::fd::AsRawFd::as_raw_fd(&___fd) > 2 {{
+            Some(___fd)
+        }} else {{
+            let ___dup = ::rustix::io::fcntl_dupfd_cloexec(&___fd, 3).and_then(|fd| {{
+                ::rustix::io::fcntl_setfd(&fd, ::rustix::io::FdFlags::empty()).map(|_| fd)
+            }});
+            let ___saved = ___dup.as_ref().err().map_or_else(::nix::errno::Errno::last_raw, |e| e.raw_os_error());
+            ::std::mem::drop(___fd);
+            ::nix::errno::Errno::set_raw(___saved);
+            ___dup.ok()
+        }}
+    }}).map(::std::fs::File::from)")
 }
 
 #[cfg(test)]
