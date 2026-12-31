@@ -35,9 +35,11 @@ impl TransformVisitor<'_> {
             && let [stream] = args.as_slice()
             && let Some(call) = self.ast_to_hir.get_expr(unwrap_paren(fd).id, self.tcx)
             && foreign_name(self.tcx, call).is_some_and(|n| n.as_str() == "fileno")
-            && pprust::expr_to_string(f) == "::std::os::fd::AsRawFd::as_raw_fd"
         {
-            return Some(pprust::expr_to_string(stream));
+            if pprust::expr_to_string(f) == "::std::os::fd::AsRawFd::as_raw_fd" {
+                return Some(pprust::expr_to_string(stream));
+            }
+            return standard_descriptor(self.stream_number(call)?);
         }
         if let Some(n) = self.ast_to_hir.constant_int(fd, self.tcx) {
             return standard_descriptor(n);
@@ -51,64 +53,6 @@ impl TransformVisitor<'_> {
         ]
         .into_iter()
         .find_map(|ty| self.descriptor_borrow(fd, ty))
-    }
-
-    // C2Rust marks even read-only parameters mut. Require this to be the
-    // only use and every direct caller to supply the same constant.
-    fn forwarded_constant<T: Eq>(
-        &self,
-        param: &hir::Expr<'_>,
-        evaluate: impl std::ops::Fn(&hir::Expr<'_>) -> Option<T>,
-    ) -> Option<T> {
-        let tcx = self.tcx;
-        let binding = local_id(param)?;
-        let owner = binding.owner.def_id;
-        if tcx.def_kind(owner) != DefKind::Fn
-            || tcx.visibility(owner).is_public()
-            || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
-            || self.uses.locals.get(&binding)? != &[param.hir_id]
-        {
-            return None;
-        }
-        let index = tcx
-            .hir_body_owned_by(owner)
-            .params
-            .iter()
-            .position(|p| p.pat.hir_id == binding)?;
-        let mut value = None;
-        for id in direct_calls(tcx, owner, None)? {
-            let hir::ExprKind::Call(_, args) = tcx.hir_expect_expr(id).kind else { return None };
-            let current = evaluate(args.get(index)?)?;
-            if value.as_ref().is_some_and(|v| v != &current) {
-                return None;
-            }
-            value = Some(current);
-        }
-        value
-    }
-
-    fn control_integer(&self, arg: &Expr) -> Option<i32> {
-        // A signedness cast preserves all 32 bits on either side of the call.
-        fn source<'a>(tcx: TyCtxt<'_>, mut e: &'a hir::Expr<'a>) -> Option<&'a hir::Expr<'a>> {
-            let types = tcx.typeck(e.hir_id.owner);
-            loop {
-                let ty = types.expr_ty(e);
-                if ty != tcx.types.i32 && ty != tcx.types.u32 {
-                    return None;
-                }
-                let hir::ExprKind::Cast(inner, _) = e.kind else { return Some(e) };
-                e = inner;
-            }
-        }
-
-        let tcx = self.tcx;
-        let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, tcx)?;
-        if let Some(value) = utils::hir::eval_to_int(expr, tcx) {
-            return Some(value);
-        }
-        self.forwarded_constant(source(tcx, expr)?, |arg| {
-            utils::hir::eval_to_int(source(tcx, arg)?, tcx)
-        })
     }
 
     fn implicit_offset(&self, arg: &Expr) -> bool {
@@ -169,7 +113,9 @@ impl TransformVisitor<'_> {
         ty: rustc_middle::ty::Ty<'_>,
     ) -> Option<Expr> {
         let [fd, rest @ ..] = args else { return None };
-        let file = self.descriptor(fd)?;
+        let file = self
+            .descriptor(fd)
+            .or_else(|| standard_descriptor(self.control_integer(fd)?))?;
         let file_ref = self.descriptor_borrow(fd, "std::fs::File").is_some();
         self.descriptor_operation(&file, name, rest, ty, file_ref)
     }
@@ -230,10 +176,8 @@ impl TransformVisitor<'_> {
         args: &[P<Expr>],
         ty: rustc_middle::ty::Ty<'_>,
     ) -> Option<Expr> {
-        // Linux ioctl and fcntl request numbers.
+        // Linux ioctl request number.
         const FIONREAD: i32 = 0x541b;
-        const F_GETFL: i32 = 3;
-        const F_SETFL: i32 = 4;
         let result = match (op, args) {
             ("ioctl", [request, dst]) => {
                 if self.ast_to_hir.constant_int(request, self.tcx) != Some(FIONREAD) {
@@ -276,21 +220,16 @@ impl TransformVisitor<'_> {
                 ));
             }
             ("fchdir", []) => expr!("::nix::unistd::fchdir({file}).map_or(-1, |_| 0)"),
-            ("dup2", [target]) => {
-                let target = self.ast_to_hir.constant_int(target, self.tcx)?;
-                let name = match target {
-                    0 => "stdin",
-                    1 => "stdout",
-                    2 => "stderr",
-                    _ => return None,
-                };
-                expr!("::nix::unistd::dup2_{name}({file}).map_or(-1, |_| {target})")
-            }
+            ("dup2", [target]) => expr!(
+                "{}",
+                standard::duplicate(file, self.control_integer(target)?)?
+            ),
             ("lseek" | "ftruncate", _) => self.file_operation(file, op, args)?,
             ("fstat", [dst]) => {
-                let (binding, fields) = self.metadata().fields(dst)?;
-                let name = self.tcx.hir_name(binding);
-                let stores = fields
+                let output = self.metadata().fields(dst)?;
+                let name = output.name;
+                let stores = output
+                    .fields
                     .into_iter()
                     .map(|(field, _)| match field {
                         "st_mtim" => format!(
@@ -329,18 +268,11 @@ impl TransformVisitor<'_> {
                 }})"
                 )
             }
-            ("fcntl", [action])
-                if self.ast_to_hir.constant_int(action, self.tcx) == Some(F_GETFL) =>
-            {
-                expr!("::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::F_GETFL).unwrap_or(-1)")
-            }
-            ("fcntl", [action, flags])
-                if self.ast_to_hir.constant_int(action, self.tcx) == Some(F_SETFL) =>
-            {
-                let flags = pprust::expr_to_string(flags);
+            ("fcntl", [action, rest @ ..]) => {
+                let command = self.control_integer(action)?;
+                let request = control::request(self.tcx, &self.ast_to_hir, command, rest)?;
                 expr!(
-                    "::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::F_SETFL(
-                    ::nix::fcntl::OFlag::from_bits_retain(({flags}) as i32))).unwrap_or(-1)"
+                    "::nix::fcntl::fcntl({file}, ::nix::fcntl::FcntlArg::{request}).unwrap_or(-1)"
                 )
             }
             ("posix_fadvise", [offset, len, advice]) => {

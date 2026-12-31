@@ -89,7 +89,7 @@ struct Plan {
     pending: Vec<HirId>,
     borrows: Vec<(HirId, HirId, String)>,
     edits: FxHashMap<HirId, Expr>,
-    transfers: FxHashMap<HirId, Expr>,
+    transfers: FxHashMap<HirId, Transfer>,
     anchored: bool,
 }
 
@@ -144,7 +144,11 @@ impl TransformVisitor<'_> {
         let mut roots = FxHashSet::default();
         for &id in calls.args.keys() {
             let hir::Node::Expr(call) = tcx.hir_node(id) else { continue };
-            let Some(name) = foreign_name(tcx, call) else { continue };
+            let Some(name) = operation(tcx, call)
+                .or_else(|| open::classify(tcx, call).map(|_| rustc_span::Symbol::intern("open")))
+            else {
+                continue;
+            };
             let E::Call(_, [first, ..]) = call.kind else { continue };
             let binding = match name.as_str() {
                 "open" => {
@@ -434,8 +438,8 @@ impl TransformVisitor<'_> {
             } else {
                 e
             };
-            if foreign_name(tcx, value).is_some_and(|n| n.as_str() == "open") {
-                opens.push((e.hir_id, *calls.args.get(&value.hir_id)?));
+            if let Some(open) = open::classify(tcx, value) {
+                opens.push((e.hir_id, open, *calls.args.get(&value.hir_id)?));
             } else if let Some(standard) = utils::hir::eval_to_int(e, tcx).and_then(standard) {
                 if matches!(kind,Handle::Mixed { standard: other, .. } if other!=standard) {
                     return None;
@@ -457,59 +461,16 @@ impl TransformVisitor<'_> {
         if opens.is_empty() {
             return None;
         }
-        for (id, args) in opens {
-            let [path, flags, rest @ ..] = args else { return None };
-            // An unresolved C string (e.g. a raw argv element) does not
-            // prevent owning the file returned by open.
-            let path = if let Some(bytes) = self.c_byte_slice(path) {
-                format!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()")
-            } else {
-                let arg = self.ast_to_hir.get_expr(unwrap_paren(path).id, tcx)?;
-                let TyKind::RawPtr(elem, _) = tcx.typeck(arg.hir_id.owner).expr_ty(arg).kind()
-                else {
-                    return None;
-                };
-                if *elem != tcx.types.i8 && *elem != tcx.types.u8 {
-                    return None;
-                }
-                format!(
-                    "::std::ffi::CStr::from_ptr(({}) as _)",
-                    pprust::expr_to_string(path)
-                )
-            };
-            let mode = match rest {
-                // A two-argument call cannot supply the mode required for creation.
-                [] if self
-                    .ast_to_hir
-                    .constant_int(flags, tcx)
-                    .is_none_or(|n| n & (0o100 | 0o20000000) == 0) =>
-                {
-                    "::nix::sys::stat::Mode::empty()".to_string()
-                }
-                [mode] => format!(
-                    "::nix::sys::stat::Mode::from_bits_truncate(({}) as _)",
-                    pprust::expr_to_string(mode)
-                ),
-                _ => return None,
-            };
-            let flags = pprust::expr_to_string(flags);
+        for (id, open, args) in opens {
+            let file = self.open_file(open, args)?;
             let mixed = if matches!(kind, Handle::Mixed { .. }) {
                 ".map(Ok)"
             } else {
                 ""
             };
-            plan.edits.insert(
-                id,
-                expr!(
-                    "::nix::fcntl::open(
-                {path},
-                ::nix::fcntl::OFlag::from_bits_retain({flags}), {mode}
-            ).ok().map(::std::fs::File::from){mixed}"
-                ),
-            );
+            plan.edits.insert(id, expr!("{file}{mixed}"));
         }
         plan.anchored = true;
-        self.nix_fs = true;
         Some(kind)
     }
 
@@ -569,7 +530,7 @@ impl TransformVisitor<'_> {
         let E::Call(f, args) = parent.kind else { return None };
         let index = args.iter().position(|arg| arg.hir_id == value)?;
         let call_id = parent.hir_id;
-        let Some(op) = foreign_name(tcx, parent) else {
+        let Some(op) = operation(tcx, parent) else {
             let E::Path(hir::QPath::Resolved(_, path)) = f.kind else { return None };
             let Res::Def(DefKind::Fn, did) = path.res else { return None };
             if tcx.is_foreign_item(did) {
@@ -601,7 +562,8 @@ impl TransformVisitor<'_> {
             "fdopen"
                 if matches!(kind, Handle::File) && last && calls.transfers.contains(&call_id) =>
             {
-                plan.transfers.insert(call_id, expr!("{take}"));
+                plan.transfers
+                    .insert(call_id, Transfer::Owner(P(expr!("{take}"))));
                 return Some(());
             }
             "close"
@@ -687,16 +649,26 @@ impl TransformVisitor<'_> {
 
 // A converted fdopen may already sit inside a buffer constructor. Replace
 // only the generated raw conversion when its original descriptor is owned.
-fn is_transfer(expr: &Expr) -> bool {
-    matches!(&expr.kind,ExprKind::Call(f,args) if pprust::expr_to_string(f)=="Some"
-         && matches!(args.as_slice(),[arg] if matches!(&arg.kind,ExprKind::Call(callee,_) if pprust::expr_to_string(callee)=="std::os::fd::FromRawFd::from_raw_fd")))
+pub(super) enum Transfer {
+    Owner(P<Expr>),
+    Number,
+}
+
+fn transfer_arg(expr: &Expr) -> Option<&Expr> {
+    let ExprKind::Call(f, args) = &expr.kind else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let ExprKind::Call(callee, raw) = &arg.kind else { return None };
+    let [fd] = raw.as_slice() else { return None };
+    (pprust::expr_to_string(f) == "Some"
+        && pprust::expr_to_string(callee) == "std::os::fd::FromRawFd::from_raw_fd")
+        .then_some(fd)
 }
 
 pub(super) fn has_transfer(expr: &Expr) -> bool {
     struct Find(bool);
     impl<'ast> Visitor<'ast> for Find {
         fn visit_expr(&mut self, e: &'ast Expr) {
-            if is_transfer(e) {
+            if transfer_arg(e).is_some() {
                 self.0 = true;
             } else {
                 visit::walk_expr(self, e)
@@ -708,12 +680,17 @@ pub(super) fn has_transfer(expr: &Expr) -> bool {
     find.0
 }
 
-pub(super) fn replace_transfer(expr: &mut Expr, replacement: &Expr) {
-    struct Replace<'a>(&'a Expr);
+pub(super) fn replace_transfer(expr: &mut Expr, replacement: &Transfer) {
+    struct Replace<'a>(&'a Transfer);
     impl MutVisitor for Replace<'_> {
         fn visit_expr(&mut self, e: &mut Expr) {
-            if is_transfer(e) {
-                *e = self.0.clone()
+            if let Some(fd) = transfer_arg(e) {
+                *e = match self.0 {
+                    Transfer::Owner(expr) => (**expr).clone(),
+                    Transfer::Number => {
+                        expr!("crate::__crat_files::take({})", pprust::expr_to_string(fd))
+                    }
+                };
             } else {
                 mut_visit::walk_expr(self, e)
             }

@@ -1,5 +1,9 @@
 //! Find stat fields observed at a metadata output, including reads in helpers.
+use std::collections::BTreeSet;
+
 use rustc_ast::{Expr, Mutability};
+use rustc_ast_pretty::pprust;
+use rustc_hash::FxHashSet;
 use rustc_hir::{
     self as hir, HirId,
     def::{DefKind, Res},
@@ -13,31 +17,48 @@ use crate::{
     ir::AstToHir,
 };
 
+pub struct StatOutput {
+    pub name: String,
+    pub fields: BTreeSet<(&'static str, &'static str)>,
+    site: HirId,
+}
+
 pub struct Metadata<'a, 'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub ast_to_hir: &'a AstToHir,
     pub uses: &'a Uses<'tcx>,
 }
 impl Metadata<'_, '_> {
-    // Copy only fields read from this local record, including reads through
-    // a direct helper that borrows the record without letting it escape.
-    pub fn fields(
-        &self,
-        dst: &Expr,
-    ) -> Option<(
-        HirId,
-        std::collections::BTreeSet<(&'static str, &'static str)>,
-    )> {
-        let dst = self
-            .ast_to_hir
-            .get_expr(unwrap_cast_and_paren(dst).id, self.tcx)?;
+    // Check all reads of the destination, including borrowed records passed
+    // through local helpers. Keep the original path for qualified statics.
+    pub fn fields(&self, dst: &Expr) -> Option<StatOutput> {
+        let tcx = self.tcx;
+        let dst = unwrap_cast_and_paren(dst);
+        let rustc_ast::ExprKind::AddrOf(_, _, path) = &dst.kind else { return None };
+        let dst = self.ast_to_hir.get_expr(dst.id, tcx)?;
         let hir::ExprKind::AddrOf(_, Mutability::Mut, record) = dst.kind else { return None };
-        let binding = local_id(record)?;
-        let hir::Node::LetStmt(_) = self.tcx.parent_hir_node(binding) else { return None };
-        let mut fields = std::collections::BTreeSet::new();
+        let sites;
+        let uses = if let Some(binding) = local_id(record) {
+            let hir::Node::LetStmt(_) = tcx.parent_hir_node(binding) else { return None };
+            self.uses.locals.get(&binding)?
+        } else {
+            let hir::ExprKind::Path(hir::QPath::Resolved(_, p)) = record.kind else { return None };
+            let Res::Def(DefKind::Static { .. }, def) = p.res else { return None };
+            def.as_local()?;
+            if !tcx.is_mutable_static(def)
+                || tcx.visibility(def).is_public()
+                || tcx.codegen_fn_attrs(def).contains_extern_indicator()
+            {
+                return None;
+            }
+            sites = crate::ir::path_uses(tcx, p.res);
+            &sites
+        };
+        let mut fields = BTreeSet::new();
         let mut copied = false;
-        for &id in self.uses.locals.get(&binding)? {
-            let parent = match self.tcx.parent_hir_node(id) {
+        let mut borrows = Vec::new();
+        for &id in uses {
+            let parent = match tcx.parent_hir_node(id) {
                 hir::Node::ExprField(_) => {
                     copied = true;
                     continue;
@@ -45,55 +66,63 @@ impl Metadata<'_, '_> {
                 hir::Node::Expr(e) => e,
                 _ => return None,
             };
-            if let hir::ExprKind::AddrOf(_, Mutability::Mut, _) = parent.kind {
-                check_metadata_output(self.tcx, parent)?;
-                continue;
+            match parent.kind {
+                hir::ExprKind::AddrOf(_, Mutability::Mut, _) => check_metadata_output(tcx, parent)?,
+                hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) => {
+                    borrows.push(parent.hir_id);
+                }
+                _ => {
+                    fields.insert(metadata_field(parent)?);
+                }
             }
-            if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, Mutability::Not, _) = parent.kind {
-                let mut arg = parent;
-                let mut call = parent_expr(self.tcx, arg.hir_id)?;
-                // The pointer pass can emit Some(&record).unwrap().
-                if let hir::ExprKind::Call(ctor, [_]) = call.kind
-                    && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = ctor.kind
-                    && let Res::Def(DefKind::Ctor(..), def) = path.res
-                    && self
-                        .tcx
-                        .is_lang_item(self.tcx.parent(def), hir::LangItem::OptionSome)
+        }
+        let mut visited = FxHashSet::default();
+        while let Some(id) = borrows.pop() {
+            let use_site = parent_expr(tcx, id)?;
+            match use_site.kind {
+                hir::ExprKind::Field(..) => {
+                    fields.insert(metadata_field(use_site)?);
+                }
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) => borrows.push(use_site.hir_id),
+                hir::ExprKind::MethodCall(method, recv, [], _)
+                    if method.ident.as_str() == "unwrap" =>
                 {
-                    arg = parent_expr(self.tcx, call.hir_id)?;
-                    let hir::ExprKind::MethodCall(method, _, [], _) = arg.kind else { return None };
-                    if method.ident.as_str() != "unwrap" {
+                    let ty = tcx.typeck(id.owner).expr_ty(recv);
+                    if !matches!(ty.kind(), TyKind::Adt(def, _) if tcx.is_lang_item(def.did(), hir::LangItem::Option))
+                    {
                         return None;
                     }
-                    call = parent_expr(self.tcx, arg.hir_id)?;
+                    borrows.push(use_site.hir_id);
                 }
-                let hir::ExprKind::Call(func, args) = call.kind else { return None };
-                let TyKind::FnDef(def, _) = self.tcx.typeck(id.owner).expr_ty(func).kind() else {
-                    return None;
-                };
-                if self.tcx.def_kind(*def) != DefKind::Fn || self.tcx.is_foreign_item(*def) {
-                    return None;
+                hir::ExprKind::Call(func, args) => {
+                    let TyKind::FnDef(def, _) = tcx.typeck(id.owner).expr_ty(func).kind() else {
+                        return None;
+                    };
+                    if matches!(tcx.def_kind(*def), DefKind::Ctor(..))
+                        && tcx.is_lang_item(tcx.parent(*def), hir::LangItem::OptionSome)
+                    {
+                        borrows.push(use_site.hir_id);
+                        continue;
+                    }
+                    if tcx.def_kind(*def) != DefKind::Fn || tcx.is_foreign_item(*def) {
+                        return None;
+                    }
+                    let index = args.iter().position(|arg| arg.hir_id == id)?;
+                    let param = tcx.hir_body_owned_by(def.as_local()?).params.get(index)?;
+                    let hir::PatKind::Binding(_, param_id, _, None) = param.pat.kind else {
+                        return None;
+                    };
+                    if visited.insert(param_id) {
+                        borrows.extend(self.uses.locals.get(&param_id)?);
+                    }
                 }
-                let index = args.iter().position(|a| a.hir_id == arg.hir_id)?;
-                let param = self
-                    .tcx
-                    .hir_body_owned_by(def.as_local()?)
-                    .params
-                    .get(index)?;
-                let hir::PatKind::Binding(_, param_id, _, None) = param.pat.kind else {
-                    return None;
-                };
-                for &read in self.uses.locals.get(&param_id)? {
-                    fields.insert(metadata_field(parent_expr(self.tcx, read)?)?);
-                }
-            } else {
-                fields.insert(metadata_field(parent)?);
+                _ => return None,
             }
         }
         if copied {
             // Once copied into a larger struct, the local's uses no longer
             // identify every read. Check projections of the entire record type.
-            let ty = self.tcx.typeck(binding.owner).expr_ty(record);
+            let ty = tcx.typeck(record.hir_id.owner).expr_ty(record);
             let TyKind::Adt(adt, _) = ty.kind() else { return None };
             if !adt.is_struct() || !adt.did().is_local() {
                 return None;
@@ -110,9 +139,15 @@ impl Metadata<'_, '_> {
                     fields.insert(metadata_field(field)?);
                 }
             }
-            return (!fields.is_empty()).then_some((binding, fields));
+            if fields.is_empty() {
+                return None;
+            }
         }
-        Some((binding, fields))
+        Some(StatOutput {
+            name: pprust::expr_to_string(crate::ast::unwrap_paren(path)),
+            fields,
+            site: dst.hir_id,
+        })
     }
 
     pub fn output(
@@ -121,8 +156,7 @@ impl Metadata<'_, '_> {
         source: &str,
         checked: impl FnOnce(HirId) -> bool,
     ) -> Option<Expr> {
-        let (binding, fields) = self.fields(dst)?;
-        let name = self.tcx.hir_name(binding);
+        let StatOutput { name, fields, site } = self.fields(dst)?;
         let stores = fields.into_iter().map(|(field, method)| match field {
             "st_mtim" => format!(
                 "{name}.st_mtim.tv_sec = ::std::os::unix::fs::MetadataExt::mtime(&___metadata) as _;
@@ -132,7 +166,7 @@ impl Metadata<'_, '_> {
         }).collect::<String>();
         // std can probe more than one system call. Use the returned error
         // even if a later probe changed errno.
-        if checked(binding) {
+        if checked(site) {
             Some(expr!(
                 "{source}.map_or_else(|___err| {{
                     if let Some(code) = ___err.raw_os_error() {{ ::nix::errno::Errno::set_raw(code); }}

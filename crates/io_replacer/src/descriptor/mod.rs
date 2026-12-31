@@ -21,20 +21,32 @@ use utils::{
 
 use crate::transformation::transform::Dependencies;
 
+mod control;
 mod fields;
 mod files;
+#[cfg(test)]
+mod metadata_tests;
+mod numbered;
+mod open;
 mod resolver;
 mod socket;
+mod standard;
 mod termios;
 #[cfg(test)]
 mod tests;
 mod unix;
+
+fn operation(tcx: TyCtxt<'_>, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
+    foreign_name(tcx, call)
+        .or_else(|| control::fcntl(tcx, call).then(|| rustc_span::Symbol::intern("fcntl")))
+}
 
 pub(crate) fn rewrite(
     tcx: TyCtxt<'_>,
     ast_to_hir: utils::ir::AstToHir,
     krate: &mut Crate,
     dependencies: &mut Dependencies,
+    registered_writers: bool,
 ) {
     let mut visitor = TransformVisitor {
         tcx,
@@ -46,6 +58,10 @@ pub(crate) fn rewrite(
         address_cursors: FxHashSet::default(),
         socket_addresses: FxHashMap::default(),
         file_types: FxHashMap::default(),
+        numbers: FxHashSet::default(),
+        flush_after: registered_writers
+            .then(|| crate::transformation::exit_callback(tcx))
+            .flatten(),
         file_records: FxHashSet::default(),
         transfers: FxHashMap::default(),
         socket_returns: FxHashSet::default(),
@@ -71,9 +87,15 @@ pub(crate) fn rewrite(
     let calls = calls.calls;
     visitor.collect_sockets(&calls.args);
     visitor.collect_files(&calls);
+    visitor.collect_reopen(&calls);
+    visitor.collect_numbers(&calls);
     visitor.collect_termios(&calls);
 
     visitor.visit_crate(krate);
+    if registered_writers || !visitor.numbers.is_empty() {
+        krate.items.push(P(numbered::owners(registered_writers)));
+        visitor.nix = true;
+    }
     if !visitor.bytemuck_derives.is_empty() {
         dependencies.bytemuck_derive = true;
         let mut derive_visitor =
@@ -102,8 +124,10 @@ struct TransformVisitor<'tcx> {
     address_cursors: FxHashSet<HirId>,
     socket_addresses: FxHashMap<HirId, String>,
     file_types: FxHashMap<HirId, Ty>,
+    numbers: FxHashSet<HirId>,
+    flush_after: Option<HirId>,
     file_records: FxHashSet<LocalDefId>,
-    transfers: FxHashMap<HirId, Expr>,
+    transfers: FxHashMap<HirId, files::Transfer>,
     socket_returns: FxHashSet<LocalDefId>,
     global_streams: FxHashSet<LocalDefId>,
     global_accesses: FxHashMap<HirId, socket::GlobalAccess>,
@@ -250,6 +274,15 @@ impl MutVisitor for TransformVisitor<'_> {
             return;
         }
         mut_visit::walk_expr(self, expr);
+        if let Some(callback) = self.flush_after
+            && self.ast_to_hir.local_map.get(&expr.id) == Some(&callback)
+        {
+            *expr = expr!(
+                "{{ {}; crate::__crat_files::flush_all(); }}",
+                pprust::expr_to_string(expr)
+            );
+            return;
+        }
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(access) = self.global_accesses.remove(id)
         {
@@ -262,10 +295,15 @@ impl MutVisitor for TransformVisitor<'_> {
 
         if let ExprKind::Call(_, args) = &expr.kind
             && let Some(call) = self.ast_to_hir.get_expr(expr.id, self.tcx)
-            && let Some(name) = foreign_name(self.tcx, call)
         {
             let bytemuck = self.bytemuck;
-            if let Some(new) = self.transform_call(call, name.as_str(), args) {
+            let replacement = if let Some(name) = operation(self.tcx, call) {
+                self.numbered_call(call, name.as_str(), args)
+                    .or_else(|| self.transform_call(call, name.as_str(), args))
+            } else {
+                self.safer_fd(call, args)
+            };
+            if let Some(new) = replacement {
                 *expr = new;
             } else {
                 self.bytemuck = bytemuck;

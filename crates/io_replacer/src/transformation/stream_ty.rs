@@ -212,6 +212,7 @@ impl<'a> TypeArena<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamType<'a> {
     File,
+    RegisteredWriter,
     Stdin,
     Stdout,
     Stderr,
@@ -237,6 +238,7 @@ impl std::fmt::Display for StreamType<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::File => write!(f, "std::fs::File"),
+            Self::RegisteredWriter => write!(f, "crate::__crat_files::Writer"),
             Self::Stdin => write!(f, "std::io::Stdin"),
             Self::Stdout => write!(f, "std::io::Stdout"),
             Self::Stderr => write!(f, "std::io::Stderr"),
@@ -264,6 +266,7 @@ impl StreamType<'_> {
     pub(super) fn is_copyable(self) -> bool {
         match self {
             Self::File
+            | Self::RegisteredWriter
             | Self::Stdin
             | Self::Stdout
             | Self::Stderr
@@ -281,9 +284,13 @@ impl StreamType<'_> {
 
     pub(super) fn contains_impl(self) -> bool {
         match self {
-            Self::File | Self::Stdin | Self::Stdout | Self::Stderr | Self::Child | Self::Dyn(_) => {
-                false
-            }
+            Self::File
+            | Self::RegisteredWriter
+            | Self::Stdin
+            | Self::Stdout
+            | Self::Stderr
+            | Self::Child
+            | Self::Dyn(_) => false,
             Self::Impl(_) => true,
             Self::Option(t)
             | Self::BufWriter(t)
@@ -298,6 +305,7 @@ impl StreamType<'_> {
     pub(super) fn get_dyn_bound(self) -> Option<TraitBound> {
         match self {
             Self::File
+            | Self::RegisteredWriter
             | Self::Stdin
             | Self::Stdout
             | Self::Stderr
@@ -327,7 +335,11 @@ impl StreamType<'_> {
 
     pub(super) fn can_flush(self) -> bool {
         match self {
-            Self::File | Self::Stdout | Self::Stderr | Self::BufWriter(_) => true,
+            Self::File
+            | Self::RegisteredWriter
+            | Self::Stdout
+            | Self::Stderr
+            | Self::BufWriter(_) => true,
             Self::Stdin | Self::Child | Self::BufReader(_) => false,
             Self::Option(t)
             | Self::Ptr(t)
@@ -341,6 +353,7 @@ impl StreamType<'_> {
     pub(super) fn must_stdout(self) -> bool {
         match self {
             Self::File
+            | Self::RegisteredWriter
             | Self::Stdin
             | Self::Stderr
             | Self::Child
@@ -360,6 +373,7 @@ impl StreamType<'_> {
     pub(super) fn must_stderr(self) -> bool {
         match self {
             Self::File
+            | Self::RegisteredWriter
             | Self::Stdin
             | Self::Stdout
             | Self::Child
@@ -378,7 +392,7 @@ impl StreamType<'_> {
 
     pub(super) fn may_std(self) -> bool {
         match self {
-            Self::File | Self::Child => false,
+            Self::File | Self::RegisteredWriter | Self::Child => false,
             Self::Stdin | Self::Stdout | Self::Stderr | Self::Dyn(_) | Self::Impl(_) => true,
             Self::BufWriter(t)
             | Self::BufReader(t)
@@ -392,7 +406,9 @@ impl StreamType<'_> {
 
     pub(super) fn must_std(self) -> bool {
         match self {
-            Self::File | Self::Child | Self::Dyn(_) | Self::Impl(_) => false,
+            Self::File | Self::RegisteredWriter | Self::Child | Self::Dyn(_) | Self::Impl(_) => {
+                false
+            }
             Self::Stdin | Self::Stdout | Self::Stderr => true,
             Self::BufWriter(t)
             | Self::BufReader(t)
@@ -507,7 +523,11 @@ pub(super) fn convert_expr(
             let converted = convert_expr(*to, from, expr, consume, is_non_local);
             format!("std::mem::ManuallyDrop::new({converted})")
         }
-        (Impl(_), File | Stdout | Stderr | Child | BufWriter(_) | BufReader(_) | Box(Dyn(_))) => {
+        (
+            Impl(_),
+            File | RegisteredWriter | Stdout | Stderr | Child | BufWriter(_) | BufReader(_)
+            | Box(Dyn(_)),
+        ) => {
             if consume {
                 expr.to_string()
             } else {
@@ -516,7 +536,11 @@ pub(super) fn convert_expr(
         }
         (
             Impl(_),
-            Ref(File) | Ref(Stdout) | Ref(Stderr) | Ref(Child) | Ref(BufWriter(_))
+            Ref(File | RegisteredWriter)
+            | Ref(Stdout)
+            | Ref(Stderr)
+            | Ref(Child)
+            | Ref(BufWriter(_))
             | Ref(BufReader(_)),
         ) => expr.to_string(),
         (Impl(traits), Stdin) => {
@@ -559,7 +583,7 @@ pub(super) fn convert_expr(
         }
         (
             Box(Dyn(traits)),
-            File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
+            File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
         ) => {
             assert!(consume);
             match from {
@@ -588,13 +612,19 @@ pub(super) fn convert_expr(
         }
         (
             Ref(Dyn(_)),
-            Ref(File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_)),
+            Ref(
+                File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_)
+                | BufReader(_),
+            ),
         ) => {
             format!("&mut *({expr})")
         }
         (
             Ptr(Dyn(_)),
-            Ref(File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_)),
+            Ref(
+                File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_)
+                | BufReader(_),
+            ),
         ) => {
             format!("&mut *({expr}) as *mut _")
         }
@@ -609,13 +639,16 @@ pub(super) fn convert_expr(
         }
         (
             Ptr(Impl(_) | Dyn(_)),
-            Ptr(File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_)),
+            Ptr(
+                File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_)
+                | BufReader(_),
+            ),
         ) => {
             format!("&mut *({expr}) as *mut _")
         }
         (
             Ref(Dyn(traits)),
-            File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
+            File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
         ) => {
             if consume {
                 let expr = convert_expr(Box(&Dyn(*traits)), from, expr, true, is_non_local);
@@ -626,10 +659,14 @@ pub(super) fn convert_expr(
         }
         (
             Ptr(Dyn(traits)),
-            File | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
+            File | RegisteredWriter | Stdin | Stdout | Stderr | Child | BufWriter(_) | BufReader(_),
         ) => {
             let expr = convert_expr(Ref(&Dyn(*traits)), from, expr, consume, is_non_local);
             format!("({expr}) as *mut _")
+        }
+        (RegisteredWriter, File) => {
+            assert!(consume);
+            format!("crate::__crat_files::Writer::new({expr})")
         }
         (BufWriter(to), from) if *to == from => {
             assert!(consume);

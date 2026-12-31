@@ -21,11 +21,15 @@ impl TransformVisitor<'_, '_, '_> {
                 StreamType::File => Some("__x"),
                 StreamType::BufReader(StreamType::File) => Some("__x.into_inner()"),
                 StreamType::BufWriter(StreamType::File) => Some("__x.into_parts().0"),
+                StreamType::RegisteredWriter => Some("__x.into_file()"),
                 _ => None,
             };
             if let Some(file) = file {
                 self.dependencies.nix = true;
-                if matches!(ty.unwrapped(), StreamType::BufWriter(_)) {
+                if matches!(
+                    ty.unwrapped(),
+                    StreamType::BufWriter(_) | StreamType::RegisteredWriter
+                ) {
                     return expr!("{{
                         let mut __x={stream};
                         let result=::std::io::Write::flush(&mut __x);

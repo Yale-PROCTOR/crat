@@ -12,7 +12,9 @@ pub(super) fn binding(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> Option<HirId> {
     }
     if let E::Field(base, _) = e.kind {
         let types = tcx.typeck(e.hir_id.owner);
-        let TyKind::Adt(adt, _) = types.expr_ty(base).kind() else { return None };
+        let TyKind::Adt(adt, _) = types.expr_ty_adjusted(base).peel_refs().kind() else {
+            return None;
+        };
         if !adt.is_struct() {
             return None;
         }

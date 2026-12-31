@@ -478,6 +478,9 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
         pot.ty = ty;
     }
 
+    let registered_writers = super::handles::register_writers(tcx, &hir_ctx, &mut hir_loc_to_pot);
+    super::handles::specialize_close(tcx, &hir_ctx, &param_to_hir_loc, &mut hir_loc_to_pot);
+
     let mut visited = FxHashSet::default();
     let mut work_list = uncopiable;
     let mut uncopiable: FxHashMap<_, Vec<_>> = FxHashMap::default();
@@ -568,7 +571,13 @@ pub fn replace_io(tcx: TyCtxt<'_>) -> TransformationResult {
     } = visitor;
     // Reuse the stream pass's AST and HIR mapping. Descriptor calls use the
     // same byte views and can occur inside a rewritten stream expression.
-    crate::descriptor::rewrite(tcx, ast_to_hir, &mut krate, &mut dependencies);
+    crate::descriptor::rewrite(
+        tcx,
+        ast_to_hir,
+        &mut krate,
+        &mut dependencies,
+        registered_writers,
+    );
     let transformation_time = start.elapsed().as_millis();
 
     let mut lib_items = lib_items.into_inner();

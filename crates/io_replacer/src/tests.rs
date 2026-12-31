@@ -1,7 +1,7 @@
 use lazy_static::lazy_static;
 use utils::compilation;
 
-fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
+pub(super) fn run_test(s: &str, includes: &[&str], excludes: &[&str]) {
     let mut code = PREAMBLE.to_string();
     code.push_str(s);
     let res = compilation::run_compiler_on_str(&code, super::replace_io).unwrap();
@@ -4526,7 +4526,7 @@ unsafe fn inspect()->i32 {
     );
 }
 
-const CHECKED_OUTPUTS: &str = r#"
+pub(super) const CHECKED_OUTPUTS: &str = r#"
 extern "C" {
     fn __fpending(s: *mut FILE) -> usize;
     fn __errno_location() -> *mut i32;

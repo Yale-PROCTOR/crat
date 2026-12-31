@@ -31,7 +31,7 @@ pub(super) struct Cleanup {
 // The preprocessor disarms its one-shot hook before invoking this handler.
 // Remove only its redundant flush, otherwise the checked flush can miss an
 // error that the first one discarded.
-fn exit_hook(tcx: TyCtxt<'_>) -> Option<(Span, LocalDefId)> {
+fn exit_hook(tcx: TyCtxt<'_>) -> Option<(Span, LocalDefId, hir::HirId)> {
     let root = tcx.hir_free_items().find(|&id| {
         matches!(tcx.hir_item(id).kind, hir::ItemKind::Fn { ident, .. }
             if ident.as_str() == "__crat_before_exit" && tcx.parent(id.owner_id.to_def_id()).is_crate_root())
@@ -70,11 +70,19 @@ fn exit_hook(tcx: TyCtxt<'_>) -> Option<(Span, LocalDefId)> {
         return None;
     }
     let ([], callback) = block_result(invoke)? else { return None };
-    Some((flush.span, called_function(callback)?.as_local()?))
+    Some((
+        flush.span,
+        called_function(callback)?.as_local()?,
+        callback.hir_id,
+    ))
+}
+
+pub(crate) fn exit_callback(tcx: TyCtxt<'_>) -> Option<hir::HirId> {
+    exit_hook(tcx).map(|(_, _, callback)| callback)
 }
 
 pub(super) fn plan(tcx: TyCtxt<'_>, ctx: &HirCtx) -> Option<Cleanup> {
-    let (discarded_flush, handler) = exit_hook(tcx)?;
+    let (discarded_flush, handler, _) = exit_hook(tcx)?;
     // A native variadic writer may retain its own buffered data even when
     // it reaches stdout or stderr indirectly through a local FILE pointer.
     if ctx.native_variadic.iter().any(|span| {
