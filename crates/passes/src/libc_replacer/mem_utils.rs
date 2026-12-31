@@ -526,8 +526,13 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             dst.byte_slice(true)
         };
         let src = pprust::expr_to_string(pointee);
+        // Bind the borrow directly so a temporary survives the bytes_of statement.
         Some(utils::expr!(
-            "{{ let ___src = bytemuck::bytes_of(&({src})); ({dst})[..___src.len()].copy_from_slice(___src); }}"
+            "{{
+                let ___src = &({src});
+                let ___src = bytemuck::bytes_of(___src);
+                ({dst})[..___src.len()].copy_from_slice(___src);
+            }}"
         ))
     }
 

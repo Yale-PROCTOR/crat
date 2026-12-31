@@ -752,7 +752,8 @@ pub unsafe fn foo(x: i32) {
 }
         "#,
         &[
-            "bytemuck::bytes_of(&(x))",
+            "let ___src = &(x)",
+            "bytemuck::bytes_of(___src)",
             "bytemuck::cast_slice_mut::<_",
             "copy_from_slice(___src)",
         ],
@@ -760,6 +761,26 @@ pub unsafe fn foo(x: i32) {
     );
     assert!(res.bytemuck);
     assert!(!res.bytemuck_derive);
+}
+
+#[test]
+fn memcpy_keeps_the_source_temporary_alive_through_the_copy() {
+    run_test(
+        r#"
+extern "C" {
+    fn memcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void;
+}
+pub unsafe fn emit(bytes: &mut [u8], n: usize) {
+    memcpy(
+        bytes.as_mut_ptr() as *mut _,
+        &mut (n as i16) as *mut i16 as *const core::ffi::c_void,
+        core::mem::size_of::<i16>(),
+    );
+}
+"#,
+        &["bytemuck::bytes_of", "copy_from_slice"],
+        &["memcpy(bytes.as_mut_ptr"],
+    );
 }
 
 #[test]
@@ -779,7 +800,11 @@ pub unsafe fn foo(x: f32) {
     );
 }
         "#,
-        &["bytemuck::bytes_of(&(x))", "copy_from_slice(___src)"],
+        &[
+            "let ___src = &(x)",
+            "bytemuck::bytes_of(___src)",
+            "copy_from_slice(___src)",
+        ],
         &["memcpy(raw.as_mut_ptr"],
     );
     assert!(res.bytemuck);
@@ -820,7 +845,8 @@ pub unsafe fn foo(floors: i32) {
         "#,
         &[
             "#[derive(bytemuck::NoUninit)]",
-            "bytemuck::bytes_of(&(house))",
+            "let ___src = &(house)",
+            "bytemuck::bytes_of(___src)",
             "copy_from_slice(___src)",
         ],
         &["memcpy(raw.as_mut_ptr"],

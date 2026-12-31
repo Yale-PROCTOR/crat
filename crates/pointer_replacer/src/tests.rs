@@ -1143,6 +1143,20 @@ unsafe fn unrelated(address: *const i8, value: *const i8) {
     );
 }
 
+#[test]
+fn variadic_arguments_keep_the_promoted_slice_mutability() {
+    run_test(
+        r#"
+extern "C" { fn printf(format: *const i8, ...) -> i32; }
+pub unsafe fn print_prefix(bytes: *mut i8, n: i32) -> i32 {
+    printf(b"%.*s\0" as *const u8 as *const i8, n, bytes)
+}
+"#,
+        &["bytes: &[i8]", "(bytes).as_ptr()"],
+        &[".cast_mut()"],
+    );
+}
+
 fn run_test(code: &str, includes: &[&str], excludes: &[&str]) {
     let config = Config::default();
     let (s, _) = rewrite_with_config(code, &config);
@@ -9688,6 +9702,46 @@ pub unsafe fn register() -> Option<unsafe extern "C" fn()> {
 }
 
 #[test]
+fn call_through_a_function_cast_uses_the_rewritten_inputs() {
+    run_test(
+        r#"
+type Handle = *mut i32;
+unsafe fn increment(p: Handle) -> i32 { *p += 1; *p }
+pub unsafe fn run(address: usize) -> i32 {
+    let p = address as Handle;
+    (increment as unsafe fn(Handle) -> i32)(p)
+}
+"#,
+        &["unsafe fn(&mut i32)", "p: *mut i32", "(p).as_mut()"],
+        &[],
+    );
+}
+
+#[test]
+fn slices_preserve_borrow_mutability_at_unchanged_raw_callback_parameters() {
+    run_test(
+        r#"
+struct Ops {
+    read: Option<unsafe fn(*mut *mut i8) -> i8>,
+    clear: Option<unsafe fn(*mut *mut i8)>,
+}
+unsafe fn read(rows: *mut *mut i8) -> i8 { **rows.offset(0) }
+unsafe fn clear(rows: *mut *mut i8) { *rows.offset(1) = std::ptr::null_mut(); }
+unsafe fn install(ops: *mut Ops) { (*ops).read = Some(read); (*ops).clear = Some(clear); }
+pub unsafe fn forward(rows: *mut *mut i8) -> i8 { read(rows) }
+pub unsafe fn forward_write(rows: *mut *mut i8) { clear(rows) }
+"#,
+        &[
+            "fn forward(rows: &[*mut i8])",
+            "read((rows).as_ptr().cast_mut())",
+            "rows: &mut [*mut i8]",
+            "clear((rows).as_mut_ptr())",
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn nested_struct_borrow_requires_the_containing_type_to_bind_its_lifetime() {
     run_test(
         r#"
@@ -9843,6 +9897,29 @@ pub unsafe fn address(p: *const u8) -> usize {
 "#,
         &["p: &[u8]", "(p).as_ptr() as usize"],
         &[],
+    );
+}
+
+#[test]
+fn integer_address_of_an_offset_into_an_optional_boxed_slice() {
+    run_test(
+        r#"
+extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+    fn free(p: *mut core::ffi::c_void);
+}
+pub unsafe fn address(i: usize) -> usize {
+    let mut data = 0 as *mut i32;
+    data = malloc(16) as *mut i32;
+    if data.is_null() { return 0; }
+    *data.offset(0) = 1;
+    let addr = data.offset(i as isize) as usize;
+    free(data as *mut core::ffi::c_void);
+    addr % 16
+}
+"#,
+        &["Option<Box<[i32]>>", "[(i as isize) as usize..]).as_ptr()"],
+        &["data.offset("],
     );
 }
 
@@ -11230,6 +11307,28 @@ pub unsafe fn maybe_zero(flag: bool, x: *mut i32) -> *mut i32 {
             "if flag { x } else { None }",
         ],
         &["-> &'a mut i32", "panic!()"],
+    );
+}
+
+#[test]
+fn returning_a_nullable_link_after_a_search_preserves_none() {
+    run_test(
+        r#"
+pub struct Node { value: i32, next: *mut Node }
+pub unsafe fn link(p: *mut Node) -> *mut *mut Node { &raw mut (*p).next }
+pub unsafe fn find(mut p: *mut Node, value: i32) -> *mut Node {
+    while !p.is_null() && (*p).value != value {
+        p = (*p).next;
+    }
+    return p;
+}
+"#,
+        &[
+            "p: Option<&'a mut crate::Node>",
+            "-> Option<&'a mut crate::Node>",
+            "return p;",
+        ],
+        &["-> &'a mut crate::Node"],
     );
 }
 
@@ -14238,6 +14337,20 @@ pub unsafe extern "C" fn foo() -> libc::c_int {
 "#,
         &["&raw mut", "as *mut i16"],
         &["Some("],
+    );
+}
+
+#[test]
+fn raw_argument_keeps_the_borrow_of_a_cast_temporary() {
+    run_test(
+        r#"
+extern "C" { fn consume(src: *const core::ffi::c_void); }
+pub unsafe fn emit(n: usize) {
+    consume(&mut (n as i16) as *mut i16 as *const core::ffi::c_void);
+}
+"#,
+        &["&mut (n as i16)"],
+        &["&raw const"],
     );
 }
 

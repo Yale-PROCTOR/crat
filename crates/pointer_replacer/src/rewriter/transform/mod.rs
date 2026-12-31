@@ -1532,14 +1532,8 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     *expr = swap;
                     return;
                 }
-                let sig_dec = if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = func.kind
-                    && let Res::Def(_, def_id) = path.res
-                    && let Some(def_id) = def_id.as_local()
-                {
-                    self.sig_decs.data.get(&def_id)
-                } else {
-                    None
-                };
+                let sig_dec = hir_called_local_fn(self.tcx, hir_expr)
+                    .and_then(|did| self.sig_decs.data.get(&did));
 
                 let fn_ptr_decisions = sig_dec
                     .is_none()
@@ -1585,6 +1579,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                     return;
                 }
 
+                let callee_ty = typeck.expr_ty_adjusted(func);
+                let fixed_inputs = if callee_ty.is_fn() {
+                    callee_ty.fn_sig(self.tcx).inputs().skip_binder().len()
+                } else {
+                    hargs.len()
+                };
                 for (i, (arg, harg)) in args.iter_mut().zip(hargs).enumerate() {
                     if i == 0 && self.fresh_buffers.copies.contains(&hir_expr.hir_id) {
                         continue;
@@ -1651,13 +1651,15 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                                 .flatten()
                         })
                         .or_else(|| {
-                            unwrap_ptr_from_mir_ty(ty).map(|(_, m)| {
-                                PtrKind::Raw(
-                                    m.is_mut()
-                                        && (matches!(typeck.expr_ty(func).kind(), ty::Closure(..))
-                                            || self.get_mutability_decision(harg).unwrap_or(true)),
-                                )
-                            })
+                            let (_, m) = unwrap_ptr_from_mir_ty(ty)?;
+                            // Fixed parameters require the original raw type. A variadic
+                            // argument can keep the mutability of its promoted source.
+                            let shared_vararg = i >= fixed_inputs
+                                && self
+                                    .ptr_expr(arg, harg)
+                                    .and_then(|pe| self.ptr_source_kind(&pe))
+                                    .is_some_and(|kind| !kind.is_mut());
+                            Some(PtrKind::Raw(m.is_mut() && !shared_vararg))
                         });
                     let Some(param_kind) = param_kind else { continue };
                     if ty.is_adt() && param_kind == PtrKind::Ref(false) {
@@ -2201,11 +2203,14 @@ impl MutVisitor for TransformVisitor<'_, '_> {
             ExprKind::Cast(inner, cast_ty) => {
                 let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx) else { return };
                 let hir::ExprKind::Cast(hir_inner, _) = hir_expr.kind else { return };
-                if let Some(id) = hir_unwrapped_local_id(hir_inner)
-                    && !matches!(self.effective_ptr_kind(id), None | Some(PtrKind::Raw(_)))
-                    && let typeck = self.tcx.typeck(hir_expr.hir_id.owner)
-                    && typeck.expr_ty(hir_expr).is_integral()
+                let owner = hir_expr.hir_id.owner.def_id;
+                if self.tcx.has_typeck_results(owner)
+                    && let typeck = self.tcx.typeck(owner)
+                    && typeck
+                        .node_type_opt(hir_expr.hir_id)
+                        .is_some_and(|ty| ty.is_integral())
                     && typeck.expr_ty(hir_inner).is_raw_ptr()
+                    && self.has_promoted_pointer_base(inner, hir_inner)
                 {
                     self.transform_rhs(inner, hir_inner, PtrKind::Raw(false));
                 }
@@ -6159,15 +6164,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             };
             return kind;
         }
+        // Only places support raw borrows. Keep the original borrow and casts
+        // that give a temporary its address for the duration of the call.
+        let borrows_temporary = matches!(source.kind, hir::ExprKind::AddrOf(_, _, value)
+            if !value.is_syntactic_place_expr());
+        if borrows_temporary && let PtrCtx::Rhs(kind @ PtrKind::Raw(_)) = ctx {
+            return kind;
+        }
         // An existing borrow may have been coerced to the old raw parameter.
         if let PtrCtx::Rhs(kind @ (PtrKind::Ref(m) | PtrKind::OptRef(m))) = ctx
             && let ty::Ref(_, inner, mutability) = rhs_ty.kind()
             && let ty::RawPtr(target, _) = lhs_ty.kind()
             && inner == target
             && (!m || mutability.is_mut())
-            && (matches!(source.kind, hir::ExprKind::Path(..))
-                || matches!(source.kind, hir::ExprKind::AddrOf(_, _, value)
-                    if !value.is_syntactic_place_expr()))
+            && (matches!(source.kind, hir::ExprKind::Path(..)) || borrows_temporary)
         {
             *ptr = if matches!(kind, PtrKind::OptRef(_)) {
                 utils::expr!("Some({})", pprust::expr_to_string(e))
@@ -10026,37 +10036,6 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             current = id;
         }
         false
-    }
-
-    fn get_mutability_decision(&self, hexpr: &hir::Expr<'tcx>) -> Option<bool> {
-        // find the root of this hir expr and if it's a path, get its decision from ptr_kinds and return its mutability
-        let mut curr_expr = hexpr;
-        loop {
-            match &curr_expr.kind {
-                hir::ExprKind::MethodCall(seg, receiver, ..)
-                    if matches!(seg.ident.as_str(), "offset" | "add") =>
-                {
-                    curr_expr = receiver;
-                }
-                _ => break,
-            }
-        }
-        if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &curr_expr.kind
-            && let Res::Local(hir_id) = path.res
-        {
-            match self.effective_ptr_kind(hir_id) {
-                Some(PtrKind::Ref(m)) => Some(m),
-                Some(PtrKind::OptRef(m)) => Some(m),
-                Some(
-                    PtrKind::Box | PtrKind::OptBox | PtrKind::BoxedSlice | PtrKind::OptBoxedSlice,
-                ) => Some(true),
-                Some(PtrKind::Slice(m)) | Some(PtrKind::SliceCursor(m)) => Some(m),
-                Some(PtrKind::Raw(m)) => Some(m),
-                None => None,
-            }
-        } else {
-            None
-        }
     }
 
     // Taking two mutable references would fail for equal indices. A single

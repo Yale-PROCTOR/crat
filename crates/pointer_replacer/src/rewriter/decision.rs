@@ -778,7 +778,7 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
         return;
     };
 
-    let return_nullable =
+    let mut return_nullable =
         return_place_may_receive_null_constructor(body, decision_maker.tcx, return_local);
     let mut slice_element = false;
     let mut returned_inputs = Vec::new();
@@ -811,12 +811,22 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
         else {
             return;
         };
-        returned_inputs.push((idx, input_mutability.is_mut()));
+        let nullable = returned_input_is_observed_nullable(decision_maker.tcx, did, idx);
+        returned_inputs.push((idx, input_mutability.is_mut(), nullable));
     }
     if returned_inputs.is_empty() && !slice_element {
         return;
     }
 
+    // A search may return its checked input after advancing it to null.
+    // A null check alone does not make a different fallback result nullable.
+    if let [(idx, _, true)] = returned_inputs[..]
+        && !decision_maker.non_null_locals.contains(return_local)
+        && single_returned_local(body, decision_maker.tcx, return_local)
+            == Some(Local::from_usize(idx + 1))
+    {
+        return_nullable = true;
+    }
     let return_kind = if slice_element {
         PtrKind::OptRef(false)
     } else if decision_maker.array_pointers[return_local]
@@ -838,10 +848,8 @@ fn apply_return_borrow_lifetime_plan<'tcx>(
             None,
         );
     }
-    for (idx, is_mut) in returned_inputs {
-        let input_kind = if return_kind.is_optional()
-            || returned_input_is_observed_nullable(decision_maker.tcx, did, idx)
-        {
+    for (idx, is_mut, nullable) in returned_inputs {
+        let input_kind = if return_kind.is_optional() || nullable {
             PtrKind::OptRef
         } else {
             PtrKind::Ref
@@ -1007,21 +1015,21 @@ fn returned_input_is_observed_nullable(tcx: TyCtxt<'_>, did: LocalDefId, idx: us
     visitor.found
 }
 
+fn is_null_like_call<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {
+    let Some(func_const) = func.constant() else {
+        return false;
+    };
+    let ty::TyKind::FnDef(def_id, _) = func_const.ty().kind() else {
+        return false;
+    };
+    matches!(tcx.item_name(*def_id).as_str(), "null" | "null_mut")
+}
+
 fn return_place_may_receive_null_constructor<'tcx>(
     body: &rustc_middle::mir::Body<'tcx>,
     tcx: TyCtxt<'tcx>,
     return_local: Local,
 ) -> bool {
-    fn is_null_like_call<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {
-        let Some(func_const) = func.constant() else {
-            return false;
-        };
-        let ty::TyKind::FnDef(def_id, _) = func_const.ty().kind() else {
-            return false;
-        };
-        matches!(tcx.item_name(*def_id).as_str(), "null" | "null_mut")
-    }
-
     fn const_is_zero(value: &rustc_middle::mir::Const<'_>, tcx: TyCtxt<'_>) -> bool {
         if let Some(scalar) = value.try_to_scalar()
             && let Ok(int) = scalar.try_to_scalar_int()
@@ -1098,22 +1106,11 @@ fn return_place_may_receive_null_constructor<'tcx>(
     nullable.contains(return_local)
 }
 
-fn infer_returned_local_box_kind_with_local<'tcx>(
+fn single_returned_local<'tcx>(
     body: &rustc_middle::mir::Body<'tcx>,
-    decision_maker: &DecisionMaker<'tcx>,
-    aliases: Option<&FxHashMap<Local, FxHashSet<Local>>>,
+    tcx: TyCtxt<'tcx>,
     return_local: Local,
-) -> Option<(Local, PtrKind)> {
-    fn is_null_like_return_call<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> bool {
-        let Some(func_const) = func.constant() else {
-            return false;
-        };
-        let ty::TyKind::FnDef(def_id, _) = func_const.ty().kind() else {
-            return false;
-        };
-        matches!(tcx.item_name(*def_id).as_str(), "null" | "null_mut")
-    }
-
+) -> Option<Local> {
     let mut candidate = None;
     for bb in body.basic_blocks.iter() {
         for stmt in &bb.statements {
@@ -1145,13 +1142,22 @@ fn infer_returned_local_box_kind_with_local<'tcx>(
         if destination.as_local() != Some(return_local) {
             continue;
         }
-        if is_null_like_return_call(decision_maker.tcx, func) {
+        if is_null_like_call(tcx, func) {
             continue;
         }
         return None;
     }
 
-    let local = candidate?;
+    candidate
+}
+
+fn infer_returned_local_box_kind_with_local<'tcx>(
+    body: &rustc_middle::mir::Body<'tcx>,
+    decision_maker: &DecisionMaker<'tcx>,
+    aliases: Option<&FxHashMap<Local, FxHashSet<Local>>>,
+    return_local: Local,
+) -> Option<(Local, PtrKind)> {
+    let local = single_returned_local(body, decision_maker.tcx, return_local)?;
     let decl = &body.local_decls[local];
     let aliases = aliases.and_then(|aliases| aliases.get(&local));
     let return_non_null = decision_maker.non_null_locals.contains(return_local);
