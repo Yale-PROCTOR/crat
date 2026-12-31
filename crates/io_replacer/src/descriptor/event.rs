@@ -106,12 +106,27 @@ impl<'tcx> TransformVisitor<'tcx> {
             .then_some(())
     }
 
-    fn watch_descriptor(&self, fd: HirId) -> bool {
+    // Reading event records is independent of whether every user of the
+    // descriptor can migrate to Rust I/O. A native descriptor must still
+    // identify the same watch when the buffer is filled.
+    fn watch_descriptor(&self, source: &Expr<'_>) -> bool {
+        let Some(fd) = local_id(source) else { return false };
         self.uses.locals.get(&fd).is_some_and(|uses| {
+            if !self.numbers.contains(&source.hir_id)
+                && uses
+                    .iter()
+                    .any(|&id| match parent_expr(self.tcx, id).map(|e| e.kind) {
+                        Some(E::Assign(lhs, ..) | E::AssignOp(_, lhs, _)) => lhs.hir_id == id,
+                        Some(E::AddrOf(..)) => true,
+                        _ => false,
+                    })
+            {
+                return false;
+            }
             uses.iter().any(|&id| {
                 let Some(call) = parent_expr(self.tcx, id) else { return false };
                 matches!(call.kind, E::Call(_, [first, ..]) if first.hir_id == id)
-                    && self.numbered_watch(call).is_some()
+                    && self.watch_symbol(call).is_some()
             })
         })
     }
@@ -120,11 +135,9 @@ impl<'tcx> TransformVisitor<'tcx> {
         for &id in calls.args.keys() {
             let call = self.tcx.hir_expect_expr(id);
             let E::Call(_, [fd, view, cap]) = call.kind else { continue };
-            if self.numbers.contains(&fd.hir_id)
-                && let Some(buffer) = raw_buffer(self.tcx, view)
+            if let Some(buffer) = raw_buffer(self.tcx, view)
                 && let Some(cap) = local_id(cap)
                 && let Some(count) = destination(self.tcx, call)
-                && let Some(fd) = local_id(fd)
                 && self.watch_descriptor(fd)
                 && self.reads_into_slice(call).is_some()
             {
@@ -183,12 +196,12 @@ impl<'tcx> TransformVisitor<'tcx> {
             return None;
         }
         let init = null_init(tcx, buf)?;
-        // Audit the whole allocation. Its only address use outside the read
-        // and checked resize must be the byte offset of the next record.
+        // Audit the whole allocation, including cleanup on early exits.
         let mut alloc = None;
         let mut resize = None;
         let mut offset = None;
         let mut forwarded = None;
+        let mut releases = vec![];
         for &site in self.uses.locals.get(&buf)? {
             if view.span.contains(tcx.hir_span(site)) {
                 continue;
@@ -224,7 +237,23 @@ impl<'tcx> TransformVisitor<'tcx> {
                     let E::Cast(..) = cast.kind else { return None };
                     offset = Some((cast, local_id(strip(n))?));
                 }
-                _ => return None,
+                _ => {
+                    let release = if matches!(parent.kind, E::Cast(..))
+                        && types.expr_ty(parent).is_raw_ptr()
+                    {
+                        parent_expr(tcx, parent.hir_id)?
+                    } else {
+                        parent
+                    };
+                    let E::Call(_, [arg]) = release.kind else { return None };
+                    if strip(arg).hir_id != site
+                        || foreign_c_symbol(tcx, called_function(release)?)?.as_str() != "free"
+                        || !types.expr_ty(release).is_unit()
+                    {
+                        return None;
+                    }
+                    releases.push(release.hir_id);
+                }
             }
         }
         let (alloc, fail) = alloc?;
@@ -266,6 +295,10 @@ impl<'tcx> TransformVisitor<'tcx> {
         self.file_types.insert(buf, ty!("Box<[i8]>"));
         self.file_types.insert(slot, ty!("(Option<{path}>, &[i8])"));
         self.replacements.insert(init, expr!("Box::default()"));
+        for release in releases {
+            self.replacements
+                .insert(release, expr!("{buf_name} = Box::default()"));
+        }
         self.replacements.insert(slot_init, expr!("(None, &[])"));
         for (call, fresh, handler) in [
             (alloc, "Vec::new()".to_owned(), fail),
@@ -401,6 +434,62 @@ unsafe fn compare(name:&[i8])->i32 {
                 "bytes = new_buffer(",
             ],
         );
+    }
+
+    #[test]
+    fn event_buffer_cleanup_releases_the_allocation_at_each_exit() {
+        let code = RECORDS
+            .replace(
+                "fn reject()",
+                "fn free(p:*mut std::ffi::c_void); fn reject()",
+            )
+            .replace("return -1;", "free(bytes as *mut _); return -1;")
+            .replace("close(fd)", "free(bytes as *mut _); close(fd)");
+        let direct = code
+            .replace("fn free(p:*mut std::ffi::c_void)", "fn free(p:*mut i8)")
+            .replace("free(bytes as *mut _)", "free(bytes)");
+        for input in [&code, &direct] {
+            let result = run_test(
+                input,
+                &["::bytemuck::pod_read_unaligned", "raw.1"],
+                &["bytes.offset(", "free(bytes"],
+            );
+            assert_eq!(result.code.matches("bytes = Box::default()").count(), 2);
+        }
+        run_test(
+            &code.replace("fn free(", r#"#[link_name="other"] fn free("#),
+            &["bytes.offset("],
+            &["::bytemuck::pod_read_unaligned"],
+        );
+        run_test(
+            &code.replace("bytes.offset(", "(bytes as *mut i64).offset("),
+            &["(bytes as *mut i64).offset("],
+            &["::bytemuck::pod_read_unaligned"],
+        );
+    }
+
+    #[test]
+    fn unchanged_native_watch_descriptor_still_proves_the_record_layout() {
+        let code = RECORDS.replace("let fd=inotify_init();", "let mut fd=33i32;");
+        run_test(
+            &code,
+            &[
+                "inotify_rm_watch(fd,",
+                "::bytemuck::pod_read_unaligned",
+                "raw.1",
+            ],
+            &["bytes.offset(", "::inotify::remove_watch("],
+        );
+        for input in [
+            code.replace("wait_for(fd);", "fd=42; wait_for(fd);"),
+            code.replace("wait_for(fd);", "let _other=&mut fd; wait_for(fd);"),
+        ] {
+            run_test(
+                &input,
+                &["bytes.offset("],
+                &["::bytemuck::pod_read_unaligned"],
+            );
+        }
     }
 
     #[test]

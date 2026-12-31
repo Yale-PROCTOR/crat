@@ -359,7 +359,7 @@ impl MutVisitor for TransformVisitor<'_> {
             *expr = search;
             return;
         }
-        if let Some(suffix) = self.string_search_suffix(expr) {
+        if let Some(suffix) = self.advanced_search_suffix(expr) {
             *expr = suffix;
             return;
         }

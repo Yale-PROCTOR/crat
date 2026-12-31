@@ -1231,6 +1231,24 @@ pub unsafe fn parse_len(
 }
 
 #[test]
+fn zero_length_field_does_not_bound_a_trailing_string() {
+    let out = run_test(
+        r#"
+#[repr(C)]
+struct Record { label: [i8; 8], data: [i8; 0] }
+extern "C" { fn strcmp(a: *const i8, b: *const i8) -> i32; }
+unsafe fn cmp(record: &Record, key: &[i8]) -> (i32, i32) {
+    (strcmp(record.label.as_ptr(), key.as_ptr()),
+     strcmp(record.data.as_ptr(), key.as_ptr()))
+}
+"#,
+        &["::proctor_libc::strcmp", "strcmp(record.data.as_ptr()"],
+        &["strcmp(record.label.as_ptr()"],
+    );
+    assert_eq!(out.code.matches("::proctor_libc::strcmp").count(), 1);
+}
+
+#[test]
 fn test_string_compare_copy_and_concat_use_proctor_libc() {
     run_test(
         r#"
@@ -1458,6 +1476,85 @@ unsafe fn find(s: &[i8], dst: &mut [u8], n: usize, raw: *const c_void) {
             "from_raw_parts",
         ],
     );
+}
+
+#[test]
+fn sentinel_search_and_advance_retain_the_input_end() {
+    let code = r#"
+use core::ffi::c_void;
+extern "C" { fn rawmemchr(p: *const c_void, byte: i32) -> *mut c_void; }
+unsafe fn separate(mut s: &[i8], count: usize) -> &[i8] {
+    for _ in 0..count {
+        s = {
+            let found = rawmemchr(s.as_ptr() as *const _, 0);
+            if found.is_null() { &[] } else {
+                std::slice::from_raw_parts(found as *const _, 2_000_000)
+            }
+        };
+        s = &s[1..];
+    }
+    s
+}
+unsafe fn combined(mut s: &[i8], count: usize, byte: i32) -> &[i8] {
+    for _ in 0..count {
+        s = std::slice::from_raw_parts(
+            ((rawmemchr((s).as_ptr() as *const _, byte) as *const i8).offset(1)),
+            2_000_000,
+        );
+    }
+    s
+}
+unsafe fn unsigned(s: &[u8]) -> &[u8] {
+    std::slice::from_raw_parts(
+        (rawmemchr(s[1..].as_ptr() as *const _, -1) as *const u8).add(1),
+        2_000_000,
+    )
+}
+unsafe fn void_advance(s: &[i8], byte: i32) -> &[i8] {
+    std::slice::from_raw_parts(
+        (rawmemchr(s.as_ptr() as *const _, byte).offset(1)) as *const _,
+        2_000_000,
+    )
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "__bytes.iter().position(",
+            "&__bytes[i..]",
+            "&__bytes[__pos + 1..]",
+        ],
+        &["from_raw_parts", ".offset(", ".add(", "::proctor_libc::"],
+    );
+    assert_eq!(
+        result.code.matches(".position(").count(),
+        4,
+        "{}",
+        result.code
+    );
+}
+
+#[test]
+fn sentinel_suffix_requires_a_byte_advance_and_the_pointer_length_hint() {
+    let code = r#"
+use core::ffi::c_void;
+extern "C" { fn rawmemchr(p: *const c_void, byte: i32) -> *mut c_void; }
+unsafe fn search(s: &[i8]) {
+    let _ = std::slice::from_raw_parts(
+        (rawmemchr(s.as_ptr() as *const _, 0) as *const i8).offset(1), 2_000_000);
+}
+"#;
+    for other in [
+        code.replace("2_000_000", "4"),
+        code.replace("offset(1)", "offset(-1)"),
+        code.replace("*const i8", "*const u32"),
+        code.replace("*const i8).offset(1)", "*const u32).offset(1) as *const i8"),
+        code.replace("offset(1)", "offset(1) as *const u32"),
+        code.replace("s: &[i8]", "s: *const c_void")
+            .replace("s.as_ptr() as *const _", "s"),
+    ] {
+        run_test(&other, &["from_raw_parts", ".offset("], &["__pos"]);
+    }
 }
 
 #[test]

@@ -3,6 +3,65 @@
 //! Do not materialize a reference or index into the array at either position.
 use super::*;
 
+// Identify the storage independently of the pointer casts and the direction
+// of the borrow. Indexed projections must use the same unchanged subscript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SearchBase {
+    local: HirId,
+    index: Option<HirId>,
+    field: Option<Symbol>,
+}
+
+impl SearchBase {
+    fn of(mut value: &hir::Expr<'_>) -> Option<Self> {
+        use hir::ExprKind as E;
+        let mut field = None;
+        let mut index = None;
+        if let E::Field(base, name) = value.kind {
+            field = Some(name.name);
+            value = base;
+            if let E::Unary(UnOp::Deref, ptr) = base.kind {
+                value = ptr;
+                if let E::MethodCall(m, root, [i], _) = ptr.kind
+                    && matches!(m.ident.as_str(), "offset" | "add")
+                {
+                    let i = if let E::Cast(inner, _) = i.kind {
+                        inner
+                    } else {
+                        i
+                    };
+                    index = Some(utils::hir::local_id(i)?);
+                    value = root;
+                }
+            }
+        }
+        Some(Self {
+            local: utils::hir::local_id(value)?,
+            index,
+            field,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SearchBorrows {
+    pub(super) shared: FxHashSet<HirId>,
+    pub(super) owners: FxHashMap<HirId, (Symbol, Stmt)>,
+    pub(super) derefs: FxHashMap<HirId, Symbol>,
+}
+
+fn forward_base<'a>(tcx: TyCtxt<'_>, value: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
+    let value = hir_unwrap_casts(value);
+    if let hir::ExprKind::MethodCall(m, p, [n], _) = value.kind
+        && matches!(m.ident.as_str(), "offset" | "add")
+        && !hir_expr_is_syntactically_negative(tcx, n)
+    {
+        hir_unwrap_casts(p)
+    } else {
+        value
+    }
+}
+
 // A copy advanced only to measure its distance from the original can
 // count signed elements directly, even beyond the end of a borrowed view.
 pub(super) fn distance_only(tcx: TyCtxt<'_>, id: HirId, init: &hir::Expr<'_>) -> Option<()> {
@@ -145,13 +204,20 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
     pub(super) fn infer_search_suffixes(&mut self) {
         let mut promotions = vec![];
+        let mut borrows = SearchBorrows::default();
         for &result in self.ptr_kinds.keys() {
-            if let Some(mut aliases) = self.search_suffixes(result) {
-                aliases.remove(&result);
-                promotions.push((result, PtrKind::SliceCursor(false)));
-                promotions.extend(aliases.into_iter().map(|id| (id, PtrKind::Slice(false))));
+            if let Some((aliases, nullable)) = self.search_suffixes(result, &mut borrows) {
+                promotions.extend(aliases.into_iter().map(|id| {
+                    let kind = if id == result && nullable {
+                        PtrKind::SliceCursor(false)
+                    } else {
+                        PtrKind::Slice(false)
+                    };
+                    (id, kind)
+                }));
             }
         }
+        self.search_borrows = borrows;
         for (id, kind) in promotions {
             self.set_ownership_binding(id, kind, DecisionReason::ArrayBorrowPromotedShared);
         }
@@ -159,7 +225,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
 
     // A search result can advance and then become the next input. Trace
     // its sources (including any fallback) back to a single borrowed buffer.
-    fn search_suffixes(&self, result: HirId) -> Option<FxHashSet<HirId>> {
+    fn search_suffixes(
+        &self,
+        result: HirId,
+        borrows: &mut SearchBorrows,
+    ) -> Option<(FxHashSet<HirId>, bool)> {
         use hir::ExprKind as E;
         let tcx = self.tcx;
         let hir::Node::LetStmt(binding) = tcx.parent_hir_node(result) else { return None };
@@ -172,28 +242,46 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         // Either initialize a new result from the search or replace the
         // input cursor itself with each successive match.
         let init = hir_unwrap_casts(binding.init?);
-        let array_base = |e: &'tcx hir::Expr<'tcx>| {
-            let E::MethodCall(m, a, [], _) = e.kind else { return None };
-            (matches!(m.ident.as_str(), "as_ptr" | "as_mut_ptr")
-                && matches!(types.expr_ty(a).kind(), ty::Array(t, _) if t == elem))
-            .then_some(a)
+        let array_base = |e: &'tcx hir::Expr<'tcx>| match e.kind {
+            E::MethodCall(m, a, [], _)
+                if matches!(m.ident.as_str(), "as_ptr" | "as_mut_ptr")
+                    && matches!(types.expr_ty(a).kind(), ty::Array(t, _) if t == elem) =>
+            {
+                Some(a)
+            }
+            E::Field(..)
+                if matches!(types.expr_ty(e).kind(), ty::RawPtr(t, _) if t == elem)
+                    && self.field_ptr_kind(hir_struct_field_slot(tcx, e)?)
+                        == Some(PtrKind::BoxedSlice) =>
+            {
+                Some(e)
+            }
+            _ => None,
         };
-        let in_place = array_base(init).is_some();
+        let in_place = array_base(init).is_some()
+            || utils::hir::local_id(init).is_some()
+            || hir_is_null_like_ptr_arg(tcx, init);
         let call = if in_place {
             path_uses(tcx, Res::Local(result))
                 .into_iter()
                 .find_map(|path| {
                     let E::Assign(lhs, rhs, _) = parent_expr(tcx, path)?.kind else { return None };
-                    (lhs.hir_id == path).then(|| hir_unwrap_casts(rhs))
+                    let value = forward_base(tcx, rhs);
+                    (lhs.hir_id == path && matches!(value.kind, E::Call(..))).then_some(value)
                 })?
         } else {
             init
         };
-        let E::Call(_, [input, _, len]) = call.kind else { return None };
+        let E::Call(_, [input, _, rest @ ..]) = call.kind else { return None };
         let input = hir_unwrap_casts(input);
         let is_match = |value: &hir::Expr<'_>| hir_unwrap_casts(value).hir_id == call.hir_id;
-        if utils::hir::foreign_name(tcx, call)?.as_str() != "memchr"
-            || !matches!(types.expr_ty(call).kind(), ty::RawPtr(t, _) if t.is_c_void(tcx))
+        let symbol = utils::hir::foreign_c_symbol(tcx, utils::hir::called_function(call)?)?;
+        let nullable = match (symbol.as_str(), rest) {
+            ("memchr", [_]) => true,
+            ("rawmemchr", []) if in_place => false,
+            _ => return None,
+        };
+        if !matches!(types.expr_ty(call).kind(), ty::RawPtr(t, _) if t.is_c_void(tcx))
             || (in_place && utils::hir::local_id(input) != Some(result))
         {
             return None;
@@ -203,12 +291,6 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 .find_map(|(id, node)| matches!(node, hir::Node::Block(_)).then_some(id))
         };
         let mut pending = vec![result];
-        if in_place
-            && let E::MethodCall(m, end, [_], _) = hir_unwrap_casts(len).kind
-            && m.ident.as_str() == "offset_from"
-        {
-            pending.push(utils::hir::local_id(end)?);
-        }
         let mut aliases = FxHashSet::default();
         let mut sources = FxHashSet::default();
         let mut reads = vec![];
@@ -223,47 +305,108 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             if byte_slice_arrays::captured(tcx, id) {
                 return None;
             }
-            let mut values = vec![local.init?];
-            start = start.min(local.span.lo());
-            let scope = block(id)?;
-            // Include the whole block since a loop may read the alias again.
-            end = end.max(tcx.hir_span(scope).hi());
+            let mut limits = vec![];
+            let mut values = local
+                .init
+                .filter(|v| !hir_is_null_like_ptr_arg(tcx, v))
+                .into_iter()
+                .collect::<Vec<_>>();
+            let mut scope = block(id)?;
+            if !in_place {
+                end = end.max(tcx.hir_span(scope).hi());
+            }
             for path in path_uses(tcx, Res::Local(id)) {
-                match parent_expr(tcx, path).map(|e| e.kind) {
-                    Some(E::Assign(lhs, rhs, _)) if lhs.hir_id == path => values.push(rhs),
+                // This path initialized a cursor already in the worklist.
+                if sources.contains(&path) {
+                    continue;
+                }
+                let parent = parent_expr(tcx, path)?;
+                if values.is_empty() {
+                    // A late initializer must dominate every use.
+                    let E::Assign(lhs, _, _) = parent.kind else { return None };
+                    if lhs.hir_id != path
+                        || !matches!(tcx.parent_hir_node(parent.hir_id), hir::Node::Stmt(_))
+                    {
+                        return None;
+                    }
+                    scope = block(path)?;
+                }
+                // A use nested in a branch or loop can be repeated. Include
+                // its whole statement in the block that initialized the view.
+                let stmt = tcx
+                    .hir_parent_id_iter(path)
+                    .find(|&id| tcx.parent_hir_id(id) == scope)?;
+                end = end.max(tcx.hir_span(stmt).hi());
+                let limit = match parent.kind {
+                    E::Assign(lhs, rhs, _) if lhs.hir_id == path => {
+                        values.push(rhs);
+                        continue;
+                    }
                     // A match is nonempty, but advancing it may reach the end.
-                    Some(E::MethodCall(m, _, [], _))
-                        if m.ident.as_str() == "is_null"
+                    E::MethodCall(m, _, [], _)
+                        if nullable
+                            && m.ident.as_str() == "is_null"
                             && id == result
                             && is_match(values.last()?)
-                            && block(path) == block(call.hir_id) => {}
-                    _ => reads.push(path),
+                            && block(path) == block(call.hir_id) =>
+                    {
+                        continue;
+                    }
+                    E::MethodCall(m, limit, [arg], _)
+                        if in_place && m.ident.as_str() == "offset_from" && arg.hir_id == path =>
+                    {
+                        limit
+                    }
+                    // A sentinel search can also compare the result to the
+                    // end of the payload before advancing past the delimiter.
+                    E::Binary(op, a, b) if !nullable && op.node.is_comparison() => {
+                        if a.hir_id == path { b } else { a }
+                    }
+                    _ => {
+                        reads.push(path);
+                        continue;
+                    }
+                };
+                if let Some(limit) = hir_unwrapped_local_id(limit) {
+                    pending.push(limit);
+                } else {
+                    limits.push(limit);
                 }
             }
             if id == result && is_match(values.last()?) {
                 return None;
             }
-            for mut value in values {
-                if is_match(value) {
-                    value = input;
-                }
-                if let E::MethodCall(m, p, [n], _) = value.kind
-                    && matches!(m.ident.as_str(), "offset" | "add")
-                    && !hir_expr_is_syntactically_negative(tcx, n)
+            for original in values.into_iter().chain(limits) {
+                start = start.min(original.span.lo());
+                let mut value = forward_base(tcx, original);
+                // A rawmemchr suffix has no prefix to move back into. libc
+                // also needs a literal skip when it fuses the search and step.
+                if !nullable
+                    && let E::MethodCall(_, _, [n], _) = hir_unwrap_casts(original).kind
+                    && !matches!(n.kind, E::Lit(_))
+                    && (is_match(value)
+                        || !matches!(types.expr_ty(hir_unwrap_casts(n)).kind(), ty::Uint(_)))
                 {
-                    value = p;
+                    return None;
+                }
+                if is_match(value) {
+                    if nullable && !is_match(original) {
+                        return None;
+                    }
+                    value = forward_base(tcx, input);
                 }
                 let array = array_base(value);
                 let value = array.unwrap_or(value);
-                let src = utils::hir::local_id(value)?;
-                if array.is_none() && types.node_type(src) != ty {
+                let src = SearchBase::of(value)?;
+                if array.is_none() && (src.field.is_some() || types.node_type(src.local) != ty) {
                     return None;
                 }
                 sources.insert(value.hir_id);
                 if array.is_some()
-                    || src != result
+                    || !in_place
+                        && src.local != result
                         && matches!(
-                            self.effective_ptr_kind(src),
+                            self.effective_ptr_kind(src.local),
                             Some(PtrKind::Slice(_) | PtrKind::SliceCursor(_))
                         )
                 {
@@ -271,19 +414,22 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         return None;
                     }
                 } else {
-                    pending.push(src);
+                    pending.push(src.local);
                 }
             }
         }
         let root = root?;
-        if byte_slice_arrays::captured(tcx, root) {
+        if byte_slice_arrays::captured(tcx, root.local) {
             return None;
         }
-        reads.extend(
-            path_uses(tcx, Res::Local(root))
-                .into_iter()
-                .filter(|&p| (start..end).contains(&tcx.hir_span(p).lo())),
-        );
+        let live = start..end;
+        if root.field.is_none() {
+            reads.extend(
+                path_uses(tcx, Res::Local(root.local))
+                    .into_iter()
+                    .filter(|&p| live.contains(&tcx.hir_span(p).lo())),
+            );
+        }
         for path in reads {
             if sources.contains(&path) || self.shared_call_arg(path) {
                 continue;
@@ -293,14 +439,126 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                     if op.node.is_comparison()
                         && [a, b].iter().all(|e| {
                             utils::hir::local_id(e).is_some_and(|id| {
-                                (in_place || id != result) && (aliases.contains(&id) || id == root)
+                                (in_place || id != result)
+                                    && (aliases.contains(&id) || id == root.local)
                             })
                         }) => {}
                 E::MethodCall(m, _, [_], _) if m.ident.as_str() == "offset_from" => {}
                 _ => return None,
             }
         }
-        Some(aliases)
+        if root.field.is_some() {
+            self.borrow_search_field(root, live, sources, borrows)?;
+        }
+        Some((aliases, nullable))
+    }
+
+    // A projected array may be read through several pointer spellings.
+    // Accept only those projections plus independent scalar counters.
+    fn borrow_search_field(
+        &self,
+        root: SearchBase,
+        live: std::ops::Range<rustc_span::BytePos>,
+        sources: FxHashSet<HirId>,
+        borrows: &mut SearchBorrows,
+    ) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let types = tcx.typeck(root.local.owner);
+        if let Some(index) = root.index
+            && path_uses(tcx, Res::Local(index)).into_iter().any(|p| {
+                live.contains(&tcx.hir_span(p).lo())
+                    && !matches!(self.expr_ctx(tcx.hir_expect_expr(p)), ExprCtx::Rvalue)
+            })
+        {
+            return None;
+        }
+        let mut derefs = vec![];
+        let mut writes_sibling = false;
+        let uses = path_uses(tcx, Res::Local(root.local));
+        for &path in &uses {
+            if !live.contains(&tcx.hir_span(path).lo()) {
+                continue;
+            }
+            let (field, base) = tcx.hir_parent_iter(path).find_map(|(_, node)| {
+                let hir::Node::Expr(e) = node else { return None };
+                let E::Field(base, _) = e.kind else { return None };
+                Some((e, base))
+            })?;
+            let place = SearchBase::of(field)?;
+            if place.local != root.local || place.index != root.index {
+                return None;
+            }
+            if place == root {
+                if !sources.contains(&field.hir_id) {
+                    return None;
+                }
+            } else if types.expr_ty(field).is_scalar() {
+                match self.expr_ctx(field) {
+                    ExprCtx::Rvalue => {}
+                    ExprCtx::Lvalue => writes_sibling = true,
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+            derefs.push(base.hir_id);
+        }
+        // Both as_deref_mut and taking an offset borrow the whole owner.
+        // Select the record once so that Rust sees its disjoint fields.
+        let kind = self.effective_ptr_kind(root.local);
+        if writes_sibling
+            && (root.index.is_some()
+                || matches!(kind, Some(PtrKind::OptBox | PtrKind::OptRef(true))))
+        {
+            // A previous pointer can still borrow the same collection.
+            for path in uses
+                .into_iter()
+                .filter(|&p| tcx.hir_span(p).lo() < live.start)
+            {
+                if let Some(id) = tcx
+                    .hir_parent_iter(path)
+                    .take_while(|(_, node)| matches!(node, hir::Node::Expr(_)))
+                    .find_map(|(id, _)| array_views::view_binding(tcx, id))
+                    && ty_is_raw_byte_pointer(types.node_type(id))
+                    && path_uses(tcx, Res::Local(id))
+                        .into_iter()
+                        .any(|p| tcx.hir_span(p).lo() >= live.start)
+                {
+                    return None;
+                }
+            }
+            let stmt = tcx
+                .hir_parent_iter(*derefs.first()?)
+                .find_map(|(id, node)| matches!(node, hir::Node::Stmt(_)).then_some(id))?;
+            if borrows.owners.contains_key(&stmt)
+                || derefs.iter().any(|id| borrows.derefs.contains_key(id))
+            {
+                return None;
+            }
+            let mut names = super::super::epoch_split::existing_names(
+                tcx,
+                tcx.hir_body_owned_by(root.local.owner.def_id),
+            );
+            names.extend(borrows.owners.values().map(|(name, _)| name.to_string()));
+            let name = super::super::epoch_split::fresh_name("__scan_owner", &mut names);
+            let owner = tcx.hir_name(root.local);
+            let borrow = if let Some(index) = root.index {
+                let index = tcx.hir_name(index);
+                let access = match kind? {
+                    PtrKind::BoxedSlice | PtrKind::Slice(true) | PtrKind::SliceCursor(true) => "",
+                    PtrKind::OptBoxedSlice => ".as_deref_mut().unwrap()",
+                    _ => return None,
+                };
+                utils::stmt!("let {name} = &mut {owner}{access}[{index} as usize];")
+            } else {
+                utils::stmt!("let {name} = {owner}.as_deref_mut().unwrap();")
+            };
+            borrows.owners.insert(stmt, (name, borrow));
+            borrows.derefs.extend(derefs.into_iter().map(|d| (d, name)));
+        }
+        borrows.shared.extend(sources);
+        Some(())
     }
 
     pub(super) fn infer_comparison_endpoints(

@@ -250,35 +250,61 @@ impl<'tcx> super::TransformVisitor<'tcx> {
 
     // The pointer pass gives an immediate suffix a placeholder length. Keep
     // the actual remaining bytes instead of round-tripping through a pointer.
-    pub(super) fn string_search_suffix(&mut self, expr: &Expr) -> Option<Expr> {
+    pub(super) fn advanced_search_suffix(&mut self, expr: &Expr) -> Option<Expr> {
         use hir::ExprKind as E;
         let ExprKind::Call(_, args) = &expr.kind else { return None };
         let [ptr, _] = args.as_slice() else { return None };
-        let ExprKind::MethodCall(step) = &utils::ast::unwrap_paren(ptr).kind else { return None };
-        let ExprKind::Call(_, args) = &utils::ast::unwrap_paren(&step.receiver).kind else {
+        let ExprKind::MethodCall(step) = &utils::ast::unwrap_cast_and_paren(ptr).kind else {
+            return None;
+        };
+        let ExprKind::Call(_, args) = &utils::ast::unwrap_cast_and_paren(&step.receiver).kind
+        else {
             return None;
         };
         let [input, needle] = args.as_slice() else { return None };
         let tcx = self.tcx;
         let call = self.ast_to_hir.get_expr(expr.id, tcx)?;
         let E::Call(f, [ptr, len]) = call.kind else { return None };
-        let E::MethodCall(method, search, [n], _) = ptr.kind else { return None };
+        // GNU void-pointer arithmetic advances bytes. The cast to the slice
+        // element type may occur on either side of the advance.
+        let uncast = |e: &'tcx hir::Expr<'tcx>| match e.kind {
+            E::Cast(inner, _) => inner,
+            _ => e,
+        };
+        let E::MethodCall(method, search, [n], _) = uncast(ptr).kind else { return None };
         let E::Lit(lit) = n.kind else { return None };
         let LitKind::Int(n, _) = lit.node else { return None };
         let types = tcx.typeck(call.hir_id.owner);
         let ty::FnDef(def, _) = types.expr_ty(f).kind() else { return None };
-        let name = super::foreign_name(tcx, search)?;
+        let ty::RawPtr(elem, _) = *types.expr_ty(ptr).kind() else { return None };
+        let ty::RawPtr(unit, _) = *types.expr_ty(search).kind() else { return None };
         if !tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, *def)
             || utils::hir::eval_to_int(len, tcx) != Some(super::ASSUMED_RAW_SLICE_LEN)
             || !matches!(method.ident.as_str(), "offset" | "add")
-            || !matches!(types.expr_ty(search).kind(), ty::RawPtr(t, _) if *t == tcx.types.i8)
-            || !matches!(name.as_str(), "strchr" | "strrchr")
+            || (elem != tcx.types.i8 && elem != tcx.types.u8)
+            || (unit != tcx.types.i8 && unit != tcx.types.u8 && !unit.is_c_void(tcx))
         {
             return None;
         }
-        let input = self.c_char_slice(input)?;
+        let name = utils::hir::foreign_c_symbol(tcx, utils::hir::called_function(uncast(search))?)?;
         let needle = pprust::expr_to_string(needle);
         let skip = n.0;
+        if name.as_str() == "rawmemchr" {
+            // The caller guarantees a match. Include embedded NULs and keep
+            // the actual end address even when skipping the final byte.
+            let input = self.byte_slice(input, elem == tcx.types.i8, ByteAccess::Read)?;
+            return Some(utils::expr!(
+                "{{
+                    let (__bytes, __byte) = ({input}, ({needle}) as i32 as u8);
+                    let __pos = __bytes.iter().position(|&b| b as u8 == __byte).unwrap();
+                    &__bytes[__pos + {skip}..]
+                }}"
+            ));
+        }
+        if !matches!(name.as_str(), "strchr" | "strrchr") || elem != tcx.types.i8 {
+            return None;
+        }
+        let input = self.c_char_slice(input)?;
         self.proctor_libc = true;
         Some(utils::expr!(
             "&::proctor_libc::{name}({input}, ({needle}) as i32).unwrap()[{skip}..]"

@@ -350,6 +350,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         let ExprKind::MethodCall(m) = &unwrap_paren(p).kind else { return None };
         let mut base = m.receiver.clone();
         self.visit_expr(&mut base);
+        if let Some(view) = self.raw_field_slice_view(&base, false) {
+            *base = view;
+        }
         let src = pprust::expr_to_string(&base);
         let len = pprust::expr_to_string(&m.args[0]);
         Some(utils::stmt!(

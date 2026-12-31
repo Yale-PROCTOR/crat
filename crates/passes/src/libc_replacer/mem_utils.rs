@@ -9,6 +9,15 @@ use rustc_middle::ty;
 use rustc_span::{Symbol, sym};
 use utils::{ast::unwrap_cast_and_paren, bytemuck::BytemuckRequirement};
 
+fn byte_search<'e>(name: &str, rest: &'e [P<Expr>]) -> Option<(&'static str, Option<&'e Expr>)> {
+    match (name, rest) {
+        ("memchr", [n]) => Some(("position", Some(n))),
+        ("memrchr", [n]) => Some(("rposition", Some(n))),
+        ("rawmemchr", []) => Some(("position", None)),
+        _ => None,
+    }
+}
+
 // A zero fill only needs a valid zero value for each field. Unlike a
 // mutable byte view this also works for nullable links and padded records.
 fn zero_value<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, owner: LocalDefId) -> Option<String> {
@@ -346,13 +355,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         let StmtKind::Let(local) = &stmt.kind else { return None };
         let LocalKind::Init(init) = &local.kind else { return None };
         let ExprKind::Call(_, args) = &init.kind else { return None };
-        let [input, needle, len] = args.as_slice() else { return None };
+        let [input, needle, rest @ ..] = args.as_slice() else { return None };
         let call = self.ast_to_hir.get_expr(init.id, self.tcx)?;
-        let find = match utils::hir::foreign_name(self.tcx, call)?.as_str() {
-            "memchr" => "position",
-            "memrchr" => "rposition",
-            _ => return None,
-        };
+        let name = utils::hir::foreign_c_symbol(self.tcx, utils::hir::called_function(call)?)?;
+        let (find, len) = byte_search(name.as_str(), rest)?;
         let binding = self.ast_to_hir.get_let_stmt(local.id, self.tcx)?;
         let hir::PatKind::Binding(_, id, _, _) = binding.pat.kind else { return None };
         let result = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
@@ -395,12 +401,14 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         };
         let slice = view.slice(false);
         let needle = pprust::expr_to_string(needle);
-        let len = pprust::expr_to_string(len);
+        let range = len.map_or_else(String::new, |n| {
+            format!("[..{}]", pprust::expr_to_string(n))
+        });
         Some(utils::expr!(
             "{{
             let __bytes = &({slice})[..];
             let __byte = ({needle}) as i32 as u8;
-            __bytes[..{len}].iter().{find}(|&b| b as u8 == __byte).{suffix}
+            __bytes{range}.iter().{find}(|&b| b as u8 == __byte).{suffix}
         }}"
         ))
     }
@@ -459,18 +467,10 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 }}"
             ));
         }
-        let (find, range) = match (name, rest) {
-            ("rawmemchr", []) => ("position", String::new()),
-            ("memchr" | "memrchr", [n]) => (
-                if name == "memchr" {
-                    "position"
-                } else {
-                    "rposition"
-                },
-                format!("[..({}) as usize]", pprust::expr_to_string(n)),
-            ),
-            _ => return None,
-        };
+        let (find, len) = byte_search(name, rest)?;
+        let range = len.map_or_else(String::new, |n| {
+            format!("[..({}) as usize]", pprust::expr_to_string(n))
+        });
         let needle = pprust::expr_to_string(second);
         Some(utils::expr!(
             "{{

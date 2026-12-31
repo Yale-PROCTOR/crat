@@ -15,6 +15,7 @@ struct Component {
     assignments: Vec<HirId>,
     views: Vec<(HirId, bool)>,
     forwarded: Vec<HirId>,
+    reborrows: Vec<(HirId, Symbol)>,
     reallocs: FxHashSet<HirId>,
     allocated: bool,
     nullable: bool,
@@ -68,6 +69,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.resized_arrays
                     .assignments
                     .extend(group.assignments.into_iter().map(|id| (id, kind)));
+                self.resized_arrays.reborrows.extend(group.reborrows);
                 self.fresh_buffers
                     .allocations
                     .extend(group.forwarded.into_iter().map(|id| (id, kind)));
@@ -199,11 +201,14 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                         } else if resized_arrays::array_allocation(tcx, rhs, &mut group.forwarded) {
                             group.allocated |= slot;
                         } else if !hir_is_null_like_ptr_arg(tcx, rhs) {
-                            if slot {
+                            if !slot {
+                                pending.push(hir_unwrapped_local_id(rhs)?);
+                                continue;
+                            }
+                            if uses.len() != 1 {
                                 return None;
                             }
-                            pending.push(hir_unwrapped_local_id(rhs)?);
-                            continue;
+                            self.publish_array(use_expr, rhs, inner, &mut group)?;
                         }
                         group.assignments.push(use_expr.hir_id);
                     }
@@ -241,6 +246,41 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
             }
         }
         Some(group)
+    }
+
+    // Move a fresh array into an output slot that is written exactly once.
+    // Later element accesses can use a reborrow under the same local name.
+    // Require the store and declaration to share a block so that the store
+    // dominates those accesses and cannot repeat without a new allocation.
+    fn publish_array(
+        &self,
+        assignment: &hir::Expr<'tcx>,
+        rhs: &hir::Expr<'tcx>,
+        inner: ty::Ty<'tcx>,
+        group: &mut Component,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let source = utils::hir::local_id(rhs)?;
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(source) else { return None };
+        let hir::Node::Stmt(stmt) = tcx.parent_hir_node(assignment.hir_id) else { return None };
+        let paths = path_uses(tcx, Res::Local(source));
+        if tcx.typeck(source.owner).node_type(source) != inner
+            || tcx.hir_parent_id_iter(local.hir_id).nth(1)
+                != tcx.hir_parent_id_iter(stmt.hir_id).next()
+            || byte_slice_arrays::captured(tcx, source)
+            || !resized_arrays::array_allocation(tcx, local.init?, &mut group.forwarded)
+            || paths
+                .iter()
+                .any(|&p| p != rhs.hir_id && self.view_use(p, None).is_none())
+        {
+            return None;
+        }
+        group.allocated = true;
+        group.locals.insert(source);
+        if paths.last() != Some(&rhs.hir_id) {
+            group.reborrows.push((stmt.hir_id, tcx.hir_name(source)));
+        }
+        Some(())
     }
 
     pub(super) fn array_output_ty(

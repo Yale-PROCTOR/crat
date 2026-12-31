@@ -85,6 +85,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     callbacks: callbacks::Callbacks,
     endpoint_offsets: FxHashSet<HirId>,
     endpoint_distances: FxHashSet<HirId>,
+    search_borrows: endpoints::SearchBorrows,
     scan_extents: FxHashMap<NodeId, String>,
     suffix_inputs: FxHashMap<LocalDefId, usize>,
     nested_borrows: nested_borrows::NestedBorrows,
@@ -739,6 +740,13 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn flat_map_stmt(&mut self, s: Stmt) -> smallvec::SmallVec<[Stmt; 1]> {
+        if let Some(id) = self.ast_to_hir.local_map.get(&s.id)
+            && let Some((_, borrow)) = self.search_borrows.owners.remove(id)
+        {
+            let mut stmts = self.flat_map_stmt(s);
+            stmts.insert(0, borrow);
+            return stmts;
+        }
         if let Some(result) = self.result_statement(&s) {
             return result.into_iter().collect();
         }
@@ -1119,6 +1127,12 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                 "Some({})",
                 pprust::expr_to_string(unwrap_cast_and_paren(target))
             );
+            return;
+        }
+        if let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
+            && let Some(alias) = self.search_borrows.derefs.get(hir_id)
+        {
+            *expr = utils::expr!("(*{alias})");
             return;
         }
         if let Some(hir_id) = self.ast_to_hir.local_map.get(&expr.id)
@@ -3205,6 +3219,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             callbacks: callbacks::Callbacks::default(),
             endpoint_offsets: FxHashSet::default(),
             endpoint_distances: FxHashSet::default(),
+            search_borrows: endpoints::SearchBorrows::default(),
             scan_extents: FxHashMap::default(),
             suffix_inputs,
             nested_borrows: nested_borrows::NestedBorrows::default(),
@@ -7149,7 +7164,12 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
         }
 
-        if pe.as_ptr && self.is_base_not_a_raw_ptr(&pe) {
+        let array_base = pe.as_ptr && self.is_base_not_a_raw_ptr(&pe);
+        let raw_field = match ctx {
+            PtrCtx::Rhs(PtrKind::Raw(m)) => self.array_field_offset_raw_ptr(&pe, m),
+            _ => None,
+        };
+        if array_base || raw_field.is_some() {
             match ctx {
                 PtrCtx::Rhs(PtrKind::OptRef(m)) => {
                     if let Some((base, source_inner_ty, is_slice_ref)) =
@@ -7227,9 +7247,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 }
                 _ => {}
             }
-            let raw_expr = if let PtrCtx::Rhs(PtrKind::Raw(m)) = ctx
-                && let Some(raw_expr) = self.array_field_offset_raw_ptr(&pe, m)
-            {
+            let raw_expr = if let Some(raw_expr) = raw_field {
                 raw_expr
             } else if is_array_field_ptr_arithmetic(&pe) {
                 e.clone()
@@ -7247,7 +7265,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     unreachable!("non-optional pointer targets are handled before as_ptr")
                 }
                 PtrCtx::Rhs(PtrKind::Raw(m)) => {
-                    let needs_mut_cast = m && !pe.as_mut_ptr;
+                    let needs_mut_cast = m && pe.as_ptr && !pe.as_mut_ptr;
                     if !need_cast {
                         *ptr = if needs_mut_cast {
                             utils::expr!("({}).cast_mut()", pprust::expr_to_string(&raw_expr))
@@ -8194,7 +8212,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         )
     }
 
-    fn boxed_slice_view_expr(&self, e: &Expr, m: bool) -> Expr {
+    // Indexing a box or a slice field through a raw receiver requires an
+    // explicit reborrow. Borrow just the field, leaving its siblings available.
+    fn raw_field_slice_view(&self, e: &Expr, m: bool) -> Option<Expr> {
         if let ExprKind::Field(base, _) = &unwrap_paren(e).kind
             && let Some(hir_base) = self.ast_to_hir.get_expr(unwrap_paren(base).id, self.tcx)
             && let hir::ExprKind::Unary(hir::UnOp::Deref, ptr) = hir_base.kind
@@ -8202,9 +8222,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 .and_then(|id| self.effective_ptr_kind(id))
                 .is_none_or(|kind| matches!(kind, PtrKind::Raw(_)))
         {
-            // Indexing through a raw receiver must not implicitly borrow the box.
             let borrow = if m { "&mut" } else { "&" };
-            return utils::expr!("{borrow} *({})", pprust::expr_to_string(e));
+            return Some(utils::expr!("{borrow} *({})", pprust::expr_to_string(e)));
+        }
+        None
+    }
+
+    fn boxed_slice_view_expr(&self, e: &Expr, m: bool) -> Expr {
+        if let Some(view) = self.raw_field_slice_view(e, m) {
+            return view;
         }
         utils::expr!(
             "&{}({})[..]",
@@ -8484,11 +8510,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn array_field_offset_raw_ptr(&self, pe: &PtrExpr<'_, 'tcx>, m: bool) -> Option<Expr> {
-        if m && !pe.as_mut_ptr {
+        let offset = field_direct_offset(pe, true)?;
+        let indexed = indexed_place(pe.base);
+        if pe.as_ptr {
+            if !pe.base_ty.is_array() || (m && !pe.as_mut_ptr) || !self.is_base_not_a_raw_ptr(pe) {
+                return None;
+            }
+        } else if !indexed || self.ptr_source_kind(pe) != Some(PtrKind::BoxedSlice) {
             return None;
         }
-        let offset = array_field_direct_offset(pe, true)?;
-        let mut raw = if indexed_place(pe.base) {
+        let mut raw = if indexed {
             // The offset can read another field of the same record. End
             // the borrow of the slot before evaluating that offset.
             utils::expr!(
@@ -8519,7 +8550,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     }
 
     fn array_field_offset_slice_ref(&self, pe: &PtrExpr<'_, 'tcx>, m: bool) -> Option<Expr> {
-        let offset = array_field_direct_offset(pe, false)?;
+        if !pe.as_ptr || !pe.base_ty.is_array() {
+            return None;
+        }
+        let offset = field_direct_offset(pe, false)?;
         Some(self.array_field_offset_slice_ref_from_offset(pe, offset, m))
     }
 
@@ -10530,6 +10564,9 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             let hir::Node::Expr(parent) = parent_node else { return ExprCtx::Rvalue };
             match parent.kind {
+                hir::ExprKind::Field(..) if self.search_borrows.shared.contains(&parent_id) => {
+                    return ExprCtx::AddrTaken(false);
+                }
                 hir::ExprKind::Field(..) if self.mutable_array_borrow(parent) => {
                     return ExprCtx::Lvalue;
                 }
@@ -10687,6 +10724,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                         );
                     } else if is_data_container || is_plain_slice {
                         // Base is a data container (Vec, array) — return a re-sliced expression.
+                        if is_plain_slice
+                            && let Some(view) = self.raw_field_slice_view(&e, m && current_mut)
+                        {
+                            e = view;
+                        }
                         let base_str = pprust::expr_to_string(&e);
                         if m && current_mut
                             && let Some(id) = hir_unwrapped_local_id(pe.hir_base)
@@ -11872,6 +11914,15 @@ fn view_address(expr: &Expr) -> Option<&Expr> {
             "cast" | "cast_mut" | "cast_const" => view_address(&call.receiver),
             _ => None,
         },
+        ExprKind::MethodCall(call)
+            if call.args.len() == 1
+                && matches!(
+                    call.seg.ident.as_str(),
+                    "wrapping_add" | "wrapping_sub" | "wrapping_offset"
+                ) =>
+        {
+            view_address(&call.receiver).map(|_| expr)
+        }
         _ => None,
     }
 }
@@ -11887,14 +11938,8 @@ fn ty_is_byte_sized_raw_inner(ty: ty::Ty<'_>) -> bool {
     )
 }
 
-fn array_field_direct_offset<'a, 'tcx>(
-    pe: &PtrExpr<'a, 'tcx>,
-    allow_casts: bool,
-) -> Option<&'a Expr> {
-    if !pe.as_ptr
-        || !pe.base_ty.is_array()
-        || !matches!(unwrap_paren(pe.base).kind, ExprKind::Field(..))
-    {
+fn field_direct_offset<'a, 'tcx>(pe: &PtrExpr<'a, 'tcx>, allow_casts: bool) -> Option<&'a Expr> {
+    if !matches!(unwrap_paren(pe.base).kind, ExprKind::Field(..)) {
         return None;
     }
     let [PtrExprProj::Offset(offset), rest @ ..] = pe.projs.as_slice() else {

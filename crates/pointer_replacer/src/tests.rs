@@ -7686,6 +7686,33 @@ pub unsafe fn touch(mut a: [i32; 2], mut b: [i32; 2]) -> i32 {
 }
 
 #[test]
+fn slicing_a_borrowed_string_through_a_raw_record_is_explicit() {
+    run_test(
+        r#"
+#![deny(dangerous_implicit_autorefs)]
+extern "C" {
+    fn strlen(text: *const i8) -> usize;
+    fn access(text: *const i8, mode: i32) -> i32;
+}
+struct Rec { text: *mut i8, tag: i32 }
+pub unsafe fn set(r: *mut Rec, args: *mut *mut i8, index: usize) {
+    (*r).text = *args.offset(index as isize);
+}
+pub unsafe fn prefix(raw: *mut core::ffi::c_void, i: usize, j: usize) -> usize {
+    let old = *(*(raw as *mut Rec).offset(i as isize)).text.offset(j as isize);
+    *(*(raw as *mut Rec).offset(i as isize)).text.offset(j as isize) = 0;
+    (*(raw as *mut Rec).offset(i as isize)).tag = access((*(raw as *mut Rec).offset(i as isize)).text, 0);
+    *(*(raw as *mut Rec).offset(i as isize)).text.offset(j as isize) = old;
+    let n = strlen((*(raw as *mut Rec).offset(i as isize)).text);
+    n + strlen((*(raw as *mut Rec).offset(i as isize)).text.offset(j as isize))
+}
+"#,
+        &["text: &'text0 [i8]", "bytes.push(0)", "(&*("],
+        &[".text)["],
+    );
+}
+
+#[test]
 fn borrowed_argument_fields_outlive_the_metadata_borrow() {
     let code = r#"
 #![feature(derive_clone_copy)]
@@ -9118,6 +9145,221 @@ pub unsafe fn scan(mut remaining: usize) -> i8 {
 }
 
 #[test]
+fn search_cursor_borrows_the_optional_record_once_for_sibling_writes() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" {
+    #[link_name = "memchr"]
+    fn find(p: *const c_void, byte: i32, n: usize) -> *mut c_void;
+}
+struct Record { bytes: [i8; 32], count: usize }
+pub unsafe fn scan(a: *mut Record, b: *mut Record, n: usize) -> usize {
+    if a.is_null() || b.is_null() { return 0; }
+    let end = (*a).bytes.as_mut_ptr().offset(n as isize) as *const i8;
+    let mut p = (*a).bytes.as_ptr();
+    let mut q = (*b).bytes.as_ptr();
+    let limit = q.offset(n as isize);
+    loop {
+        p = find(p as *const _, 0, end.offset_from(p) as usize) as *const i8;
+        if p.is_null() { break; }
+        p = p.offset(1);
+        (*a).count += 1;
+    }
+    loop {
+        q = find(q as *const _, 0, limit.offset_from(q) as usize) as *const i8;
+        if q.is_null() { break; }
+        q = q.offset(1);
+        (*b).count += 1;
+    }
+    (*a).count
+}
+"#;
+    run_test(
+        code,
+        &[
+            "p.is_empty()",
+            "q.is_empty()",
+            "__scan_owner_0",
+            "__scan_owner_1",
+        ],
+        &["offset_from(", ".offset("],
+    );
+    // Overlapping scans of one owner must not create two mutable reborrows.
+    let shared = code
+        .replace("count: usize", "other: [i8; 32], count: usize")
+        .replace("(*a).count += 1;", "let _seen = (*a).count;")
+        .replace("(*b).bytes", "(*a).other")
+        .replace("(*b).count", "(*a).count");
+    run_test(&shared, &[], &["__scan_owner"]);
+    run_test(
+        &shared.replace("(*a).other", "(*a).bytes"),
+        &[],
+        &["__scan_owner"],
+    );
+}
+
+#[test]
+fn search_cursor_reborrows_one_record_for_an_indexed_counter() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" { fn memchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void; }
+struct Record { bytes: [u8; 32], count: usize }
+pub unsafe fn count(rows: *mut Record, i: usize, n: usize) -> usize {
+    let end = (*rows.offset(i as isize)).bytes.as_mut_ptr().offset(n as isize) as *const u8;
+    let mut p = (*rows.offset(i as isize)).bytes.as_ptr();
+    loop {
+        p = memchr(p as *const _, 255, end.offset_from(p) as usize) as *const u8;
+        if p.is_null() { break; }
+        p = p.offset(1);
+        (*rows.offset(i as isize)).count += 1;
+    }
+    (*rows.offset(i as isize)).count
+}
+"#,
+        &["p.is_empty()", "&mut rows[i as usize]"],
+        &["offset_from(", ".offset("],
+    );
+}
+
+#[test]
+fn search_cursor_compares_a_sentinel_match_to_the_same_projected_buffer() {
+    run_test(
+        r#"
+use std::ffi::c_void;
+extern "C" { fn rawmemchr(p: *const c_void, byte: i32) -> *mut c_void; }
+struct Row { bytes: [i8; 33], count: usize }
+pub unsafe fn count(rows: *mut Row, i: isize, n: usize) {
+    (*rows.offset(i)).bytes[n] = 0;
+    let mut p = (*rows.offset(i)).bytes.as_ptr();
+    loop {
+        p = rawmemchr(p as *const _, 0) as *const i8;
+        if !(p < (*rows.offset(i)).bytes.as_mut_ptr().offset(n as isize) as *const i8) {
+            break;
+        }
+        p = p.offset(1);
+        (*rows.offset(i)).count += 1;
+    }
+}
+"#,
+        &[
+            "p: &[i8]",
+            "&mut rows[i as usize]",
+            "(*__scan_owner_0).count",
+        ],
+        &[".offset("],
+    );
+}
+
+#[test]
+fn search_cursor_accounts_for_writes_between_iterations() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" { fn memchr(p: *const c_void, byte: i32, n: usize) -> *mut c_void; }
+struct Record { bytes: [i8; 32] }
+pub unsafe fn scan(mut count: usize) {
+    let mut buf = Record { bytes: [0; 32] };
+    let mut p = buf.bytes.as_ptr();
+    let end = p.offset(32);
+    while count != 0 {
+        loop {
+            p = memchr(p as *const _, 10, end.offset_from(p) as usize) as *const i8;
+            if p.is_null() { return; }
+            p = p.offset(1);
+            break;
+        }
+        count -= 1;
+    }
+}
+"#;
+    run_test(code, &["p.is_empty()"], &["offset_from("]);
+    for fallback in [
+        code.replace("count -= 1", "buf.bytes[31] = 10; count -= 1"),
+        code.replace("fn memchr", r#"#[link_name = "unrelated"] fn memchr"#),
+    ] {
+        run_test(&fallback, &["p.is_null()"], &["p.is_empty()"]);
+    }
+}
+
+#[test]
+fn search_cursor_tracks_indexed_fields_and_late_endpoints() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" { fn rawmemchr(p: *const c_void, byte: i32) -> *mut c_void; }
+struct Record { bytes: [i8; 32], n: usize }
+unsafe fn consume(s: *const i8, n: usize) -> i8 {
+    if n == 0 { 0 } else { *s.offset((n - 1) as isize) }
+}
+pub unsafe fn scan(items: *mut Record, mut index: usize, mut skip: usize) -> i8 {
+    let mut p: *const i8 = 0 as *const i8;
+    let mut end: *const i8 = 0 as *const i8;
+    p = (*items.offset(index as isize)).bytes.as_ptr();
+    end = p.offset((*items.offset(index as isize)).n as isize);
+    while skip != 0 {
+        p = (rawmemchr(p as *const _, 0) as *const i8).offset(1);
+        skip -= 1;
+    }
+    consume(p, end.offset_from(p) as usize)
+}
+"#;
+    run_test(
+        code,
+        &["p: &[i8]", "end: &[i8]"],
+        &["offset_from(", "from_raw_parts(p,"],
+    );
+    let inline = code.replace("end = p.offset((*items.offset(index as isize)).n as isize);", "")
+        .replace("end.offset_from", "(*items.offset(index as isize)).bytes.as_mut_ptr().offset((*items.offset(index as isize)).n as isize).offset_from")
+        .replace("(rawmemchr(p as *const _, 0) as *const i8).offset", "rawmemchr(p as *const _, 0) as *const i8; p = p.offset");
+    run_test(
+        &inline,
+        &["p: &[i8]"],
+        &["offset_from(", "from_raw_parts(p,"],
+    );
+    for fallback in [
+        inline.replace("skip -= 1", "index += 1; skip -= 1"),
+        code.replace("skip -= 1", "p = p.offset(index as isize - 1); skip -= 1"),
+        code.replace(".offset(1)", ".offset(index as isize)"),
+        inline.replace(
+            "(*items.offset(index as isize)).bytes.as_mut_ptr()",
+            "(*items).bytes.as_mut_ptr()",
+        ),
+    ] {
+        run_test(&fallback, &[], &["p: &[i8]"]);
+    }
+}
+
+#[test]
+fn search_cursor_can_measure_progress_from_a_saved_array_start() {
+    let code = r#"
+use std::ffi::c_void;
+extern "C" { fn rawmemchr(p: *const c_void, byte: i32) -> *mut c_void; }
+struct Record { bytes: [i8; 32] }
+pub unsafe fn skip(rows: *mut Record, i: usize, mut n: usize) -> usize {
+    let start = (*rows.offset(i as isize)).bytes.as_ptr();
+    let mut p = start;
+    while n != 0 {
+        p = rawmemchr(p as *const _, 0) as *const i8;
+        p = p.offset(1);
+        n -= 1;
+    }
+    p.offset_from(start) as usize
+}
+"#;
+    run_test(
+        code,
+        &["start: &[i8]", "p: &[i8]"],
+        &["offset_from(", ".offset("],
+    );
+    run_test(
+        &code
+            .replace("fn rawmemchr", "fn input() -> *const i8; fn rawmemchr")
+            .replace("(*rows.offset(i as isize)).bytes.as_ptr()", "input()"),
+        &[],
+        &["start: &[i8]", "p: &[i8]"],
+    );
+}
+
+#[test]
 fn advancing_a_search_result_borrows_the_input_and_its_endpoint() {
     let code = r#"
 use std::ffi::c_void;
@@ -9151,6 +9393,23 @@ pub unsafe fn scan(buf: *mut i8, n: usize) -> isize {
             "hit.is_empty()",
             ".addr().wrapping_sub(",
         ],
+        &["offset_from(", ".offset("],
+    );
+    // The match and fallback still share a base when the search skips
+    // part of the unread range before looking for the next delimiter.
+    let skipped = code
+        .replace(
+            "let mut hit =",
+            "let skip = if end.offset_from(p) > 1 { 1 } else { 0 }; let mut hit =",
+        )
+        .replace("memchr(p as", "memchr(p.offset(skip) as")
+        .replace(
+            "1, end.offset_from(p) as usize",
+            "1, (end.offset_from(p) - skip) as usize",
+        );
+    run_test(
+        &skipped,
+        &["p: &[i8]", "end: &[i8]", "hit.is_empty()"],
         &["offset_from(", ".offset("],
     );
     // A new read conflicts with the live suffix.
@@ -16890,6 +17149,35 @@ unsafe fn append(rows: &mut [Option<Box<Row>>], dst: usize, src: &Row) {
 }
 
 #[test]
+fn boxed_field_offset_can_read_the_borrowed_slot() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+#[derive(Clone, Copy)]
+struct Row { data: *mut u8, used: usize }
+unsafe fn append(dst: usize, src: usize, n: usize) {
+    let mut rows = reserve_many::<Row>(2, core::mem::size_of::<Row>());
+    rows = resize::<Row>(rows, 4, core::mem::size_of::<Row>());
+    (*rows.offset(dst as isize)).data = reserve::<u8>(64);
+    (*rows.offset(src as isize)).data = reserve::<u8>(64);
+    (*rows.offset(dst as isize)).used = 1;
+    memcpy((*rows.offset(dst as isize)).data.offset((*rows.offset(dst as isize)).used as isize) as *mut c_void,
+           (*rows.offset(src as isize)).data as *const c_void, n);
+    free((*rows.offset(dst as isize)).data as *mut c_void);
+    free((*rows.offset(src as isize)).data as *mut c_void);
+    free(rows as *mut c_void);
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &["data: Box<[u8]>", ".as_mut_ptr().wrapping_add("],
+        &[".data.offset("],
+    );
+}
+
+#[test]
 fn test_array_field_const_offset_raw_arg_uses_slice_suffix_ptr() {
     run_test(
         r#"
@@ -21983,6 +22271,69 @@ unsafe fn example(n: usize) {
         code.replace("size_of::<Row>()", "size_of::<u8>()"),
     ] {
         run_test(&rejected, &["allocate::<Row>"], &["Box<[crate::Row]>"]);
+    }
+}
+
+#[test]
+fn array_output_reborrows_a_published_allocation() {
+    let code = [
+        "#![feature(derive_clone_copy)]\n",
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+extern "C" { fn calloc(n: usize, width: usize) -> *mut c_void; }
+unsafe fn checked<T>(n: usize, size: usize) -> *mut T {
+    return require::<T>(calloc(n, size) as *mut T);
+}
+#[derive(Copy, Clone)]
+struct Row { index: usize, value: i32 }
+unsafe fn update(rows: *mut Row, i: usize) {
+    (*rows.add(i)).value += 5;
+}
+unsafe fn init(out: *mut *mut Row, n: usize) -> i32 {
+    let rows = checked::<Row>(n, core::mem::size_of::<Row>());
+    *out = rows;
+    update(rows, 1);
+    (*rows.add(1)).value
+}
+unsafe fn example() -> i32 {
+    let mut table = 0 as *mut Row;
+    let value = init(&mut table, 3);
+    free(table as *mut c_void);
+    value
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &[
+            "out: &mut Box<[crate::Row]>",
+            "table: Box<[crate::Row]>",
+            "drop(table)",
+            "let rows = &mut *out",
+        ],
+        &["from_raw_parts", "Box::from_raw", "checked::<Row>", ".add("],
+    );
+    let nullable = code.replace("free(table", "if table.is_null() { return 0; } free(table");
+    run_test(
+        &nullable,
+        &["out: &mut Option<Box<[crate::Row]>>"],
+        &["Box::from_raw", "checked::<Row>"],
+    );
+    let last_use = code
+        .replace("    *out = rows;\n", "")
+        .replace("    (*rows.add(1)).value", "    *out = rows; 1");
+    run_test(
+        &last_use,
+        &["drop(table)"],
+        &["let rows = &mut *out", "Box::from_raw"],
+    );
+    for rejected in [
+        code.replace("update(rows, 1);", "*out = 0 as *mut Row; update(rows, 1);"),
+        code.replace("*out = rows;", "if n > 1 { *out = rows; }"),
+        code.replace("size_of::<Row>()", "size_of::<u8>()"),
+    ] {
+        run_test(&rejected, &["checked::<Row>"], &["out: &mut Box<"]);
     }
 }
 

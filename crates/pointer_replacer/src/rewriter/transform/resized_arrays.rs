@@ -1334,6 +1334,9 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     ) -> Option<Expr> {
         let kind = self.resized_arrays.assignments.get(&assignment.hir_id)?;
         let hir::ExprKind::Assign(place, original, _) = assignment.kind else { return None };
+        if self.output_arrays.deref(place).is_some() && utils::hir::local_id(original).is_some() {
+            return Some(rhs.clone());
+        }
         let ty::RawPtr(elem, _) = self.tcx.typeck(place.hir_id.owner).expr_ty(place).kind() else {
             return None;
         };

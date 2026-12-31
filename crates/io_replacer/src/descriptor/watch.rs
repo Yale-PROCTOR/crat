@@ -34,13 +34,17 @@ impl<'tcx> TransformVisitor<'tcx> {
         }
     }
 
-    pub(super) fn numbered_watch(&self, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
-        let tcx = self.tcx;
+    fn numbered_watch(&self, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
         let E::Call(_, [source, ..]) = call.kind else { return None };
-        let id = called_function(call)?;
         if !self.numbers.contains(&source.hir_id) {
             return None;
         }
+        self.watch_symbol(call)
+    }
+
+    pub(super) fn watch_symbol(&self, call: &hir::Expr<'_>) -> Option<rustc_span::Symbol> {
+        let tcx = self.tcx;
+        let id = called_function(call)?;
         let name = foreign_c_symbol(tcx, id)?;
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
         let int = tcx.types.i32;

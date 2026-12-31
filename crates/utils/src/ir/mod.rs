@@ -106,9 +106,16 @@ pub fn array_of_as_ptr<'e, 'tcx>(
         && (name == "as_mut_ptr" || name == "as_ptr")
         && let Some(hir_e) = ast_to_hir.get_expr(call.receiver.id, tcx)
     {
-        let typeck = tcx.typeck(hir_e.hir_id.owner);
-        let ty = buffer_element(tcx, typeck.expr_ty(hir_e))?;
-        Some((&call.receiver, ty))
+        let receiver = tcx.typeck(hir_e.hir_id.owner).expr_ty(hir_e);
+        // C2Rust represents a flexible array member as [T; 0]. The
+        // enclosing allocation determines how much data follows the header.
+        if matches!(hir_e.kind, hir::ExprKind::Field(..))
+            && let ty::Array(_, len) = receiver.kind()
+            && len.try_to_target_usize(tcx) == Some(0)
+        {
+            return None;
+        }
+        Some((&call.receiver, buffer_element(tcx, receiver)?))
     } else {
         None
     }
