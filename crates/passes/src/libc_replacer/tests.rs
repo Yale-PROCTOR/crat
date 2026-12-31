@@ -344,9 +344,12 @@ unsafe fn other(mut t: timespec, tz: *mut i8, tv: *mut timeval, id: i32) {
             "Pid::as_raw",
             "clock_gettime(id, &mut t)",
             "gettimeofday(tv, tz)",
+        ],
+        &[
+            "clock_gettime(CLOCK_MONOTONIC",
+            "nanosleep(&raw const",
             "nanosleep(&t,",
         ],
-        &["clock_gettime(CLOCK_MONOTONIC", "nanosleep(&raw const"],
     );
     assert!(result.nix);
     assert_eq!(
@@ -1118,7 +1121,7 @@ pub unsafe fn copy_name(mut src: &[i8]) {
 }
 
 #[test]
-fn test_strncpy_skips_nested_static_destination() {
+fn test_strncpy_copies_into_nested_static_in_place() {
     run_test(
         r#"
 extern "C" {
@@ -1131,8 +1134,12 @@ pub unsafe fn copy_static(mut src: &[i8], idx: usize) {
     strncpy(COMMON[idx].as_mut_ptr(), src.as_ptr(), 255);
 }
         "#,
+        &[
+            "&mut (COMMON[idx])",
+            "___dst.fill(0)",
+            "copy_from_slice(&___src[..___len])",
+        ],
         &["strncpy(COMMON[idx].as_mut_ptr()"],
-        &["___dst.fill(0)", "copy_from_slice(&___src[..___len])"],
     );
 }
 
@@ -1589,7 +1596,7 @@ pub unsafe fn foo() -> usize {
     strcspn(input.as_ptr(), b"\n\0" as *const u8 as *const i8)
 }
         "#,
-        &["from_bytes_until_nul", "b\"\\n\\0\"", "take_while"],
+        &["::proctor_libc::strcspn", "b\"\\n\\0\""],
         &["strcspn(input.as_ptr"],
     );
 }
@@ -1822,6 +1829,8 @@ const FUNC: [i8; 2] = [102, 0];
 unsafe fn f(code: i32) -> i32 {
     match code {
         1 => 42,
+        2 => __assert_fail(b"0\0" as *const u8 as *const i8,
+                           b"x.c\0" as *const u8 as *const i8, 12, [b'f' as i8, b'\0' as i8].as_ptr()),
         _ => __assert_fail(b"0\0" as *const u8 as *const i8,
                            b"x.c\0" as *const u8 as *const i8, 12, FUNC.as_ptr()),
     }
@@ -5197,5 +5206,83 @@ unsafe fn append(rows: &mut [Option<Box<Row>>], i: usize, src: &Row, p: *mut usi
 "#,
         &["copy_from_slice("],
         &["memcpy(rows", ".to_vec()"],
+    );
+}
+
+#[test]
+fn byte_table_reads_preserve_signedness_and_element_size() {
+    let result = run_test(
+        r#"
+        const TAG: i8 = unsafe { *(b"tag\0" as *const u8 as *const i8).offset(1) };
+        unsafe fn item(i: isize) -> (*const i8, u8, u16) {
+            let label = &*(b"red\0blue\0" as *const u8 as *const i8).offset(i * 4);
+            let first = *b"words\0".as_ptr().add(0);
+            let word = *(b"\x01\x02" as *const u8 as *const u16).offset(0);
+            (label, first, word)
+        }
+        "#,
+        &[
+            "bytemuck::cast_slice::<_, i8>",
+            "*const u16).offset(0)",
+            "*const i8).offset(1)",
+        ],
+        &[".offset(i * 4)", ".add(0)"],
+    );
+    assert!(result.bytemuck);
+}
+
+#[test]
+fn forwarded_positions_follow_only_stable_input_slices() {
+    let src = r#"
+        fn scan(s: &[i8], mut end: Option<&mut *mut i8>) -> usize {
+            if end.is_some() {
+                *end.as_deref_mut().unwrap() = s[1..].as_ptr().cast_mut();
+            }
+            2
+        }
+        unsafe fn parse(mut arg: &[i8]) -> usize {
+            let mut end = std::ptr::null_mut();
+            let n = scan(arg, Some(&mut end));
+            if *end == 47 {
+                let tail = std::slice::from_raw_parts(end.offset(1), 2_000_000);
+                return n + tail[0] as usize;
+            }
+            end.offset_from(arg.as_ptr()) as usize
+        }
+    "#;
+    run_test(
+        src,
+        &[".addr()", "arg.get("],
+        &["*end ==", ".offset_from(", "from_raw_parts("],
+    );
+    let backwards = src
+        .replace("let tail =", "let delta = -1isize; let tail =")
+        .replace("end.offset(1)", "end.offset(delta)");
+    run_test(&backwards, &[".wrapping_add(delta"], &["from_raw_parts("]);
+    for other in [
+        src.replace("s[1..]", "[1i8, 2, 3]"),
+        src.replace("if *end", "arg = &[1, 2, 3]; if *end"),
+        src.replace(
+            "2\n        }",
+            "*end.unwrap() = std::ptr::null_mut(); 2\n        }",
+        ),
+    ] {
+        run_test(&other, &[".offset_from(", "from_raw_parts("], &[".addr()"]);
+    }
+}
+
+#[test]
+fn string_span_preserves_the_declared_count_and_linkage() {
+    let src = r#"
+        extern "C" { fn strspn(p: *const i8, set: *const i8) -> u64; }
+        unsafe fn count(p: &[i8]) -> u64 {
+            strspn(p.as_ptr(), b"123\0" as *const u8 as *const i8)
+        }
+    "#;
+    run_test(src, &["::proctor_libc::strspn("], &["strspn(p.as_ptr()"]);
+    run_test(
+        &src.replace("fn strspn", r#"#[link_name="other"] fn strspn"#),
+        &["strspn(p.as_ptr()"],
+        &["::proctor_libc::strspn("],
     );
 }

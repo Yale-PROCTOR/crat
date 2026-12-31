@@ -24,6 +24,12 @@ enum Argument {
         mutable: Mutability,
         optional: bool,
     },
+    PointerSlot {
+        element: Symbol,
+        pointee: Mutability,
+        mutable: Mutability,
+        optional: bool,
+    },
     OwnedBuffer {
         adt: DefId,
         element: Symbol,
@@ -157,6 +163,16 @@ fn signature_from_types<'tcx>(tcx: TyCtxt<'tcx>, sig: ty::FnSig<'tcx>) -> Option
             {
                 return Some(Argument::Slice {
                     element: element.primitive_symbol()?,
+                    mutable: *mutable,
+                    optional: inner != t,
+                });
+            }
+            if i < sig.inputs().len()
+                && let ty::RawPtr(element, pointee) = target.kind()
+            {
+                return Some(Argument::PointerSlot {
+                    element: element.primitive_symbol()?,
+                    pointee: *pointee,
                     mutable: *mutable,
                     optional: inner != t,
                 });

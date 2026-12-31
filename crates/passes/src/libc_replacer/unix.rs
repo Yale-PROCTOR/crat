@@ -2,6 +2,16 @@ pub(super) use utils::hir::is_null_pointer;
 
 use super::*;
 
+mod sleep;
+
+pub(super) fn c_int_function(tcx: TyCtxt<'_>, def: hir::def_id::DefId, name: &str) -> bool {
+    if utils::hir::foreign_c_symbol(tcx, def).is_none_or(|sym| sym.as_str() != name) {
+        return false;
+    }
+    let sig = tcx.fn_sig(def).instantiate_identity().skip_binder();
+    !sig.c_variadic && sig.output() == tcx.types.i32
+}
+
 // Only repeat projections rooted at a local variable or reference.
 pub(super) fn record_place(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
     match e.kind {
@@ -32,36 +42,38 @@ impl<'tcx> TransformVisitor<'tcx> {
         Some((expr_to_parenthesized_string(place), ty))
     }
 
+    fn optional_time_record(&self, arg: &Expr) -> Option<(String, rustc_middle::ty::Ty<'tcx>)> {
+        let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, self.tcx)?;
+        let id = local_id(utils::hir::optional_reborrow(self.tcx, expr)?)?;
+        let hir::Node::Pat(pat) = self.tcx.hir_node(id) else { return None };
+        if !matches!(pat.kind, hir::PatKind::Binding(hir::BindingMode::MUT, ..)) {
+            return None;
+        }
+        let ty = self.tcx.typeck(id.owner).node_type(id);
+        let TyKind::Adt(adt, values) = ty.kind() else { return None };
+        if !utils::ir::is_option(adt.did(), self.tcx) {
+            return None;
+        }
+        let TyKind::Ref(_, inner, Mutability::Mut) = values.type_at(0).kind() else {
+            return None;
+        };
+        Some((format!("{}.as_deref_mut()", self.tcx.hir_name(id)), *inner))
+    }
+
     // The caller owns a C time record. Copy its fields rather than relying on
     // the layout of rustix's native time type.
-    fn time_record(&self, call: &str, arg: &Expr, output: bool) -> Option<String> {
+    fn time_record(&self, call: &str, arg: &Expr) -> Option<String> {
+        let (place, ty) = self.record_argument(arg, true).or_else(|| {
+            // Unlike the nullable remainder of a sleep, a clock query
+            // requires a writable output record.
+            let (option, inner) = self.optional_time_record(arg)?;
+            Some((format!("(*{option}.unwrap())"), inner))
+        })?;
         let record = if call == "gettimeofday" {
             "timeval"
         } else {
             "timespec"
         };
-        let (place, ty) = self.record_argument(arg, output).or_else(|| {
-            // A clock query requires a writable output record. The
-            // pointer pass can forward it through an optional reborrow.
-            // nanosleep also accepts a null remainder, so leave it alone.
-            if call == "nanosleep" {
-                return None;
-            }
-            let expr = self.ast_to_hir.get_expr(unwrap_paren(arg).id, self.tcx)?;
-            let id = local_id(utils::hir::optional_reborrow(self.tcx, expr)?)?;
-            let ty = self.tcx.typeck(id.owner).node_type(id);
-            let TyKind::Adt(adt, values) = ty.kind() else { return None };
-            if !utils::ir::is_option(adt.did(), self.tcx) {
-                return None;
-            }
-            let TyKind::Ref(_, inner, Mutability::Mut) = values.type_at(0).kind() else {
-                return None;
-            };
-            Some((
-                format!("(*{}.as_deref_mut().unwrap())", self.tcx.hir_name(id)),
-                *inner,
-            ))
-        })?;
         let TyKind::Adt(adt, _) = ty.kind() else { return None };
         if !adt.is_struct() || self.tcx.item_name(adt.did()).as_str() != record {
             return None;
@@ -80,7 +92,7 @@ impl<'tcx> TransformVisitor<'tcx> {
                     _ => return None,
                 };
                 (
-                    self.time_record(name, second, true)?,
+                    self.time_record(name, second)?,
                     clock,
                     "tv_nsec = ___time.tv_nsec",
                 )
@@ -90,37 +102,12 @@ impl<'tcx> TransformVisitor<'tcx> {
                     return None;
                 }
                 (
-                    self.time_record(name, first, true)?,
+                    self.time_record(name, first)?,
                     "Realtime",
                     "tv_usec = (___time.tv_nsec / 1000)",
                 )
             }
-            "nanosleep" => {
-                let req = self.time_record(name, first, false)?;
-                let rem = self.time_record(name, second, true)?;
-                self.rustix_features.insert("thread");
-                self.nix = true;
-                return Some(expr!(
-                    r#"{{
-                    let ___request = ::rustix::thread::Timespec {{
-                        tv_sec: {req}.tv_sec as _, tv_nsec: {req}.tv_nsec as _
-                    }};
-                    match ::rustix::thread::nanosleep(&___request) {{
-                        ::rustix::thread::NanosleepRelativeResult::Ok => 0i32,
-                        ::rustix::thread::NanosleepRelativeResult::Interrupted(___time) => {{
-                            {rem}.tv_sec = ___time.tv_sec as _;
-                            {rem}.tv_nsec = ___time.tv_nsec as _;
-                            ::nix::errno::Errno::EINTR.set();
-                            -1i32
-                        }}
-                        ::rustix::thread::NanosleepRelativeResult::Err(error) => {{
-                            ::nix::errno::Errno::set_raw(error.raw_os_error());
-                            -1i32
-                        }}
-                    }}
-                }}"#
-                ));
-            }
+            "nanosleep" => return self.nanosleep(first, second),
             _ => return None,
         };
         self.rustix_features.insert("time");
@@ -136,6 +123,14 @@ impl<'tcx> TransformVisitor<'tcx> {
 
     pub(super) fn signal_call(&mut self, name: &str, args: &[P<Expr>]) -> Option<Expr> {
         let result = match (name, args) {
+            ("__libc_current_sigrtmin" | "__libc_current_sigrtmax", []) => {
+                self.nix = true;
+                return Some(if name == "__libc_current_sigrtmin" {
+                    expr!("::nix::libc::SIGRTMIN()")
+                } else {
+                    expr!("::nix::libc::SIGRTMAX()")
+                });
+            }
             ("kill", [pid, sig]) if self.ast_to_hir.constant_int(sig, self.tcx) == Some(0) => {
                 let pid = pprust::expr_to_string(pid);
                 expr!(
@@ -795,5 +790,41 @@ impl TransformVisitor<'_> {
             _ => return None,
         };
         Some(expr!("({result}.map_or(-1i32, |_| 0i32))"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::run_test;
+
+    #[test]
+    fn realtime_bounds_use_the_runtime_c_library() {
+        let input = r#"
+extern "C" {
+    fn __libc_current_sigrtmin() -> i32;
+    fn __libc_current_sigrtmax() -> i32;
+}
+unsafe fn bounds() -> (i32, i32) {
+    (__libc_current_sigrtmin(), __libc_current_sigrtmax())
+}
+"#;
+        let res = run_test(
+            input,
+            &["::nix::libc::SIGRTMIN()", "::nix::libc::SIGRTMAX()"],
+            &["__libc_current_sigrtmin(),"],
+        );
+        assert!(res.nix && !res.nix_signal);
+        let other = input
+            .replace(
+                "fn __libc_current_sigrtmin",
+                r#"#[link_name = "custom"] fn __libc_current_sigrtmin"#,
+            )
+            .replace("sigrtmax() -> i32", "sigrtmax() -> i64")
+            .replace("(i32, i32)", "(i32, i64)");
+        run_test(
+            &other,
+            &["__libc_current_sigrtmin(), __libc_current_sigrtmax()"],
+            &["::nix::libc"],
+        );
     }
 }

@@ -249,13 +249,11 @@ impl Rewrite<'_, '_> {
             return None;
         }
         let key = text(utils::ast::unwrap_cast_and_paren(args.first()?));
-        Some(expr!(
-            "::std::env::var_os(
-             <::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
-             ::std::ffi::CStr::from_bytes_until_nul({key}).unwrap().to_bytes()))
-             .map(|s| ::std::os::unix::ffi::OsStringExt::into_vec(s).into_iter()
-               .map(|b| b as i8).chain([0]).collect::<Vec<i8>>()).unwrap_or_default()"
-        ))
+        let key = format!(
+            "<::std::ffi::OsStr as ::std::os::unix::ffi::OsStrExt>::from_bytes(
+             ::std::ffi::CStr::from_bytes_until_nul({key}).unwrap().to_bytes())"
+        );
+        Some(expr!("{}", env_values::value_bytes(&key)))
     }
 
     // Keep the environment value alive while the search cursor advances.

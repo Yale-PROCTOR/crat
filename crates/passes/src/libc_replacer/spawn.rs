@@ -3,6 +3,7 @@ use rustc_hir::ExprKind as E;
 use utils::hir::{foreign_name, is_null_pointer, local_id};
 
 use super::*;
+mod child_env;
 mod search;
 pub(super) use search::table_size;
 
@@ -74,7 +75,8 @@ fn table_entry<'a>(e: &'a hir::Expr<'a>) -> Option<(LocalDefId, &'a hir::Expr<'a
 pub(super) fn inherited(tcx: TyCtxt<'_>, e: &hir::Expr<'_>) -> bool {
     matches!(uncast(e).kind, E::Path(hir::QPath::Resolved(_, p))
         if matches!(p.res, Res::Def(DefKind::Static { .. }, d)
-            if tcx.is_foreign_item(d) && tcx.item_name(d).as_str() == "environ"))
+            if tcx.is_foreign_item(d)
+                && tcx.codegen_fn_attrs(d).link_name.unwrap_or_else(|| tcx.item_name(d)).as_str() == "environ"))
 }
 
 #[derive(Default)]
@@ -606,7 +608,7 @@ impl Plan {
 }
 
 struct Rewrite<'a, 'tcx> {
-    replacements: &'a FxHashMap<HirId, Expr>,
+    replacements: &'a mut FxHashMap<HirId, Expr>,
     views: &'a mut FxHashMap<HirId, String>,
     tcx: TyCtxt<'tcx>,
     map: &'a utils::ir::AstToHir,
@@ -642,7 +644,7 @@ impl TransformVisitor<'_> {
         let mut rewrite = Rewrite {
             tcx: self.tcx,
             map: &self.ast_to_hir,
-            replacements: &self.replacements,
+            replacements: &mut self.replacements,
             views: &mut self.option_views,
             plan,
             unresolved: false,
@@ -652,6 +654,13 @@ impl TransformVisitor<'_> {
         Visitor::visit_crate(&mut rewrite, krate);
         if rewrite.unresolved || !rewrite.plan.slice_arguments.is_empty() {
             return;
+        }
+        if let Some((id, capture, edits)) =
+            rewrite.child_environment(krate, exports, &mut self.bytemuck)
+        {
+            self.before_statements.insert(id, capture);
+            rewrite.replacements.extend(edits);
+            self.nix = true;
         }
         self.bytemuck = true;
         self.nix_process = true;
@@ -774,7 +783,13 @@ impl Rewrite<'_, '_> {
         ))
     }
 
-    fn spawn_call(&self, name: &str, hargs: &[hir::Expr<'_>], args: &[P<Expr>]) -> Option<Expr> {
+    fn spawn_call(
+        &self,
+        name: &str,
+        hargs: &[hir::Expr<'_>],
+        args: &[P<Expr>],
+        child_env: bool,
+    ) -> Option<Expr> {
         let [pid, file, actions, attr, argv, env] = hargs else { return None };
         let [_, path, _, _, command, table] = args else { return None };
         let pid_name = self.tcx.hir_name(base(pid)?);
@@ -812,7 +827,9 @@ impl Rewrite<'_, '_> {
             ).collect::<Vec<_>>()"
             )
         };
-        let table = if inherited(self.tcx, env) {
+        let table = if child_env {
+            "&___child_environment".to_owned()
+        } else if inherited(self.tcx, env) {
             format!("&{}", inherited_environment())
         } else {
             text(self.replacements.get(&env.hir_id).unwrap_or(table))
@@ -992,7 +1009,7 @@ impl MutVisitor for Rewrite<'_, '_> {
                 if let Some(name) = foreign_name(self.tcx, h) {
                     let edit = match name.as_str() {
                         "posix_spawn" | "posix_spawnp" => {
-                            self.spawn_call(name.as_str(), hargs, args)
+                            self.spawn_call(name.as_str(), hargs, args, false)
                         }
                         _ => self.object_call(name.as_str(), hargs, args),
                     };

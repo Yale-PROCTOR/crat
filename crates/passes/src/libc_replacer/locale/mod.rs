@@ -294,27 +294,16 @@ pub(super) fn rewrite(v: &mut TransformVisitor<'_>, krate: &mut Crate, exports: 
         v.replacements.insert(id, expr!("{{ {setup} }}"));
     }
     v.proctor_libc |= characters || !setup.is_empty();
-    if !views.returns.is_empty() {
-        Returns(&v.ast_to_hir, views.returns).visit_crate(krate);
-    }
+    v.return_types.extend(
+        views
+            .returns
+            .into_iter()
+            .map(|id| (id, utils::ty!("&'static [i8]"))),
+    );
     v.binding_types.extend(views.types);
     v.replacements.extend(views.edits);
     v.option_views.extend(views.bytes);
     krate.items.extend(items);
-}
-
-struct Returns<'a>(&'a utils::ir::AstToHir, FxHashSet<LocalDefId>);
-
-impl MutVisitor for Returns<'_> {
-    fn visit_item(&mut self, item: &mut Item) {
-        if let ItemKind::Fn(f) = &mut item.kind
-            && let Some(id) = self.0.global_map.get(&item.id)
-            && self.1.contains(id)
-        {
-            f.sig.decl.output = FnRetTy::Ty(P(utils::ty!("&'static [i8]")));
-        }
-        mut_visit::walk_item(self, item);
-    }
 }
 
 #[derive(Default)]
@@ -328,11 +317,8 @@ struct Views {
 // The pointer pass may already have built a null-checked slice with a
 // placeholder length. Use the real NUL-terminated bytes at that boundary.
 fn checked_block(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {
-    let hir::Node::LetStmt(local) = tcx.parent_hir_node(id) else { return None };
-    let hir::Node::Stmt(stmt) = tcx.parent_hir_node(local.hir_id) else { return None };
-    let hir::Node::Block(block) = tcx.parent_hir_node(stmt.hir_id) else { return None };
-    let (read, 2_000_000) = spawn::null_checked_slice(tcx, block.expr?)? else { return None };
-    (block.stmts.len() == 1 && read == local.pat.hir_id).then(|| tcx.parent_hir_id(block.hir_id))
+    let (block, false) = paths::checked_slice(tcx, id)? else { return None };
+    Some(block)
 }
 
 fn binding(tcx: TyCtxt<'_>, id: HirId) -> Option<HirId> {

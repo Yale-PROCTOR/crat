@@ -1,7 +1,4 @@
-use rustc_ast::{
-    visit::{self, Visitor},
-    *,
-};
+use rustc_ast::*;
 use rustc_ast_pretty::pprust;
 use rustc_hir::{self as hir};
 use rustc_middle::ty;
@@ -32,7 +29,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         Some(utils::expr!("::std::env::var_os({key}).{method}()"))
     }
 
-    fn environment_key(&mut self, arg: &Expr) -> Option<String> {
+    pub(super) fn environment_key(&mut self, arg: &Expr) -> Option<String> {
         let value = utils::ast::unwrap_cast_and_paren(arg);
         if let Some(hir::Expr {
             kind: hir::ExprKind::Lit(lit),
@@ -156,22 +153,57 @@ impl<'tcx> super::TransformVisitor<'tcx> {
 
     pub fn transform_strncpy(&mut self, s1: &Expr, s2: &Expr, n: &Expr) -> Option<Expr> {
         let n_str = pprust::expr_to_string(n);
-        let (dst_array, _) = utils::ir::array_of_as_ptr(s1, &self.ast_to_hir, self.tcx)?;
-        if self.expr_contains_static(dst_array) {
+        if super::mem_utils::shared_address(s1) || self.aliased_copy(s1, s2) {
             return None;
         }
-        let dst = self.c_byte_slice_mut(s1)?;
+        let dst = self.byte_slice(s1, false, ByteAccess::WriteInPlace)?;
         let src = self.c_byte_slice(s2)?;
         Some(utils::expr!(
-            "{{ let ___n = ({n_str}) as usize; let ___dst = &mut ({dst})[..___n]; let ___src = &({src})[..]; let ___len = ___src.iter().position(|&___c| ___c == 0).map_or(___src.len(), |___i| ___i + 1).min(___n); ___dst.fill(0); ___dst[..___len].copy_from_slice(&___src[..___len]); }}"
+            "{{
+                let ___n = ({n_str}) as usize;
+                match ({dst}, {src}) {{
+                    (___dst, ___src) => {{
+                        let ___dst = &mut ___dst[..___n];
+                        let ___len = ___src.iter().take(___n).position(|&___c| ___c == 0)
+                            .unwrap_or(___src.len().min(___n));
+                        ___dst.fill(0);
+                        ___dst[..___len].copy_from_slice(&___src[..___len]);
+                    }}
+                }}
+            }}"
         ))
+    }
+
+    // A shared input cannot borrow the same owner as a mutable destination.
+    // Resolve projections back to a binding or static, including the cursor
+    // reborrows and sliced arrays emitted by the pointer pass.
+    pub(super) fn aliased_copy(&self, dst: &Expr, src: &Expr) -> bool {
+        use hir::ExprKind as E;
+        let root = |arg: &Expr| {
+            let mut current = self
+                .ast_to_hir
+                .get_expr(utils::ast::unwrap_paren(arg).id, self.tcx)?;
+            loop {
+                current = match utils::hir::lhs_base(current).kind {
+                    E::Cast(inner, _)
+                    | E::AddrOf(_, _, inner)
+                    | E::Unary(hir::UnOp::Deref, inner)
+                    | E::Call(_, [inner])
+                    | E::MethodCall(_, inner, _, _) => inner,
+                    E::Path(hir::QPath::Resolved(_, path)) => return Some(path.res),
+                    _ => return None,
+                };
+            }
+        };
+        root(dst).zip(root(src)).is_some_and(|(a, b)| a == b)
     }
 
     pub(super) fn transform_string(&mut self, name: &str, args: &[ptr::P<Expr>]) -> Option<Expr> {
         let [first, second, rest @ ..] = args else { return None };
         let n = rest.first().map(|e| pprust::expr_to_string(e));
         match name {
-            "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" => {
+            "strspn" | "strcspn" if !rest.is_empty() => None,
+            "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strspn" | "strcspn" => {
                 let left = self.c_char_slice(first)?;
                 let right = self.c_char_slice(second)?;
                 let count = n.map_or_else(String::new, |n| format!(", ({n}) as usize"));
@@ -180,7 +212,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                 ))
             }
             "strcpy" | "strcat" | "strncat" => {
-                if same_ptr_receiver_root(first, second) {
+                if self.aliased_copy(first, second) {
                     return None;
                 }
                 let dst = self.byte_slice(first, true, ByteAccess::WriteInPlace)?;
@@ -269,81 +301,94 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             ))
         }
     }
+}
 
-    pub fn transform_strcspn(&mut self, s1: &Expr, s2: &Expr) -> Option<Expr> {
-        let s1 = self.c_byte_slice(s1)?;
-        let s2 = self.c_byte_slice(s2)?;
-        Some(utils::expr!(
-            "std::ffi::CStr::from_bytes_until_nul({s1}).unwrap().to_bytes().iter().take_while(
-                |c| !std::ffi::CStr::from_bytes_until_nul({s2}).unwrap().to_bytes().contains(c)
-            ).count()"
-        ))
-    }
+#[cfg(test)]
+mod tests {
+    use super::super::tests::run_test;
 
-    fn expr_contains_static(&self, expr: &Expr) -> bool {
-        struct Finder<'a, 'tcx> {
-            ast_to_hir: &'a utils::ir::AstToHir,
-            tcx: ty::TyCtxt<'tcx>,
-            found: bool,
+    #[test]
+    fn string_span_views_borrow_the_input_and_set_once() {
+        let result = run_test(
+            r#"
+extern "C" {
+    fn strspn(s:*const i8, accept:*const i8) -> usize;
+    fn strcspn(s:*const i8, reject:*const i8) -> usize;
+}
+fn input(n:i8) -> [i8;3] { [n, -1, 0] }
+unsafe fn run(bytes:&[i8], start:usize, p:*const i8) {
+    let _ = strspn(bytes[start..].as_ptr(), b"01\0" as *const u8 as *const i8);
+    let _ = strcspn(input(3).as_ptr(), input(4).as_ptr());
+    let _ = strspn(p, bytes.as_ptr());
+    let _ = strcspn(bytes.as_ptr(), p);
+}
+"#,
+            &[
+                "::proctor_libc::strspn(",
+                "::proctor_libc::strcspn(",
+                "strspn(p,",
+                "strcspn(bytes.as_ptr(), p)",
+            ],
+            &["from_bytes_until_nul", "take_while"],
+        );
+        for call in ["input(3)", "input(4)"] {
+            assert_eq!(result.code.matches(call).count(), 1, "{}", result.code);
         }
+    }
 
-        impl<'ast, 'tcx> Visitor<'ast> for Finder<'_, 'tcx> {
-            fn visit_expr(&mut self, expr: &'ast Expr) {
-                if self.found {
-                    return;
-                }
-                if utils::ir::bytes::expr_is_static_path(expr, self.ast_to_hir, self.tcx) {
-                    self.found = true;
-                    return;
-                }
-                visit::walk_expr(self, expr);
-            }
+    #[test]
+    fn direct_static_copy_finishes_before_its_mutable_borrow_ends() {
+        let result = run_test(
+            r#"
+extern "C" { fn strncpy(out:*mut i8, src:*const i8, n:usize) -> *mut i8; }
+static mut CACHE: [i8;32] = [0;32];
+fn value(v:i8)->[i8;2] { [v,0] }
+fn limit(n:usize)->usize { n }
+unsafe fn update() {
+    strncpy(CACHE.as_mut_ptr(), value(4).as_ptr(), limit(12));
+}
+"#,
+            &[
+                "&mut (CACHE)",
+                "___dst.fill(0)",
+                "copy_from_slice",
+                ".take(___n)",
+            ],
+            &["strncpy(CACHE."],
+        );
+        for arg in ["limit(12)", "value(4)"] {
+            assert_eq!(result.code.matches(arg).count(), 1, "{}", result.code);
         }
-
-        let mut finder = Finder {
-            ast_to_hir: &self.ast_to_hir,
-            tcx: self.tcx,
-            found: false,
-        };
-        finder.visit_expr(expr);
-        finder.found
-    }
-}
-
-fn same_ptr_receiver_root(s1: &Expr, s2: &Expr) -> bool {
-    ptr_receiver_root(s1)
-        .zip(ptr_receiver_root(s2))
-        .is_some_and(|(s1, s2)| s1 == s2)
-}
-
-fn ptr_receiver_root(s: &Expr) -> Option<String> {
-    let ExprKind::MethodCall(call) = &utils::ast::unwrap_cast_and_paren(s).kind else {
-        return None;
-    };
-    let name = call.seg.ident.name.as_str();
-    if name != "as_mut_ptr" && name != "as_ptr" {
-        return None;
     }
 
-    let receiver = pprust::expr_to_string(&call.receiver);
-    leading_ident(&receiver).map(str::to_string)
+    #[test]
+    fn result_users_and_shared_owners_keep_the_original_calls() {
+        let result = run_test(
+            r#"
+extern "C" {
+    fn strncpy(out:*mut i8, src:*const i8, n:usize)->*mut i8;
+    fn strcpy(out:*mut i8, src:*const i8)->*mut i8;
 }
-
-fn leading_ident(s: &str) -> Option<&str> {
-    let s = s.trim_start().trim_start_matches('(').trim_start();
-    let mut chars = s.char_indices();
-    let (_, first) = chars.next()?;
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return None;
+static mut CACHE: [i8;32]=[0;32];
+static mut TABLE: [[i8;16]; 2] = [[0;16]; 2];
+fn suffix(s:&[i8])->&[i8]{ &s[8..] }
+unsafe fn update(buf:&mut [i8], src:&[i8])->*mut i8 {
+    strncpy(CACHE.as_mut_ptr(), (&CACHE)[8..].as_ptr(), 4);
+    strncpy(TABLE[0].as_mut_ptr(), TABLE[1].as_ptr(), 4);
+    strncpy(buf.as_mut_ptr(), (&*buf)[8..].as_ptr(), 4);
+    strncpy(buf.as_mut_ptr(), suffix(buf).as_ptr(), 4);
+    strcpy(buf.as_mut_ptr(), (&*buf)[8..].as_ptr());
+    strncpy(CACHE.as_mut_ptr(), src.as_ptr(), 4)
+}
+"#,
+            &["strncpy(buf.", "strcpy(buf.", "strncpy(TABLE[0]."],
+            &["copy_from_slice", "::proctor_libc::strcpy"],
+        );
+        assert_eq!(
+            result.code.matches("strncpy(CACHE.").count(),
+            2,
+            "{}",
+            result.code
+        );
     }
-    let end = chars
-        .find_map(|(i, c)| {
-            if c == '_' || c.is_ascii_alphanumeric() {
-                None
-            } else {
-                Some(i)
-            }
-        })
-        .unwrap_or(s.len());
-    Some(&s[..end])
 }

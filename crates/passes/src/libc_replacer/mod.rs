@@ -21,12 +21,14 @@ use utils::{
 
 use crate::libc_replacer::errno::ErrorCode;
 
+mod env_values;
 mod environment;
 mod errno;
 mod getopt;
 mod locale;
 mod mem_utils;
 mod owned_strings;
+mod paths;
 mod resource;
 mod signal;
 mod spawn;
@@ -91,6 +93,8 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         nix_resource: false,
         nix_process: false,
         binding_types: FxHashMap::default(),
+        return_types: FxHashMap::default(),
+        remove_casts: FxHashSet::default(),
         rustix_features: Default::default(),
         fastrand: false,
         errno_calls,
@@ -104,10 +108,12 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         forwarding: Default::default(),
     };
     visitor.collect_forwarders(&krate, exports);
+    visitor.collect_sleep_forwarders(&krate, exports);
     visitor.signal_dispositions(&mut krate);
     let spawns = spawn::Plan::collect(&visitor, &krate, exports);
     visitor.recover_getopt(&mut krate, exports, spawns.as_ref());
     let regex = visitor.recover_owned_strings(&mut krate, exports, spawns.as_ref());
+    visitor.recover_paths(&krate, exports);
     crate::void_replacer::recover_sorts(tcx, exports, &visitor.ast_to_hir, &mut krate);
     if let Some(plan) = spawns {
         visitor.recover_spawn(&mut krate, exports, plan);
@@ -157,6 +163,8 @@ struct TransformVisitor<'tcx> {
     nix_resource: bool,
     nix_process: bool,
     binding_types: FxHashMap<HirId, Ty>,
+    return_types: FxHashMap<LocalDefId, Ty>,
+    remove_casts: FxHashSet<HirId>,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
     errno_calls: errno::ErrnoCalls,
@@ -280,6 +288,11 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             self.current_fn_has_raw_deref =
                 fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx, &self.errno_calls);
+            if let Some(id) = self.ast_to_hir.global_map.get(&item.id)
+                && let Some(ty) = self.return_types.remove(id)
+            {
+                f.sig.decl.output = FnRetTy::Ty(P(ty));
+            }
             if !self.binding_types.is_empty()
                 && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
             {
@@ -324,6 +337,11 @@ impl MutVisitor for TransformVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) {
+        if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
+            && self.remove_casts.remove(id)
+        {
+            *expr = utils::ast::unwrap_cast_and_paren(expr).clone();
+        }
         self.counter_word(expr);
         if let Some(id) = self.ast_to_hir.local_map.get(&expr.id)
             && let Some(mut replacement) = self.replacements.remove(id)
@@ -336,7 +354,7 @@ impl MutVisitor for TransformVisitor<'_> {
         }
         if let Some(search) = self
             .memchr_suffix(expr)
-            .or_else(|| self.memchr_distance(expr))
+            .or_else(|| self.byte_distance(expr))
         {
             *expr = search;
             return;
@@ -376,6 +394,11 @@ impl MutVisitor for TransformVisitor<'_> {
             && let Some(bytes) = self.c_byte_slice(arg)
         {
             *expr = expr!("::std::ffi::CStr::from_bytes_until_nul({bytes}).unwrap()");
+            return;
+        }
+
+        if let Some(index) = self.literal_byte(expr) {
+            *expr = index;
             return;
         }
 
@@ -540,16 +563,11 @@ impl MutVisitor for TransformVisitor<'_> {
                 }
                 "strncpy" => {
                     if let Some(hir_expr) = self.ast_to_hir.get_expr(expr.id, self.tcx)
+                        && foreign_name(self.tcx, hir_expr).is_some()
                         && discards_call_result(self.tcx, hir_expr.hir_id)
                         && let [arg1, arg2, arg3] = args.as_slice()
                         && let Some(e) = self.transform_strncpy(arg1, arg2, arg3)
                     {
-                        *expr = e;
-                    }
-                }
-                "strcspn" => {
-                    let [arg1, arg2] = args.as_slice() else { panic!() };
-                    if let Some(e) = self.transform_strcspn(arg1, arg2) {
                         *expr = e;
                     }
                 }
@@ -792,6 +810,34 @@ fn assert_condition(stmt: &Stmt) -> Option<&Expr> {
 }
 
 impl TransformVisitor<'_> {
+    // C2Rust represents &table[i] as &*p.offset(i). Only index a byte
+    // literal when the pointer step actually counts single bytes.
+    fn literal_byte(&mut self, value: &Expr) -> Option<Expr> {
+        let ExprKind::Unary(UnOp::Deref, ptr) = &value.kind else { return None };
+        let ExprKind::MethodCall(step) = &unwrap_paren(ptr).kind else { return None };
+        let [index] = step.args.as_slice() else { return None };
+        if !matches!(step.seg.ident.as_str(), "offset" | "add")
+            || utils::ir::bytes::byte_literal(&step.receiver).is_none()
+        {
+            return None;
+        }
+        let source = self.ast_to_hir.get_expr(step.receiver.id, self.tcx)?;
+        let ty = self.tcx.typeck(source.hir_id.owner).expr_ty(source);
+        let TyKind::RawPtr(elem, Mutability::Not) = *ty.kind() else { return None };
+        if (elem != self.tcx.types.i8 && elem != self.tcx.types.u8)
+            || self.tcx.hir_is_inside_const_context(source.hir_id)
+        {
+            return None;
+        }
+        let table = self.byte_slice(
+            &step.receiver,
+            elem == self.tcx.types.i8,
+            utils::ir::bytes::ByteAccess::Read,
+        )?;
+        let i = pprust::expr_to_string(index);
+        Some(expr!("({table})[({i}) as usize]"))
+    }
+
     fn transform_library_call(
         &mut self,
         id: NodeId,
@@ -844,7 +890,11 @@ impl TransformVisitor<'_> {
                 self.rustix_features.insert("param");
                 return Some(expr!("::rustix::param::page_size() as i32"));
             }
-            "kill" | "raise" | "pause" => return self.signal_call(name, args),
+            "kill" | "raise" | "pause" | "__libc_current_sigrtmin" | "__libc_current_sigrtmax"
+                if unix::c_int_function(self.tcx, def, name) =>
+            {
+                return self.signal_call(name, args);
+            }
             "waitpid" => return self.wait_for_child(args),
             "wait3" => return self.wait_with_usage(args),
             "getrusage" => {
@@ -855,7 +905,11 @@ impl TransformVisitor<'_> {
                 let usage = self.child_usage(out, "0i32")?;
                 return Some(expr!("{usage}"));
             }
-            "clock_gettime" | "gettimeofday" | "nanosleep" => return self.clock_call(name, args),
+            "clock_gettime" | "gettimeofday" | "nanosleep"
+                if unix::c_int_function(self.tcx, def, name) =>
+            {
+                return self.clock_call(name, args);
+            }
             "clock" if args.is_empty() => {
                 self.rustix_features.insert("time");
                 // POSIX clock_t counts microseconds of process CPU time.
@@ -911,6 +965,21 @@ impl TransformVisitor<'_> {
             }
             "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" | "strcpy" | "strcat"
             | "strncat" | "strchr" | "strrchr" | "strstr" => self.transform_string(name, args)?,
+            "strspn" | "strcspn" => {
+                let sig = self.tcx.fn_sig(def).instantiate_identity().skip_binder();
+                if utils::hir::foreign_c_symbol(self.tcx, def)?.as_str() != name || sig.c_variadic {
+                    return None;
+                }
+                let count = self.transform_string(name, args)?;
+                // C2Rust can spell size_t as the platform's unsigned long.
+                match sig.output() {
+                    ty if ty == self.tcx.types.usize => count,
+                    ty if ty == self.tcx.types.u64 => {
+                        expr!("({} as u64)", pprust::expr_to_string(&count))
+                    }
+                    _ => return None,
+                }
+            }
             "memchr" | "rawmemchr" => self.transform_memchr(name, args)?,
             "memrchr" => return self.transform_memchr(name, args),
             "memcmp" => self.transform_memcmp(&args[0], &args[1], &args[2])?,

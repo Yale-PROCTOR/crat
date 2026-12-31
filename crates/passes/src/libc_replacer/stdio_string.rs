@@ -114,19 +114,41 @@ impl<'tcx> super::TransformVisitor<'tcx> {
             // C2Rust also emits string constants as signed byte arrays.
             let tcx = self.tcx;
             let expr = self.ast_to_hir.get_expr(value.id, tcx)?;
-            let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = expr.kind else { return None };
-            let Res::Def(DefKind::Const, def) = path.res else { return None };
             let ty::Array(elem, _) = tcx.typeck(expr.hir_id.owner).expr_ty(expr).kind() else {
                 return None;
             };
             if *elem != tcx.types.i8 && *elem != tcx.types.u8 {
                 return None;
             }
-            let alloc = tcx.const_eval_poly_to_alloc(def).ok()?;
-            let data = tcx.global_alloc(alloc.alloc_id).unwrap_memory().inner();
-            data.get_bytes_strip_provenance(&tcx, (rustc_abi::Size::ZERO..data.size()).into())
-                .ok()?
-                .to_vec()
+            match expr.kind {
+                hir::ExprKind::Array(values) => values
+                    .iter()
+                    .map(|v| {
+                        let mut e = v;
+                        while let hir::ExprKind::Cast(inner, _) = e.kind {
+                            e = inner;
+                        }
+                        let hir::ExprKind::Lit(lit) = e.kind else { return None };
+                        match lit.node {
+                            rustc_ast::LitKind::Byte(b) => Some(b),
+                            rustc_ast::LitKind::Int(n, _) => Some(n.0 as u8),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
+                    let Res::Def(DefKind::Const, def) = path.res else { return None };
+                    let alloc = tcx.const_eval_poly_to_alloc(def).ok()?;
+                    let data = tcx.global_alloc(alloc.alloc_id).unwrap_memory().inner();
+                    data.get_bytes_strip_provenance(
+                        &tcx,
+                        (rustc_abi::Size::ZERO..data.size()).into(),
+                    )
+                    .ok()?
+                    .to_vec()
+                }
+                _ => return None,
+            }
         };
         bytes.truncate(bytes.iter().position(|&b| b == 0)?);
         Some(bytes)

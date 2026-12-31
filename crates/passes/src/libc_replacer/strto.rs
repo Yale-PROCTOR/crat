@@ -5,6 +5,8 @@ use rustc_middle::ty::{TyCtxt, TyKind};
 
 use super::{foreign_name, local_id, parent_expr};
 
+mod position_reads;
+
 #[derive(Clone, Copy)]
 pub(super) enum EndView {
     Byte,
@@ -87,7 +89,15 @@ impl super::TransformVisitor<'_> {
                 return None;
             }
         }
-        let binding = stmt.pat.hir_id;
+        let view = self.promote_end_view(stmt.pat.hir_id, uses);
+        if view.is_none() {
+            self.collect_position_reads(stmt, uses);
+        }
+        view
+    }
+
+    fn promote_end_view(&mut self, binding: HirId, uses: &[HirId]) -> Option<EndView> {
+        let tcx = self.tcx;
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut positions = Vec::new();

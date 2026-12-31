@@ -1155,3 +1155,36 @@ unsafe fn run(s: &[u8]) { apply(copy, s); }
         );
     }
 }
+
+#[test]
+fn end_pointer_callbacks_require_safe_local_targets() {
+    let code = r#"
+type Parse = unsafe extern "C" fn(&[i8], Option<&mut *mut i8>) -> f64;
+unsafe extern "C" fn convert(s: &[i8], out: Option<&mut *mut i8>) -> f64 {
+    if let Some(p) = out { *p = s.as_ptr().cast_mut(); }
+    0.0
+}
+unsafe fn call(s: &[i8], f: Option<Parse>) -> f64 {
+    let mut end = std::ptr::null_mut();
+    f.expect("convert")(s, Some(&mut end))
+}
+unsafe fn run(s: &[i8]) -> f64 { call(s, Some(convert as Parse)) }
+"#;
+    run_extern_c_test(
+        code,
+        &["type Parse = extern \"C\" fn", "f.expect(\"convert\")"],
+        &["unsafe"],
+    );
+    for other in [
+        code.replace("unsafe fn call(", "pub unsafe fn call("),
+        code.replace("    0.0", "    *s.as_ptr() as f64"),
+        format!("{code} struct Escaped {{ f: Parse }}"),
+        format!("{code} unsafe fn incoming(f: Option<Parse>) {{ call(&[], f); }}"),
+    ] {
+        run_extern_c_test(
+            &other,
+            &["type Parse = unsafe extern \"C\" fn", "unsafe fn call"],
+            &[],
+        );
+    }
+}

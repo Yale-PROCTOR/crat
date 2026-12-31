@@ -405,38 +405,28 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
-    // Subtracting the search result directly requires a match. Find its
-    // index within the searched suffix, retaining the untruncated length
-    // for comparison with the other suffix of the same buffer.
-    pub(super) fn memchr_distance(&self, expr: &Expr) -> Option<Expr> {
+    // A search result and the terminator returned by stpcpy both describe
+    // positions in the original allocation. Compute the remaining length at
+    // that position, then compare it with the independently evaluated origin.
+    pub(super) fn byte_distance(&mut self, expr: &Expr) -> Option<Expr> {
         let ExprKind::MethodCall(step) = &expr.kind else { return None };
         if step.seg.ident.as_str() != "offset_from" {
             return None;
         }
         let [base] = &step.args[..] else { return None };
-        let search = unwrap_cast_and_paren(&step.receiver);
-        let ExprKind::Call(_, args) = &search.kind else { return None };
-        let [input, needle, rest @ ..] = &args[..] else { return None };
-        let call = self.ast_to_hir.get_expr(search.id, self.tcx)?;
-        let name = utils::hir::foreign_name(self.tcx, call)?;
-        let (find, range) = match (name.as_str(), rest) {
-            ("rawmemchr", []) => ("position", String::new()),
-            ("memchr" | "memrchr", [n]) => (
-                if name.as_str() == "memchr" {
-                    "position"
-                } else {
-                    "rposition"
-                },
-                format!("[..({}) as usize]", pprust::expr_to_string(n)),
-            ),
-            _ => return None,
-        };
+        let operation = unwrap_cast_and_paren(&step.receiver);
+        let ExprKind::Call(_, args) = &operation.kind else { return None };
+        let [first, second, rest @ ..] = &args[..] else { return None };
+        let call = self.ast_to_hir.get_expr(operation.id, self.tcx)?;
+        let name = utils::hir::foreign_c_symbol(self.tcx, utils::hir::called_function(call)?)?;
+        let name = name.as_str();
         let method = self.ast_to_hir.get_expr(expr.id, self.tcx)?;
         let hir::ExprKind::MethodCall(_, ptr, _, _) = method.kind else { return None };
         let ty::RawPtr(elem, _) = self.tcx.typeck(method.hir_id.owner).expr_ty(ptr).kind() else {
             return None;
         };
-        let start = self.array_of_ptr_or_offset(input, false)?;
+        let copy = name == "stpcpy";
+        let start = self.array_of_ptr_or_offset(first, copy)?;
         let origin = self.array_of_ptr_or_offset(base, false)?;
         if !is_i8_or_u8(*elem, self.tcx)
             || !is_i8_or_u8(start.ty, self.tcx)
@@ -446,9 +436,42 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         {
             return None;
         }
-        let input = start.slice(false);
+        let input = start.slice(copy);
         let base = origin.slice(false);
-        let needle = pprust::expr_to_string(needle);
+        if copy {
+            if !rest.is_empty() || self.aliased_copy(first, second) {
+                return None;
+            }
+            let signed = start.ty == self.tcx.types.i8;
+            let source = self.byte_slice(second, signed, utils::ir::bytes::ByteAccess::Read)?;
+            // Match keeps a temporary cursor alive for the copy and ends
+            // its mutable borrow before evaluating the second pointer.
+            return Some(utils::expr!(
+                "{{
+                    let ___tail = match ({input}, {source}) {{
+                        (___dst, ___src) => {{
+                            let ___len = ___src.iter().position(|&b| b == 0).unwrap();
+                            ___dst[..=___len].copy_from_slice(&___src[..=___len]);
+                            ___dst.len() - ___len
+                        }}
+                    }};
+                    ({base}).len() as isize - ___tail as isize
+                }}"
+            ));
+        }
+        let (find, range) = match (name, rest) {
+            ("rawmemchr", []) => ("position", String::new()),
+            ("memchr" | "memrchr", [n]) => (
+                if name == "memchr" {
+                    "position"
+                } else {
+                    "rposition"
+                },
+                format!("[..({}) as usize]", pprust::expr_to_string(n)),
+            ),
+            _ => return None,
+        };
+        let needle = pprust::expr_to_string(second);
         Some(utils::expr!(
             "{{
             let ___bytes = {input};
@@ -822,7 +845,7 @@ impl<'tcx> super::TransformVisitor<'tcx> {
     }
 }
 
-fn shared_address(expr: &Expr) -> bool {
+pub(super) fn shared_address(expr: &Expr) -> bool {
     matches!(&unwrap_cast_and_paren(expr).kind,ExprKind::MethodCall(c) if c.seg.ident.as_str()=="as_ptr")
 }
 
@@ -988,4 +1011,87 @@ fn is_numeric_or_numeric_array(ty: ty::Ty<'_>) -> bool {
 
 fn is_i8_or_u8<'tcx>(ty: ty::Ty<'tcx>, tcx: ty::TyCtxt<'tcx>) -> bool {
     ty == tcx.types.i8 || ty == tcx.types.u8
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::super::tests::run_test;
+
+    #[test]
+    fn copied_terminator_uses_each_pointer_expression_once() {
+        let result = run_test(
+            r#"
+extern "C" { fn stpcpy(dst:*mut i8,src:*const i8) -> *mut i8; }
+fn at(n:usize)->usize { n }
+fn text(x:i8)->[i8;3] { [x,0,1] }
+unsafe fn append(dst:&mut [i8]) -> isize {
+    stpcpy(dst[at(1)..].as_mut_ptr(), text(2).as_ptr()).offset_from(dst[at(3)..].as_ptr())
+}
+"#,
+            &[
+                "copy_from_slice",
+                "..=___len",
+                ".len() as isize - ___tail as isize",
+            ],
+            &[".offset_from(", "stpcpy(dst["],
+        );
+        for arg in ["at(1)", "text(2)", "at(3)"] {
+            assert_eq!(result.code.matches(arg).count(), 1, "{}", result.code);
+        }
+    }
+
+    #[test]
+    fn copied_terminator_is_relative_to_the_original_or_shifted_cursor() {
+        run_test(
+            r#"
+extern "C" { fn stpcpy(dst:*mut i8,src:*const i8) -> *mut i8; }
+struct SliceCursorMut<'s,T>(&'s mut [T],usize);
+impl<T> SliceCursorMut<'_,T> {
+    fn as_deref_mut(&mut self)->SliceCursorMut<'_,T>{ SliceCursorMut(self.0,self.1) }
+    fn offset_by(mut self,n:isize)->Self{ self.1=self.1.wrapping_add_signed(n);self }
+    fn as_slice(&self)->&[T]{ &self.0[self.1..] }
+    fn as_slice_mut(&mut self)->&mut[T]{ &mut self.0[self.1..] }
+    fn as_ptr(&self)->*const T{ self.as_slice().as_ptr() }
+    fn as_mut_ptr(&mut self)->*mut T{ self.as_slice_mut().as_mut_ptr() }
+}
+struct SliceCursor<'s,T>(&'s [T]);
+impl<'s,T> SliceCursor<'s,T> {
+    fn new(s:&'s[T])->Self{ Self(s) }
+    fn offset_by(self,n:isize)->Self{ Self(&self.0[n as usize..]) }
+    fn as_slice(&self)->&[T]{ self.0 }
+    fn as_ptr(&self)->*const T{ self.0.as_ptr() }
+}
+unsafe fn append(mut dst:SliceCursorMut<'_,i8>, n:isize, s:&[i8]) {
+    let _ = stpcpy(dst.as_deref_mut().offset_by(n).as_mut_ptr(), s.as_ptr()).offset_from(dst.as_ptr());
+    let _ = stpcpy(dst.as_deref_mut().offset_by(n).as_mut_ptr(), s.as_ptr())
+        .offset_from(SliceCursor::new(dst.as_slice()).offset_by(n).as_ptr());
+}
+"#,
+            &["___tail", "copy_from_slice", ".offset_by(n)"],
+            &[".offset_from("],
+        );
+    }
+
+    #[test]
+    fn mismatched_origins_truncated_slices_and_overlapping_sources_keep_the_call() {
+        let result = run_test(
+            r#"
+extern "C" { fn stpcpy(dst:*mut i8,src:*const i8) -> *mut i8; }
+unsafe fn append(dst:&mut [i8], other:&[i8]) {
+    let _ = stpcpy(dst.as_mut_ptr(), other.as_ptr()).offset_from(other.as_ptr());
+    let _ = stpcpy(dst[..4].as_mut_ptr(), other.as_ptr()).offset_from(dst.as_ptr());
+    let _ = stpcpy(dst.as_mut_ptr(), dst[8..].as_ptr()).offset_from(dst.as_ptr());
+    let _ = (stpcpy(dst.as_mut_ptr(),other.as_ptr()) as *mut i32).offset_from(dst.as_ptr() as *const i32);
+}
+"#,
+            &["stpcpy(dst"],
+            &["copy_from_slice"],
+        );
+        assert_eq!(
+            result.code.matches(".offset_from(").count(),
+            4,
+            "{}",
+            result.code
+        );
+    }
 }
