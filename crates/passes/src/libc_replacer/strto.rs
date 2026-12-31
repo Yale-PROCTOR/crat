@@ -311,6 +311,21 @@ impl super::TransformVisitor<'_> {
                 String::new(),
                 format!("{name} = ___rest.as_ptr().cast_mut();"),
             )
+        } else if self.ast_to_hir.is_null(end, self.tcx) {
+            (String::new(), String::new())
+        } else if let Some(arg) = self.ast_to_hir.get_expr(end.id, self.tcx)
+            && let Some(owner) = utils::hir::optional_reborrow(self.tcx, arg)
+            && let Some(local) = local_id(owner)
+            && let TyKind::Adt(adt, params) = self.tcx.typeck(local.owner).node_type(local).kind()
+            && utils::ir::is_option(adt.did(), self.tcx)
+            && matches!(params.type_at(0).kind(), TyKind::Ref(_, slot, rustc_ast::Mutability::Mut)
+                if matches!(slot.kind(), TyKind::RawPtr(t, _) if *t == self.tcx.types.i8))
+        {
+            let name = self.tcx.hir_name(local);
+            (
+                format!("let ___end = {name}.as_deref_mut();"),
+                "if let Some(slot) = ___end { *slot = ___rest.as_ptr().cast_mut(); }".to_owned(),
+            )
         } else {
             let end = pprust::expr_to_string(end);
             (

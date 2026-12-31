@@ -1,4 +1,8 @@
-fn run_test(code: &str, includes: &[&str], excludes: &[&str]) -> super::TransformationResult {
+pub(super) fn run_test(
+    code: &str,
+    includes: &[&str],
+    excludes: &[&str],
+) -> super::TransformationResult {
     let res = utils::compilation::run_compiler_on_str(code, super::replace_libc).unwrap();
     utils::compilation::run_compiler_on_str(&res.code, utils::type_check).expect(&res.code);
     assert_eq!(res.proctor_libc, res.code.contains("::proctor_libc::"));
@@ -474,6 +478,90 @@ unsafe fn report(path: &[i8], name: &std::ffi::CStr, errno: i32, fmt: *const i8)
             "eprintln!(",
         ],
     );
+}
+
+#[test]
+fn gnu_error_infers_string_arguments_through_private_format_helpers() {
+    let code = r#"
+extern "C" { fn error(code: i32, number: i32, fmt: *const i8, ...); }
+unsafe fn report(status: i32, errno: i32, fmt: &[i8], a: &[i8], b: &[i8]) {
+    error(status, errno, fmt.as_ptr(), a.as_ptr(), b.as_ptr());
+}
+unsafe fn relay(mut message: &[i8], x: &[i8], y: &[i8]) {
+    report(1, 2, message, x, y);
+}
+unsafe fn call(x: &[i8], y: &[i8]) {
+    relay(bytemuck::cast_slice(b"\xff%s %s\0"), x, y);
+    report(0, 0, bytemuck::cast_slice(b"from %s to %s\0"), x, y);
+}
+"#;
+    let result = run_test(
+        code,
+        &[
+            "let ___status = status",
+            "let ___errnum = errno",
+            "::proctor_libc::fprintf",
+            "&*(fmt)",
+            "Argument::String(&*(a))",
+            "Argument::String(&*(b))",
+        ],
+        &["error(status", "from_ptr", "strdup("],
+    );
+    assert_eq!(result.code.matches("::proctor_libc::fprintf").count(), 1);
+    for changed in [
+        code.replace("unsafe fn relay", "pub unsafe fn relay"),
+        code.replace("report(1, 2", "message = &[0]; report(1, 2"),
+        code.replace("relay(bytemuck", "let _alias = relay; relay(bytemuck"),
+        code.replace(r#"bytemuck::cast_slice(b"\xff%s %s\0")"#, "x"),
+        code.replace("%s %s", "%s %p"),
+        code.replace("fn error(", r#"#[link_name = "other"] fn error("#),
+    ] {
+        run_test(&changed, &["error(status"], &["::proctor_libc::fprintf"]);
+    }
+    let exported = utils::compilation::run_compiler_on_str(code, |tcx| {
+        super::replace_libc_with_exports(tcx, &["relay".into()])
+    })
+    .unwrap();
+    assert!(!exported.proctor_libc);
+}
+
+#[test]
+fn gnu_error_preserves_the_order_of_saved_string_borrows() {
+    let code = r#"
+extern "C" { fn error(status: i32, num: i32, fmt: *const i8, ...); }
+fn render(buf: &mut [[i8; 2]; 2], index: usize) -> &[i8] { &buf[index] }
+unsafe fn report(one: bool, other: &[i8]) {
+    let fmt: &[i8] = if one { bytemuck::cast_slice(b"%s and %s\0") }
+                     else { bytemuck::cast_slice(b"%s or %s\0") };
+    let mut buf = [[65, 0], [66, 0]];
+    let mut first: *const i8 = (render(Some(&mut buf).unwrap(), 0)).as_ptr();
+    let second = render(&mut buf, 1).as_ptr();
+    error(0, 0, fmt.as_ptr(), first, second);
+}
+"#;
+    for input in [
+        code.to_owned(),
+        code.replace("let second = render(&mut buf, 1).as_ptr();", "")
+            .replace(", second);", ", render(&mut buf, 1).as_ptr());"),
+    ] {
+        let result = run_test(
+            &input,
+            &["Argument::String", "&*(fmt)"],
+            &["let mut first", "let second", "error(0,"],
+        );
+        assert_eq!(result.code.matches("::proctor_libc::strdup(").count(), 1);
+        assert_eq!(result.code.matches("render(").count(), 3);
+    }
+    for input in [
+        code.replace("first, second", "second, first"),
+        code.replace("first, second", "first, first"),
+        code.replace("let second", "let _copy = first; let second"),
+        code.replace("error(0, 0", "error(0, std::process::id() as i32"),
+        code.replace("fmt.as_ptr()", "other.as_ptr()"),
+        code.replace("%s", "%.1s"),
+    ] {
+        run_test(&input, &["let mut first", "error(0,"], &["strdup("]);
+    }
 }
 
 #[test]
@@ -2473,6 +2561,31 @@ unsafe fn reset(buf: &mut [Record]) {
         input.replace("tag: u8", "tag: *mut i8"),
     ] {
         run_test(&code, &["memset(buf."], &["number: 0"]);
+    }
+}
+
+#[test]
+fn memset_initializes_only_the_requested_records_after_growth() {
+    let input = r#"
+struct Entry { size: usize, data: Option<Box<[i8]>> }
+struct Buffer { records: Option<Box<[Entry]>> }
+extern "C" { fn memset(dst: *mut core::ffi::c_void, byte: i32, length: usize) -> *mut core::ffi::c_void; }
+unsafe fn clear(buf: &mut Buffer, old: usize, new: usize) {
+    memset(buf.records.as_deref_mut().unwrap_or(&mut [])[old..].as_mut_ptr() as *mut _, 0,
+           (new - old).wrapping_mul(core::mem::size_of::<Entry>()));
+}
+"#;
+    run_test(
+        input,
+        &["[old..]", "new -", "fill_with", "size: 0", "data: None"],
+        &["memset(buf.", "bytes_of_mut"],
+    );
+    for code in [
+        input.replace(", 0,", ", 1,"),
+        input.replace("size_of::<Entry>", "size_of::<i8>"),
+        input.replace("Option<Box<[i8]>>", "Box<[i8]>"),
+    ] {
+        run_test(&code, &["memset(buf."], &["fill_with"]);
     }
 }
 
@@ -4536,6 +4649,16 @@ unsafe fn entry(n: i32, args: &mut [*mut i8]) -> i32 {
         ],
     );
     assert!(result.regex);
+    let mixed = code.replace(
+        "pat = word",
+        r#"extern "C" { fn iswalpha(ch: u32) -> i32; }
+        iswalpha(42); pat = word"#,
+    );
+    run_test(
+        &mixed,
+        &["RegexBuilder::new", "setlocale(0,", "iswalpha(42)"],
+        &[],
+    );
     for unsupported in [
         code.replace("1, &raw mut hit", "2, &raw mut hit"),
         code.replace("pat, 7", "pat, 0"),

@@ -275,7 +275,7 @@ impl TransformVisitor<'_> {
                     };
                     extended_flags(tcx, flags)?;
                     let flags = sites.text(flags)?;
-                    let unicode = self.regex_locale(sites, id.owner.def_id, plan)?;
+                    let unicode = self.regex_locale(sites, id.owner.def_id)?;
                     compiled = true;
                     expr!(
                         "{{
@@ -329,12 +329,7 @@ impl TransformVisitor<'_> {
         (compiled && executed).then_some(())
     }
 
-    fn regex_locale(
-        &self,
-        sites: &Sites<'_>,
-        f: LocalDefId,
-        plan: &mut Plan,
-    ) -> Option<&'static str> {
+    fn regex_locale(&self, sites: &Sites<'_>, f: LocalDefId) -> Option<&'static str> {
         let tcx = self.tcx;
         let E::Block(body, _) = tcx.hir_body_owned_by(f).value.kind else { return None };
         for stmt in body.stmts {
@@ -347,7 +342,7 @@ impl TransformVisitor<'_> {
                 {
                     return None;
                 }
-                plan.omit.insert(call.hir_id);
+                // Only locale::rewrite can retire the setter after checking other users.
                 return Some(
                     r#"{
                     let locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter()

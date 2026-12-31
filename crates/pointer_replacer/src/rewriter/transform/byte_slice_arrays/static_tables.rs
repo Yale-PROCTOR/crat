@@ -93,14 +93,6 @@ fn table_type<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> Option<bool> {
         .then_some(matches!(ty.kind(), ty::Array(..)))
 }
 
-fn array_base<'a>(value: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
-    let value = hir_unwrap_casts(value);
-    match value.kind {
-        hir::ExprKind::MethodCall(method, base, [], _) if method.ident.as_str() == "as_ptr" => base,
-        _ => value,
-    }
-}
-
 pub(super) fn literal(tcx: TyCtxt<'_>, value: &hir::Expr<'_>) -> Option<String> {
     let lit = array_base(value);
     let hir::ExprKind::Lit(l) = lit.kind else { return None };

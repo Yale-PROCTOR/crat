@@ -76,42 +76,56 @@ pub fn literal_format<'tcx>(
 pub(super) fn caller_format<'tcx, T: PartialEq>(
     tcx: TyCtxt<'tcx>,
     id: hir::HirId,
+    forwarded_once: impl Fn(hir::HirId, hir::HirId) -> bool,
     requirements: impl Fn(&[u8]) -> Option<T>,
 ) -> Option<&'tcx [u8]> {
-    let owner = id.owner.def_id;
-    if tcx.def_kind(owner) != DefKind::Fn || tcx.visibility(owner).is_public() {
-        return None;
-    }
-    let params = tcx.hir_body_owned_by(owner).params;
-    let index = params.iter().position(|p| p.pat.hir_id == id)?;
     let mut sample = None;
-    for use_id in path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id())) {
-        let call = crate::hir::parent_expr(tcx, use_id)?;
-        let hir::ExprKind::Call(callee, args) = call.kind else { return None };
-        if callee.hir_id != use_id {
+    let mut pending = vec![id];
+    let mut seen = FxHashSet::default();
+    while let Some(id) = pending.pop() {
+        let owner = id.owner.def_id;
+        if !seen.insert(id)
+            || tcx.def_kind(owner) != DefKind::Fn
+            || tcx.visibility(owner).is_public()
+        {
             return None;
         }
-        // Before pointer rewriting the caller still passes a raw C string.
-        let mut arg = args.get(index)?;
-        while let hir::ExprKind::Cast(inner, _) = arg.kind {
-            if !tcx.typeck(arg.hir_id.owner).expr_ty(arg).is_raw_ptr() {
+        let params = tcx.hir_body_owned_by(owner).params;
+        let index = params.iter().position(|p| p.pat.hir_id == id)?;
+        for use_id in path_uses(tcx, Res::Def(DefKind::Fn, owner.to_def_id())) {
+            let call = crate::hir::parent_expr(tcx, use_id)?;
+            let hir::ExprKind::Call(callee, args) = call.kind else { return None };
+            if callee.hir_id != use_id {
                 return None;
             }
-            arg = inner;
+            // Before pointer rewriting the caller still passes a raw C string.
+            let mut arg = args.get(index)?;
+            while let hir::ExprKind::Cast(inner, _) = arg.kind {
+                if !tcx.typeck(arg.hir_id.owner).expr_ty(arg).is_raw_ptr() {
+                    return None;
+                }
+                arg = inner;
+            }
+            if let hir::ExprKind::MethodCall(m, receiver, [], _) = arg.kind
+                && m.ident.name == sym::as_ptr
+            {
+                arg = receiver;
+            }
+            if let Some(binding) = crate::hir::local_id(arg)
+                && forwarded_once(binding, arg.hir_id)
+            {
+                pending.push(binding);
+                continue;
+            }
+            let bytes = literal_format(tcx, arg)?;
+            let current = requirements(bytes)?;
+            if let Some((_, previous)) = &sample
+                && previous != &current
+            {
+                return None;
+            }
+            sample = Some((bytes, current));
         }
-        if let hir::ExprKind::MethodCall(m, receiver, [], _) = arg.kind
-            && m.ident.name == sym::as_ptr
-        {
-            arg = receiver;
-        }
-        let bytes = literal_format(tcx, arg)?;
-        let current = requirements(bytes)?;
-        if let Some((_, previous)) = &sample
-            && previous != &current
-        {
-            return None;
-        }
-        sample = Some((bytes, current));
     }
     Some(c_bytes(sample?.0))
 }
@@ -146,11 +160,16 @@ fn forwarded_format<'tcx>(
     if !signed && *elem != tcx.types.u8 {
         return None;
     }
-    let sample = caller_format(tcx, id, |bytes| {
-        Format::requirements(bytes)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()
-    })?;
+    let sample = caller_format(
+        tcx,
+        id,
+        |_, _| false,
+        |bytes| {
+            Format::requirements(bytes)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        },
+    )?;
     let code = if signed {
         format!("bytemuck::cast_slice::<i8, u8>({ident})")
     } else {

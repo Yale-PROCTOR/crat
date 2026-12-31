@@ -298,7 +298,7 @@ fn publish_library_dependencies(
         utils::dependency::ensure_crates_io_dependency(
             &dir.join("Cargo.toml"),
             "proctor-libc",
-            "0.5.0",
+            "0.6.0",
         )
         .unwrap();
     }

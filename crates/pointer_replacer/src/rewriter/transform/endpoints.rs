@@ -63,6 +63,80 @@ pub(super) fn distance_only(tcx: TyCtxt<'_>, id: HirId, init: &hir::Expr<'_>) ->
 }
 
 impl<'tcx> TransformVisitor<'_, 'tcx> {
+    // A raw field may still supply a bounded view when the next statement
+    // sets the scan limit. Only use a non-dereferenced end sentinel, and
+    // only replay a count that does not depend on the cursor itself.
+    pub(super) fn infer_scan_extent(&mut self, first: &Stmt, next: &Stmt) -> Option<()> {
+        use hir::ExprKind as E;
+        let tcx = self.tcx;
+        let (StmtKind::Let(start), StmtKind::Let(end)) = (&first.kind, &next.kind) else {
+            return None;
+        };
+        let (LocalKind::Init(data), LocalKind::Init(limit)) = (&start.kind, &end.kind) else {
+            return None;
+        };
+        let ExprKind::MethodCall(call) = &limit.kind else { return None };
+        let [len] = &call.args[..] else { return None };
+        let start = self.ast_to_hir.get_let_stmt(start.id, tcx)?;
+        let end = self.ast_to_hir.get_let_stmt(end.id, tcx)?;
+        let E::MethodCall(m, base, [count], _) = end.init?.kind else { return None };
+        let slot = hir_struct_field_slot(tcx, start.init?)?;
+        let id = start.pat.hir_id;
+        let limit = end.pat.hir_id;
+        if self.field_ptr_kind(slot).is_some()
+            || !matches!(m.ident.as_str(), "offset" | "add")
+            || utils::hir::local_id(base)? != id
+            || !matches!(
+                self.effective_ptr_kind(id)?,
+                PtrKind::SliceCursor(false) | PtrKind::OptRef(false)
+            )
+            || !matches!(
+                self.effective_ptr_kind(limit)?,
+                PtrKind::Slice(false) | PtrKind::Raw(false)
+            )
+            || self.forced_raw_bindings.contains(&limit)
+            || utils::ast::has_side_effects(len)
+            || hir_local_ids_in_expr(count).contains(&id)
+            || hir_expr_is_syntactically_negative(tcx, count)
+        {
+            return None;
+        }
+        let mut measured = false;
+        for path in path_uses(tcx, Res::Local(limit)) {
+            let mut parent = parent_expr(tcx, path)?;
+            while matches!(parent.kind, E::Cast(..)) {
+                parent = parent_expr(tcx, parent.hir_id)?;
+            }
+            match parent.kind {
+                E::MethodCall(m, _, [arg], _)
+                    if m.ident.as_str() == "offset_from"
+                        && hir_unwrapped_local_id(arg) == Some(id) =>
+                {
+                    measured = true
+                }
+                E::Binary(op, _, _) if op.node.is_comparison() => {}
+                E::Call(_, _) if self.shared_call_arg(path) => {}
+                _ => return None,
+            }
+        }
+        if !measured {
+            return None;
+        }
+        let mut len = len.clone();
+        self.visit_expr(&mut len);
+        self.scan_extents.insert(
+            data.id,
+            format!("({}).max(0) as usize", pprust::expr_to_string(&len)),
+        );
+        self.set_ownership_binding(
+            id,
+            PtrKind::SliceCursor(false),
+            DecisionReason::ArrayBorrowPromotedShared,
+        );
+        self.set_ownership_binding(limit, PtrKind::Slice(false), DecisionReason::SliceEndpoint);
+        Some(())
+    }
+
     pub(super) fn infer_search_suffixes(&mut self) {
         let mut promotions = vec![];
         for &result in self.ptr_kinds.keys() {

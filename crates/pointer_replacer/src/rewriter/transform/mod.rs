@@ -84,6 +84,7 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     callbacks: callbacks::Callbacks,
     endpoint_offsets: FxHashSet<HirId>,
     endpoint_distances: FxHashSet<HirId>,
+    scan_extents: FxHashMap<NodeId, String>,
     suffix_inputs: FxHashMap<LocalDefId, usize>,
     nested_borrows: nested_borrows::NestedBorrows,
     recursive_links: recursive_links::RecursiveLinks,
@@ -821,6 +822,10 @@ impl MutVisitor for TransformVisitor<'_, '_> {
     }
 
     fn visit_block(&mut self, block: &mut Block) {
+        self.defer_result_views(block);
+        for [start, end] in block.stmts.array_windows() {
+            self.infer_scan_extent(start, end);
+        }
         mut_visit::walk_block(self, block);
         for index in 0..block.stmts.len() {
             let (current, following) = block.stmts.split_at_mut(index + 1);
@@ -2658,14 +2663,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 if is_c_exposed_fn(tcx, did, &config.c_exposed_fns) {
                     continue;
                 }
-                let Some((index, m, bindings)) =
-                    borrowed_suffix(tcx, did, plan, &sig_decs, &ptr_kinds)
-                else {
+                let Some(result) = borrowed_slice(
+                    tcx,
+                    did,
+                    plan,
+                    analysis,
+                    &sig_decs,
+                    &ptr_kinds,
+                    &suffix_inputs,
+                ) else {
                     continue;
                 };
+                let (index, m) = (result.index, result.mutable);
                 let sig = sig_decs.data.get_mut(&did).unwrap();
                 let before = sig.output_dec;
-                suffix_inputs.insert(did, index);
+                if result.suffix {
+                    suffix_inputs.insert(did, index);
+                }
                 let view = if matches!(sig.input_decs[index], Some(PtrKind::SliceCursor(_))) {
                     PtrKind::SliceCursor
                 } else {
@@ -2683,7 +2697,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                     DecisionReason::ReturnBorrowLifetimePlan,
                     None,
                 );
-                for id in bindings {
+                for id in result.bindings {
                     let Some(kind @ PtrKind::Raw(_)) = ptr_kinds.get_mut(&id) else { continue };
                     if diagnostics.is_enabled()
                         && let Some(subject) = subject_for_binding(tcx, id)
@@ -3181,6 +3195,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             callbacks: callbacks::Callbacks::default(),
             endpoint_offsets: FxHashSet::default(),
             endpoint_distances: FxHashSet::default(),
+            scan_extents: FxHashMap::default(),
             suffix_inputs,
             nested_borrows: nested_borrows::NestedBorrows::default(),
             recursive_links: recursive_links::RecursiveLinks::default(),
@@ -3206,7 +3221,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             diagnostics,
         };
         visitor.infer_callback_contexts(rust_program, &config.c_exposed_fns);
-        visitor.infer_resized_arrays(rust_program, &config.c_exposed_fns, &raw_field_moves);
+        let arrays =
+            visitor.infer_resized_arrays(rust_program, &config.c_exposed_fns, &raw_field_moves);
         visitor.infer_recursive_links(rust_program, &config.c_exposed_fns);
         for &did in &rust_program.functions {
             if !is_c_exposed_fn(visitor.tcx, did, &config.c_exposed_fns) {
@@ -3215,6 +3231,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 visitor.infer_field_return(did);
             }
         }
+        visitor.infer_result_buffers(rust_program, &config.c_exposed_fns, &arrays);
         for &did in &rust_program.functions {
             visitor.try_boxed_init(did, &config.c_exposed_fns);
             visitor.try_array_owner_cleanup(did, &config.c_exposed_fns);
@@ -4573,6 +4590,10 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
         output_kind: PtrKind,
         lhs_inner_ty: ty::Ty<'tcx>,
     ) {
+        if let Some(refresh) = self.resized_arrays.refreshed_results.get(&hir_rhs.hir_id) {
+            *rhs = refresh.clone();
+            return;
+        }
         if matches!(output_kind, PtrKind::Slice(_) | PtrKind::SliceCursor(_))
             && let Some(id) = hir_unwrapped_local_id(hir_rhs)
             && self.effective_ptr_kind(id) == Some(PtrKind::SliceCursor(true))
@@ -9844,11 +9865,15 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
         } else if !utils::ast::has_side_effects(e) {
             if !need_cast {
+                let len = self
+                    .scan_extents
+                    .get(&e.id)
+                    .map_or(ASSUMED_RAW_SLICE_LEN, String::as_str);
                 utils::expr!(
                     "if ({0}).is_null() {{
                         {1}::empty()
                     }} else {{
-                        {1}::from_raw_parts{2}(({0}){3}, {ASSUMED_RAW_SLICE_LEN})
+                        {1}::from_raw_parts{2}(({0}){3}, {len})
                     }}",
                     pprust::expr_to_string(e),
                     cursor_ty,
@@ -10171,11 +10196,17 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
     fn parent_rewrites_pointer(&self, expr: &hir::Expr<'tcx>) -> bool {
         for (_, node) in self.tcx.hir_parent_iter(expr.hir_id) {
             if let hir::Node::Block(block) = node {
+                // A tail expression in an if arm is rewritten by the
+                // enclosing initializer, assignment or return.
                 let owner = expr.hir_id.owner.def_id;
-                return matches!(
-                    self.sig_decs.data.get(&owner).and_then(|s| s.output_dec),
-                    Some(PtrKind::Slice(_))
-                ) && matches!(self.tcx.hir_body_owned_by(owner).value.kind, hir::ExprKind::Block(body, _) if body.hir_id == block.hir_id);
+                if matches!(self.tcx.hir_body_owned_by(owner).value.kind, hir::ExprKind::Block(body, _) if body.hir_id == block.hir_id)
+                {
+                    return matches!(
+                        self.sig_decs.data.get(&owner).and_then(|s| s.output_dec),
+                        Some(PtrKind::Slice(_))
+                    );
+                }
+                continue;
             }
             if let hir::Node::LetStmt(stmt) = node
                 && let hir::PatKind::Binding(_, id, _, _) = stmt.pat.kind
@@ -10184,6 +10215,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             }
             let hir::Node::Expr(parent) = node else { return false };
             return match parent.kind {
+                hir::ExprKind::Block(..) | hir::ExprKind::If(..) => continue,
                 hir::ExprKind::Cast(..) if hir_expr_ty_is_raw_ptr(self.tcx, parent) => continue,
                 hir::ExprKind::MethodCall(method, ..) => match method.ident.as_str() {
                     "offset" => continue,
@@ -12203,16 +12235,26 @@ fn sole_return_value(tcx: TyCtxt<'_>, did: LocalDefId) -> Option<&hir::Expr<'_>>
     Some(result)
 }
 
+struct BorrowedSlice {
+    index: usize,
+    mutable: bool,
+    bindings: FxHashSet<HirId>,
+    // A shared view can also come from a literal. Only a true suffix
+    // permits a caller to recover a mutable borrow from the input length.
+    suffix: bool,
+}
+
 // Lifetime flow says which argument can reach a result, but the result
-// might also be null or come from unrelated storage. Only keep the borrow
-// through offsets, cursor updates and calls already known to return a slice.
-fn borrowed_suffix(
+// might also be null or come from unrelated storage. Check every return.
+fn borrowed_slice(
     tcx: TyCtxt<'_>,
     did: LocalDefId,
     plan: &super::lifetimes::FnLifetimePlan,
+    analysis: &Analysis,
     signatures: &SigDecisions,
     kinds: &FxHashMap<HirId, PtrKind>,
-) -> Option<(usize, bool, FxHashSet<HirId>)> {
+    suffix_inputs: &FxHashMap<LocalDefId, usize>,
+) -> Option<BorrowedSlice> {
     let sig = signatures.data.get(&did)?;
     let Some(PtrKind::Raw(_)) = sig.output_dec else { return None };
     let mut inputs = plan
@@ -12247,13 +12289,12 @@ fn borrowed_suffix(
                 return None;
             }
         }
-        return returns_input.then_some((index, m, FxHashSet::default()));
-    }
-    let mut value = sole_return_value(tcx, did)?;
-    if let hir::ExprKind::Call(_, args) = value.kind {
-        let callee = signatures.data.get(&hir_called_local_fn(tcx, value)?)?;
-        let Some(PtrKind::Slice(_)) = callee.output_dec else { return None };
-        value = args.get(callee.input_lifetimes.iter().position(Option::is_some)?)?;
+        return returns_input.then_some(BorrowedSlice {
+            index,
+            mutable: m,
+            bindings: FxHashSet::default(),
+            suffix: false,
+        });
     }
 
     fn base(expr: &hir::Expr<'_>) -> Option<HirId> {
@@ -12265,13 +12306,50 @@ fn borrowed_suffix(
         }
         hir_unwrapped_local_id(expr)
     }
-    let result = base(value)?;
+    // A const result alone is insufficient. A caller can cast it back to
+    // a mutable pointer and write through it, including via a forwarding call.
+    let shared = sig.input_decs[index] == Some(PtrKind::Slice(false))
+        && sig.output_dec == Some(PtrKind::Raw(false))
+        && analysis
+            .mutability_result
+            .function_body_fact(did, 0, 0)?
+            .is_immutable();
+    let mut values = return_values(tcx, did)?;
+    if !shared && values.len() != 1 {
+        return None;
+    }
+    let mut pending = Vec::new();
+    let mut suffix = true;
+    while let Some(value) = values.pop() {
+        let mut value = value.peel_blocks();
+        if shared && let hir::ExprKind::If(_, then, Some(other)) = value.kind {
+            values.extend([then, other]);
+            continue;
+        }
+        if shared
+            && (*elem == tcx.types.i8 || *elem == tcx.types.u8)
+            && let hir::ExprKind::Lit(lit) = byte_slice_arrays::array_base(value).kind
+            && matches!(lit.node, LitKind::ByteStr(..))
+        {
+            suffix = false;
+            continue;
+        }
+        if let hir::ExprKind::Call(_, args) = value.kind {
+            let callee = hir_called_local_fn(tcx, value)?;
+            let decision = signatures.data.get(&callee)?;
+            let Some(PtrKind::Slice(_)) = decision.output_dec else { return None };
+            let source = decision.input_lifetimes.iter().position(Option::is_some)?;
+            suffix &= suffix_inputs.get(&callee) == Some(&source);
+            value = args.get(source)?;
+        }
+        pending.push(base(value)?);
+    }
     let m = match sig.input_decs[index]? {
         PtrKind::Slice(m) => m,
         // A single-use output buffer can be moved into its cursor. The
         // cursor and the returned suffix are successive, not live aliases.
         PtrKind::Raw(true)
-            if matches!(kinds.get(&result), Some(PtrKind::SliceCursor(true)))
+            if matches!(pending.as_slice(), [result] if kinds.get(result) == Some(&PtrKind::SliceCursor(true)))
                 && path_uses(tcx, Res::Local(param)).len() == 1
                 && ty.inputs().iter().filter(|ty| ty.is_raw_ptr()).count() == 1 =>
         {
@@ -12281,7 +12359,6 @@ fn borrowed_suffix(
     };
     // A scanner can save earlier positions and later resume from them.
     // Trace just the locals flowing to the result, sharing only const views.
-    let mut pending = vec![result];
     let mut locals = FxHashSet::default();
     while let Some(id) = pending.pop() {
         if !locals.insert(id) {
@@ -12334,7 +12411,12 @@ fn borrowed_suffix(
     if !locals.contains(&param) {
         return None;
     }
-    Some((index, m, locals))
+    Some(BorrowedSlice {
+        index,
+        mutable: m,
+        bindings: locals,
+        suffix,
+    })
 }
 
 // An early null return can hide the owning result in MIR. Follow a final

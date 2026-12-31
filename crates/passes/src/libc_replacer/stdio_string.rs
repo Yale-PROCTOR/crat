@@ -1,4 +1,4 @@
-use rustc_ast::{Expr, ExprKind, NodeId, ptr::P, token};
+use rustc_ast::{Expr, ExprKind, LocalKind, NodeId, Stmt, StmtKind, ptr::P, token};
 use rustc_ast_pretty::pprust;
 use rustc_hir::{
     self as hir,
@@ -18,6 +18,63 @@ use utils::{
 };
 
 impl<'tcx> super::TransformVisitor<'tcx> {
+    // A helper can return a borrowed string that pointer immediately turns
+    // back into a raw temporary to end the borrow. Recover consecutive,
+    // single-use temporaries in argument order so typed_values can release
+    // an earlier borrow before the same owner is used again.
+    pub(super) fn inline_diagnostic_strings(
+        &mut self,
+        before: &[Stmt],
+        call: &mut Expr,
+    ) -> Option<usize> {
+        let ExprKind::Call(_, args) = &mut call.kind else { return None };
+        let [status, errno, fmt, values @ ..] = args.as_mut_slice() else { return None };
+        let first = values.first()?;
+        let tcx = self.tcx;
+        let hir_call = self.ast_to_hir.get_expr(call.id, tcx)?;
+        if utils::hir::foreign_name(tcx, hir_call)?.as_str() != "error"
+            || !matches!(unwrap_cast_and_paren(status).kind, ExprKind::Lit(_))
+            || !matches!(unwrap_cast_and_paren(errno).kind, ExprKind::Lit(_))
+            || utils::ast::has_side_effects(fmt)
+        {
+            return None;
+        }
+        let initializer = |stmt: &Stmt, arg: &Expr| {
+            let StmtKind::Let(local) = &stmt.kind else { return None };
+            let LocalKind::Init(init) = &local.kind else { return None };
+            let read = self.ast_to_hir.get_expr(arg.id, tcx)?;
+            let id = super::local_id(read)?;
+            if self.ast_to_hir.get_let_stmt(local.id, tcx)?.pat.hir_id != id
+                || self.uses.locals.get(&id)? != &[read.hir_id]
+            {
+                return None;
+            }
+            let (receiver, _) = utils::ir::array_of_as_ptr(init, &self.ast_to_hir, tcx)?;
+            let helper = self.ast_to_hir.get_expr(receiver.id, tcx)?;
+            (matches!(helper.kind, hir::ExprKind::Call(..))
+                && tcx.typeck(id.owner).expr_ty(helper).is_ref())
+            .then(|| init.clone())
+        };
+        let count = before
+            .iter()
+            .rev()
+            .take(values.len())
+            .position(|stmt| initializer(stmt, first).is_some())?
+            + 1;
+        let mut inlined = values.to_vec();
+        for (arg, stmt) in inlined.iter_mut().zip(&before[before.len() - count..]) {
+            *arg = initializer(stmt, arg)?;
+        }
+        // Leave native calls and their temporaries intact if a conversion
+        // or the format cannot be recovered.
+        let bytemuck = self.bytemuck;
+        let typed = self.print_arguments(fmt, &inlined);
+        self.bytemuck = bytemuck;
+        typed?;
+        values.swap_with_slice(&mut inlined);
+        Some(count)
+    }
+
     pub(super) fn constant_c_string(&self, arg: &Expr) -> Option<Vec<u8>> {
         let value = utils::ir::bytes::byte_string_source(arg);
         let mut bytes = if let ExprKind::Lit(lit) = &value.kind
@@ -227,9 +284,8 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                     // Two helpers can return strings from different slots of one
                     // mutable owner. Finish the earlier borrow before the next
                     // argument uses that owner. A bounded %s need not have a NUL.
-                    if spec.precision.is_none()
-                        && let Some((receiver, _)) =
-                            utils::ir::array_of_as_ptr(arg, &self.ast_to_hir, self.tcx)
+                    if let Some((receiver, _)) =
+                        utils::ir::array_of_as_ptr(arg, &self.ast_to_hir, self.tcx)
                         && let ExprKind::Call(_, inputs) = &unwrap_paren(receiver).kind
                         && let Some(call) = self.ast_to_hir.get_expr(receiver.id, self.tcx)
                         && self.tcx.typeck(call.hir_id.owner).expr_ty(call).is_ref()
@@ -239,6 +295,9 @@ impl<'tcx> super::TransformVisitor<'tcx> {
                                 .is_some_and(|e| self.overlaps_mutable_input(e, inputs))
                         })
                     {
+                        if spec.precision.is_some() {
+                            return None;
+                        }
                         format!("String(&::proctor_libc::strdup({slice}))")
                     } else {
                         format!("String({slice})")

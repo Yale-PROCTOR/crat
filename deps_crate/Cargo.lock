@@ -323,13 +323,14 @@ dependencies = [
 
 [[package]]
 name = "proctor-libc"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46c68cd8999e36f720feea40967629eadd18f3d49dd8440d0373c8acda29d1cd"
+checksum = "4c3db4b31adddcaebc990243d2edc7c24c84b9ef3fbc2274fef5870d129f374c"
 dependencies = [
  "bytemuck",
  "f128",
  "num-bigint",
+ "regex-syntax",
 ]
 
 [[package]]

@@ -424,7 +424,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     }
 }
 
-fn element_array<'tcx>(value: &'tcx hir::Expr<'tcx>) -> Option<&'tcx hir::Expr<'tcx>> {
+pub(super) fn element_array<'tcx>(value: &'tcx hir::Expr<'tcx>) -> Option<&'tcx hir::Expr<'tcx>> {
     let hir::ExprKind::Unary(hir::UnOp::Deref, ptr) = value.kind else { return None };
     let hir::ExprKind::MethodCall(method, base, [_], _) = ptr.kind else { return None };
     matches!(method.ident.as_str(), "offset" | "add").then_some(base)

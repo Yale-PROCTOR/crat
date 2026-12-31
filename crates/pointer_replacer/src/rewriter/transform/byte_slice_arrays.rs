@@ -27,6 +27,14 @@ pub(super) struct ByteSliceArrays {
     pub(super) argument_statements: FxHashMap<HirId, Option<Stmt>>,
 }
 
+pub(super) fn array_base<'a>(value: &'a hir::Expr<'a>) -> &'a hir::Expr<'a> {
+    let value = hir_unwrap_casts(value);
+    match value.kind {
+        hir::ExprKind::MethodCall(method, base, [], _) if method.ident.as_str() == "as_ptr" => base,
+        _ => value,
+    }
+}
+
 fn indexed_pointer(tcx: TyCtxt<'_>, path: HirId) -> HirId {
     if let Some(expr) = parent_expr(tcx, path)
         && let hir::ExprKind::MethodCall(method, base, [_], _) = expr.kind

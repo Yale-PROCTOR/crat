@@ -89,7 +89,7 @@ impl TransformVisitor<'_> {
         let args = variadic::call_arguments(krate, &self.ast_to_hir);
         let old = self.bytemuck;
         if let Some(plan) = self.child_environment(site, &args, exports) {
-            self.environment_types.extend(plan.types);
+            self.binding_types.extend(plan.types);
             self.replacements.extend(plan.edits);
             self.bytemuck = true;
             self.proctor_libc = true;
@@ -434,7 +434,7 @@ impl TransformVisitor<'_> {
                 }
                 let old = self.bytemuck;
                 if let Some(plan) = self.formatted_parameter(f, index, &args) {
-                    self.environment_types.extend(plan.types);
+                    self.binding_types.extend(plan.types);
                     self.replacements.extend(plan.edits);
                     self.proctor_libc = true;
                 } else {

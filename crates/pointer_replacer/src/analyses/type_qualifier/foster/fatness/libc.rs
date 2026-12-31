@@ -58,8 +58,8 @@ pub fn libc_call<'tcx>(
         "strcmp" | "strcasecmp" | "strcspn" | "fopen" => {
             mark_args_bottom(args, local_decls, locals, struct_fields, database);
         }
-        // Descriptor and socket I/O count bytes in the second argument.
-        "read" | "write" | "recv" | "send" if args.len() >= 3 => {
+        // Descriptor I/O and multibyte decoding count bytes in the second argument.
+        "read" | "write" | "recv" | "send" | "mbrtoc32" if args.len() >= 3 => {
             mark_args_bottom(&args[1..2], local_decls, locals, struct_fields, database);
         }
         // The va_list is opaque. Only the buffer and format need string extents.

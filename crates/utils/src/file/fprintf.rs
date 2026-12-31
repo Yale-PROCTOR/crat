@@ -1,7 +1,7 @@
 use rustc_hash::FxHashMap;
 use rustc_hir::{self as hir, HirId};
 use rustc_middle::ty::{IntTy, Ty, TyCtxt, TyKind, UintTy};
-use rustc_span::sym;
+use rustc_span::{def_id::LocalDefId, sym};
 
 use crate::hir::{Uses, parent_expr};
 
@@ -50,7 +50,19 @@ fn integer_format(bytes: &[u8]) -> Option<()> {
 pub fn forwarded_formats<'tcx>(
     tcx: TyCtxt<'tcx>,
     uses: &Uses<'tcx>,
+    exposed: impl Fn(LocalDefId) -> bool,
 ) -> FxHashMap<HirId, ForwardedFormat<'tcx>> {
+    let private = |owner| {
+        tcx.def_kind(owner) == hir::def::DefKind::Fn
+            && !tcx.fn_sig(owner).skip_binder().c_variadic()
+            && !tcx.codegen_fn_attrs(owner).contains_extern_indicator()
+            && !exposed(owner)
+    };
+    // Intermediate helpers may forward a parameter untouched. Count uses
+    // in nested bodies too, since C2Rust marks even read-only bindings mut.
+    let forwarded_once = |id: HirId, read| {
+        private(id.owner.def_id) && uses.locals.get(&id).is_some_and(|reads| reads == &[read])
+    };
     uses.locals
         .iter()
         .filter_map(|(&id, reads)| {
@@ -65,11 +77,12 @@ pub fn forwarded_formats<'tcx>(
                     call = parent_expr(tcx, arg)?;
                 }
                 let hir::ExprKind::Call(f, args) = call.kind else { return None };
-                let index = match crate::hir::foreign_name(tcx, call)?.as_str() {
+                let (index, output) = match crate::hir::foreign_name(tcx, call)?.as_str() {
                     "strlen" if args.len() == 1 && args[0].hir_id == arg => continue,
-                    "printf" => 0,
-                    "fprintf" | "sprintf" => 1,
-                    "snprintf" => 2,
+                    "printf" => (0, tcx.types.i32),
+                    "fprintf" | "sprintf" => (1, tcx.types.i32),
+                    "snprintf" => (2, tcx.types.i32),
+                    "error" => (2, tcx.types.unit),
                     _ => return None,
                 };
                 forwarded = true;
@@ -83,23 +96,21 @@ pub fn forwarded_formats<'tcx>(
                 if tcx.codegen_fn_attrs(def).link_name.is_some()
                     || !sig.c_variadic
                     || sig.inputs().len() != index + 1
-                    || sig.output() != tcx.types.i32
+                    || sig.output() != output
                 {
                     return None;
                 }
             }
-            let owner = id.owner.def_id;
-            if !forwarded || tcx.fn_sig(owner).skip_binder().c_variadic()
-                || tcx.codegen_fn_attrs(owner).contains_extern_indicator()
-            {
+            if !forwarded || !private(id.owner.def_id) {
                 return None;
             }
-            let format = super::scan::caller_format(tcx, id, |bytes| {
+            let format = super::scan::caller_format(tcx, id, forwarded_once, |bytes| {
                 try_parse_specs(std::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_bytes())
             }).map(ForwardedFormat::SameSpecs).or_else(|| {
                 // Branches can consume different numbers of arguments. Never
                 // use one caller's format as a sample for the other branches.
-                super::scan::caller_format(tcx, id, integer_format).map(|_| ForwardedFormat::Integers)
+                super::scan::caller_format(tcx, id, forwarded_once, integer_format)
+                    .map(|_| ForwardedFormat::Integers)
             })?;
             Some((id, format))
         })

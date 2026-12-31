@@ -3290,6 +3290,111 @@ pub unsafe fn read() -> usize {
 }
 
 #[test]
+fn multibyte_decoder_forwards_the_whole_input_slice() {
+    run_test(
+        r#"
+unsafe extern "C" {
+    fn mbrtoc32(out: *mut u32, src: *const i8, n: usize, state: *mut u64) -> usize;
+}
+pub unsafe fn decode(out: *mut u32, mut src: *const i8, mut n: usize, state: *mut u64) -> usize {
+    if src.is_null() {
+        src = b"\0" as *const u8 as *const i8;
+        n = 1;
+    }
+    mbrtoc32(out, src, n, state)
+}
+pub unsafe fn read(bytes: *mut i8, len: usize) -> usize {
+    let mut value = 0;
+    let mut state = 0;
+    decode(&mut value, bytes, len, &mut state)
+}
+"#,
+        &[
+            "src: &[i8]",
+            "bytes: &[i8]",
+            "src.is_empty()",
+            "(src).as_ptr()",
+        ],
+        &[".first()", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn multibyte_decoder_borrows_both_cursors_from_a_resizable_buffer() {
+    run_test(
+        r#"
+use core::ffi::c_void;
+unsafe extern "C" {
+    fn realloc(data: *mut c_void, n: usize) -> *mut c_void;
+    fn mbrtoc32(out: *mut u32, src: *const i8, n: usize, state: *mut u64) -> usize;
+}
+struct Bytes { data: *mut i8, len: isize }
+fn empty() -> Bytes { Bytes { data: std::ptr::null_mut(), len: 0 } }
+unsafe fn grow(b: *mut Bytes, n: usize) {
+    (*b).data = realloc((*b).data as *mut c_void, n) as *mut i8;
+}
+unsafe fn width(p: *const i8, end: *const i8) -> usize {
+    let mut value = 0;
+    let mut state = 0;
+    mbrtoc32(&mut value, p, end.offset_from(p) as usize, &mut state)
+}
+unsafe fn scan(b: *const Bytes) -> isize {
+    let mut p = (*b).data;
+    let end = p.offset((*b).len - 1);
+    if p < end { p = p.add(width(p, end)); }
+    p.offset_from((*b).data)
+}
+"#,
+        &[
+            "data: Option<Box<[i8]>>",
+            "p: &[i8]",
+            "end: &[i8]",
+            "(p).as_ptr()",
+        ],
+        &[
+            ".offset_from(",
+            "SliceCursor::from_raw_parts(",
+            "2_000_000",
+            "= realloc(",
+        ],
+    );
+}
+
+#[test]
+fn bounded_raw_cursor_uses_the_scanned_range() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("export".into());
+    let input = r#"
+#[repr(C)]
+pub struct Record { pub raw: *mut i8, pub len: isize }
+#[no_mangle]
+pub unsafe extern "C" fn export(r: *mut Record) {}
+fn next(n: isize) -> isize { n }
+unsafe fn measure(row: *const Record, step: isize) -> isize {
+    let mut cursor = (*row).raw;
+    let limit = cursor.offset((*row).len);
+    while cursor < limit { cursor = cursor.offset(step); }
+    limit.offset_from(cursor)
+}
+"#;
+    run_test_with_config(
+        input,
+        &config,
+        &["SliceCursor::from_raw_parts(", "(row.len).max(0) as usize"],
+        &["2_000_000", ".offset_from("],
+    );
+    let (output, _) =
+        rewrite_with_config(&input.replace("(*row).len", "next((*row).len)"), &config);
+    assert_eq!(output.matches("next(row.len)").count(), 1, "{output}");
+    run_test_with_config(
+        &input.replace("while cursor", "let _ = *limit; while cursor"),
+        &config,
+        &[],
+        &["(row.len).max(0) as usize"],
+    );
+}
+
+#[test]
 fn translated_format_keeps_the_full_string_argument() {
     let input = r#"
 unsafe extern "C" {
@@ -6218,6 +6323,27 @@ unsafe fn append(p: *mut Bytes, n: usize) {{
             &["spare<'buffer>", "view_mut("],
         );
     }
+}
+
+#[test]
+fn gnu_error_recovers_forwarded_format_and_string_extents() {
+    run_test(
+        r#"
+extern "C" { fn error(status: i32, number: i32, fmt: *const i8, ...); }
+unsafe fn report(fmt: *const i8, name: *const i8) {
+    error(0, 2, fmt, name);
+}
+unsafe fn relay(mut message: *const i8, item: *const i8) {
+    report(message, item);
+}
+unsafe fn call() {
+    relay(b"read %s\0" as *const u8 as *const i8, b"abc\0" as *const u8 as *const i8);
+    report(b"write %s\0" as *const u8 as *const i8, b"def\0" as *const u8 as *const i8);
+}
+"#,
+        &["fmt: &[i8]", "name: &[i8]", "message: &[i8]", "item: &[i8]"],
+        &[".first()", "Option<&i8>"],
+    );
 }
 
 #[test]
@@ -11554,6 +11680,65 @@ unsafe fn read() -> u8 {
             "scan: &[u8]",
         ],
         &["*const u8", ".offset(", "from_raw_parts"],
+    );
+}
+
+#[test]
+fn shared_slice_result_can_also_return_literal_bytes() {
+    run_test(
+        r#"
+unsafe fn select(data: *const i8, keep: bool) -> *const i8 {
+    let saved: *const i8 = data as *mut i8;
+    if keep { return saved; }
+    if *data.offset(0) == 1 {
+        return if *data.offset(1) != 0 {
+            b"abc\0".as_ptr() as *const i8
+        } else {
+            b"x\0" as *const u8 as *const i8
+        };
+    }
+    b"\0" as *const u8 as *const i8
+}
+unsafe fn count(mut text: *const i8, replace: bool) -> usize {
+    if replace { text = select(b"\x01x\0" as *const u8 as *const i8, false); }
+    let mut p = text;
+    let mut len = 0;
+    while *p != 0 {
+        len += 1;
+        p = p.offset(1);
+    }
+    len
+}
+"#,
+        &[
+            "fn select<'a>(data: &'a [i8]",
+            "-> &'a [i8]",
+            "text: &[i8]",
+            "p: &[i8]",
+        ],
+        &["*const i8", ".offset(", "from_raw_parts", "split_at_mut("],
+    );
+}
+
+#[test]
+fn literal_fallback_cannot_supply_a_mutable_suffix() {
+    run_test(
+        r#"
+unsafe fn select(data: *const u8, fallback: bool) -> *const u8 {
+    if fallback { return b"abc\0".as_ptr(); }
+    data.offset(1)
+}
+unsafe fn forward(data: *const u8, fallback: bool) -> *const u8 {
+    select(data, fallback)
+}
+unsafe fn edit(bytes: *mut u8) {
+    *bytes = 0;
+    let p = forward(bytes, false) as *mut u8;
+    *p.add(1) = 7;
+}
+"#,
+        &["-> *const u8"],
+        &["split_at_mut(", "-> &'a [u8]"],
     );
 }
 
@@ -22560,6 +22745,138 @@ unsafe fn run() {{
         );
         run_test(&source, &["aligned_alloc(align, n)"], &["__crat_aligned"]);
     }
+}
+
+#[test]
+fn checked_buffer_result_borrows_either_storage_after_growth() {
+    let source = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+#[derive(Clone, Copy)]
+struct Output { heap: *mut i8, capacity: usize }
+unsafe fn emit(dst: *mut i8, n: usize) -> usize {
+    if n > 3 { *dst = 65; *dst.add(1) = 0; }
+    3
+}
+unsafe fn format(out: *mut Output, scratch: *mut i8, n: usize) -> *const i8 {
+    let mut view = if !(*out).heap.is_null() { (*out).heap } else { scratch };
+    let cap = if !(*out).heap.is_null() { (*out).capacity } else { n };
+    let used = emit(view, cap);
+    if used >= cap {
+        free((*out).heap as *mut c_void);
+        (*out).capacity = used + 1;
+        view = reserve::<i8>((*out).capacity);
+        (*out).heap = view;
+        emit(view, (*out).capacity);
+    }
+    return view;
+}
+unsafe fn forward(scratch: *mut i8, out: *mut Output) -> *const i8 {
+    format(out, scratch, 2)
+}
+unsafe fn show() {
+    let mut out = Output { heap: 0 as *mut i8, capacity: 0 };
+    let mut bytes = [0i8; 2];
+    let text = forward(bytes.as_mut_ptr(), &mut out);
+    puts(text);
+    free(out.heap as *mut c_void);
+}
+"#,
+    ]
+    .concat();
+    let (fixed, changed) = rewrite_epoch_split_with_config(&source, &Config::default());
+    assert!(changed);
+    run_test(
+        &fixed,
+        &[
+            "heap: Option<Box<[i8]>>",
+            "match out.heap.as_deref_mut()",
+            "fn forward<'",
+        ],
+        &["from_raw_parts", " = reserve::<i8>("],
+    );
+
+    // An unknown consumer could retain the view beyond the next growth.
+    let escapes = fixed.replace(
+        "puts(text);",
+        r#"unsafe extern "C" { fn retain(s: *const i8); } retain(text);"#,
+    );
+    assert_ne!(escapes, fixed);
+    run_test(&escapes, &["retain("], &["match out.heap.as_deref_mut()"]);
+}
+
+#[test]
+fn checked_buffer_result_reborrows_an_entry_after_array_growth() {
+    let code = [
+        CHECKED_ALLOCATION_WRAPPERS,
+        r#"
+#[derive(Clone, Copy)]
+struct Entry { data: *mut i8, size: usize }
+#[derive(Clone, Copy)]
+struct Pool { first: Entry, rows: *mut Entry, small: [i8; 8], count: usize }
+unsafe fn enlarge<T>(mut p: *mut T, capacity: *mut usize, stride: usize) -> *mut T {
+    let mut n = *capacity;
+    if p.is_null() { n = 4; } else { n = n.checked_add(2).unwrap(); }
+    p = resize::<T>(p, n, stride);
+    *capacity = n;
+    return p;
+}
+unsafe fn write(p: *mut i8, n: usize) -> usize {
+    if n > 4 { *p = 65; *p.add(1) = 0; }
+    4
+}
+unsafe fn put(pool: *mut Pool, i: usize) -> *mut i8 {
+    if i >= (*pool).count {
+        let new = (*pool).rows.is_null();
+        (*pool).rows = enlarge::<Entry>((*pool).rows, &mut (*pool).count,
+            core::mem::size_of::<Entry>());
+        if new {
+            *(*pool).rows.add(0) = (*pool).first;
+            (*pool).first = Entry { data: 0 as *mut i8, size: 0 };
+        }
+    }
+    let row: *mut Entry = if !(*pool).rows.is_null() {
+        &mut *(*pool).rows.add(i) as *mut Entry
+    } else { &mut (*pool).first };
+    let mut n = (*row).size;
+    let mut result = (*row).data;
+    if i == 0 && result.is_null() {
+        result = (*pool).small.as_mut_ptr();
+        n = 8;
+    }
+    let used = write(result, n);
+    if n <= used {
+        free((*row).data as *mut c_void);
+        (*row).size = used + 1;
+        (*row).data = reserve::<i8>((*row).size);
+        result = (*row).data;
+        write(result, (*row).size);
+    }
+    return result;
+}
+unsafe fn show() {
+    let mut pool = Pool {
+        first: Entry { data: 0 as *mut i8, size: 0 },
+        rows: 0 as *mut Entry, small: [0; 8], count: 1,
+    };
+    puts(put(&mut pool, 0));
+    puts(put(&mut pool, 1));
+    free((*pool.rows.add(1)).data as *mut c_void);
+    free(pool.rows as *mut c_void);
+}
+"#,
+    ]
+    .concat();
+    run_test(
+        &code,
+        &[
+            "row: &mut",
+            "data: Option<Box<[i8]>>",
+            "mem::replace",
+            "match row.data.as_deref_mut()",
+        ],
+        &["from_raw_parts", " = reserve::<i8>("],
+    );
 }
 
 #[test]

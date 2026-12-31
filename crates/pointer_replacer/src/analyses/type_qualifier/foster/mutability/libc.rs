@@ -75,6 +75,19 @@ pub fn libc_call<'tcx>(
                 database,
             );
         }
+        // Decode from a shared byte range, writing a character and conversion state.
+        "mbrtoc32" if args.len() == 4 => {
+            for writes in [&args[..1], &args[3..]] {
+                conservative_call(
+                    destination,
+                    writes,
+                    local_decls,
+                    locals,
+                    struct_fields,
+                    database,
+                );
+            }
+        }
         // Output routines read their first buffer and may modify the stream.
         "fputs" | "fputs_unlocked" | "fwrite" | "fwrite_unlocked" if !args.is_empty() => {
             conservative_call(

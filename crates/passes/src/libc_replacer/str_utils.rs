@@ -110,6 +110,12 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         ))
     }
 
+    pub(super) fn borrowed_bytes(&self, expr: &Expr) -> Option<&str> {
+        let source = utils::ast::unwrap_cast_and_paren(expr);
+        let id = self.ast_to_hir.local_map.get(&source.id)?;
+        self.option_views.get(id).map(String::as_str)
+    }
+
     pub(super) fn byte_slice(
         &mut self,
         s: &Expr,
@@ -117,17 +123,14 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         access: ByteAccess,
     ) -> Option<String> {
         if access == ByteAccess::Read
-            && let Some(id) = self
-                .ast_to_hir
-                .local_map
-                .get(&utils::ast::unwrap_cast_and_paren(s).id)
-            && let Some(view) = self.option_views.get(id)
+            && let Some(view) = self.borrowed_bytes(s)
         {
             if signed {
-                return Some(view.clone());
+                return Some(view.to_owned());
             }
+            let cast = format!("::bytemuck::cast_slice::<_, u8>({view})");
             self.bytemuck = true;
-            return Some(format!("::bytemuck::cast_slice::<_, u8>({view})"));
+            return Some(cast);
         }
 
         utils::ir::bytes::byte_slice(

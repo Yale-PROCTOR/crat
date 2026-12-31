@@ -24,6 +24,7 @@ use crate::libc_replacer::errno::ErrorCode;
 mod environment;
 mod errno;
 mod getopt;
+mod locale;
 mod mem_utils;
 mod owned_strings;
 mod resource;
@@ -70,8 +71,8 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     }
 
     let uses = utils::hir::Uses::collect(tcx);
-    let mut forwarded_formats = utils::file::fprintf::forwarded_formats(tcx, &uses);
-    forwarded_formats.retain(|id, _| !crate::exposed(tcx, id.owner.def_id, exports));
+    let forwarded_formats =
+        utils::file::fprintf::forwarded_formats(tcx, &uses, |id| crate::exposed(tcx, id, exports));
     let mut visitor = TransformVisitor {
         tcx,
         ast_to_hir,
@@ -88,7 +89,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
         nix_signal: false,
         nix_resource: false,
         nix_process: false,
-        environment_types: FxHashMap::default(),
+        binding_types: FxHashMap::default(),
         rustix_features: Default::default(),
         fastrand: false,
         errno_calls,
@@ -110,6 +111,7 @@ pub fn replace_libc_with_exports(tcx: TyCtxt<'_>, exports: &[String]) -> Transfo
     if let Some(plan) = spawns {
         visitor.recover_spawn(&mut krate, exports, plan);
     }
+    locale::rewrite(&mut visitor, &mut krate, exports);
     visitor.collect_formatted_buffers(&krate, exports);
     visitor.visit_crate(&mut krate);
     let bytemuck_derive = !visitor.bytemuck_derives.is_empty();
@@ -152,7 +154,7 @@ struct TransformVisitor<'tcx> {
     nix_signal: bool,
     nix_resource: bool,
     nix_process: bool,
-    environment_types: FxHashMap<HirId, Ty>,
+    binding_types: FxHashMap<HirId, Ty>,
     rustix_features: std::collections::BTreeSet<&'static str>,
     fastrand: bool,
     errno_calls: errno::ErrnoCalls,
@@ -181,12 +183,27 @@ fn discards_call_result(tcx: TyCtxt<'_>, id: HirId) -> bool {
 }
 
 impl MutVisitor for TransformVisitor<'_> {
+    fn visit_block(&mut self, block: &mut Block) {
+        let mut end = block.stmts.len();
+        while end > 1 {
+            end -= 1;
+            let (before, current) = block.stmts.split_at_mut(end);
+            if let StmtKind::Semi(call) | StmtKind::Expr(call) = &mut current[0].kind
+                && let Some(count) = self.inline_diagnostic_strings(before, call)
+            {
+                block.stmts.drain(end - count..end);
+                end -= count;
+            }
+        }
+        mut_visit::walk_block(self, block);
+    }
+
     fn visit_local(&mut self, local: &mut Local) {
         if let Some(stmt) = self.ast_to_hir.get_let_stmt(local.id, self.tcx)
             && let hir::PatKind::Binding(_, binding, _, _) = stmt.pat.kind
         {
             let ty = self.tcx.typeck(binding.owner).node_type(binding);
-            if let Some(ty) = self.environment_types.remove(&binding) {
+            if let Some(ty) = self.binding_types.remove(&binding) {
                 local.ty = Some(P(ty));
                 mut_visit::walk_local(self, local);
                 return;
@@ -261,12 +278,12 @@ impl MutVisitor for TransformVisitor<'_> {
         {
             self.current_fn_has_raw_deref =
                 fn_body_has_raw_deref(body, &self.ast_to_hir, self.tcx, &self.errno_calls);
-            if !self.environment_types.is_empty()
+            if !self.binding_types.is_empty()
                 && let Some(did) = self.ast_to_hir.global_map.get(&item.id)
             {
                 let params = self.tcx.hir_body_owned_by(*did).params;
                 for (input, param) in f.sig.decl.inputs.iter_mut().zip(params) {
-                    if let Some(ty) = self.environment_types.remove(&param.pat.hir_id) {
+                    if let Some(ty) = self.binding_types.remove(&param.pat.hir_id) {
                         input.ty = P(ty);
                     }
                 }

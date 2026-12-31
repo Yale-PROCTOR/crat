@@ -123,11 +123,11 @@ pub fn is_null_pointer(tcx: TyCtxt<'_>, e: &Expr<'_>) -> bool {
     matches!(e.kind, ExprKind::Lit(lit) if matches!(lit.node, LitKind::Int(v, _) if v.0 == 0))
 }
 
-fn return_parts<'a>(body: &'a Body<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
+pub fn return_parts<'a>(body: &'a Body<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
     block_result(body.value)
 }
 
-fn block_result<'a>(expr: &'a Expr<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
+pub fn block_result<'a>(expr: &'a Expr<'a>) -> Option<(&'a [Stmt<'a>], &'a Expr<'a>)> {
     let ExprKind::Block(block, _) = expr.kind else { return None };
     let (stmts, tail) = if let Some(tail) = block.expr {
         (block.stmts, tail)
@@ -171,7 +171,7 @@ fn pointer_cast_source<'a>(tcx: TyCtxt<'_>, mut e: &'a Expr<'a>) -> &'a Expr<'a>
     e
 }
 
-fn called_function(e: &Expr<'_>) -> Option<DefId> {
+pub fn called_function(e: &Expr<'_>) -> Option<DefId> {
     let ExprKind::Call(f, _) = e.kind else { return None };
     let ExprKind::Path(QPath::Resolved(_, path)) = f.kind else { return None };
     let Res::Def(DefKind::Fn, did) = path.res else { return None };

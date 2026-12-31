@@ -658,7 +658,12 @@ fn stored_view<'tcx>(tcx: TyCtxt<'tcx>, pair: &[hir::Stmt<'tcx>]) -> Option<HirI
     let hir::Node::LetStmt(local) = tcx.parent_hir_node(view) else { return None };
     let read = local.init?;
     if binding(src)? != view
-        || field(read)? != (owner, name)
+        || !match read.kind {
+            E::If(_, l, Some(r)) => [l, r].iter().any(|arm| {
+                matches!(arm.kind, E::Block(b, _) if b.expr.and_then(field) == Some((owner, name)))
+            }),
+            _ => field(read) == Some((owner, name)),
+        }
         || super::growth::checked_allocation(tcx, call).is_none()
         || captured(tcx, owner)
         || !path_uses(tcx, Res::Local(owner))

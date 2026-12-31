@@ -5,6 +5,7 @@ use super::{super::growth, *};
 mod borrowed_strings;
 mod element_strings;
 mod record_rows;
+mod result_buffers;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum Place {
@@ -114,7 +115,7 @@ struct Array<'tcx> {
     releases: Vec<HirId>,
 }
 
-struct Collector<'tcx> {
+pub(super) struct Collector<'tcx> {
     tcx: TyCtxt<'tcx>,
     arrays: FxHashMap<Place, Array<'tcx>>,
     copies: FxHashMap<LocalDefId, Vec<HirId>>,
@@ -281,6 +282,8 @@ pub(super) struct ResizedArrays {
     duplicates: FxHashMap<HirId, element_strings::Duplicate>,
     copied_strings: FxHashSet<HirId>,
     pub(super) record_reads: FxHashMap<HirId, HirId>,
+    delayed_views: FxHashSet<HirId>,
+    pub(super) refreshed_results: FxHashMap<HirId, Expr>,
     pub(super) record_moves: FxHashSet<HirId>,
     pub(super) copied_records: FxHashSet<LocalDefId>,
     pub(super) diverging: FxHashSet<LocalDefId>,
@@ -372,7 +375,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
         program: &RustProgram<'tcx>,
         exposed: &FxHashSet<String>,
         raw_field_moves: &FxHashSet<StructFieldSlot>,
-    ) {
+    ) -> Collector<'tcx> {
         let tcx = self.tcx;
         let mut collector = Collector {
             tcx,
@@ -660,6 +663,7 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 self.infer_element_string(&collector, slot, array);
             }
         }
+        collector
     }
 
     // A const pointer may select a field or scratch storage on different
@@ -1135,22 +1139,27 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
     // the handoff. The owner itself may also be reassigned, resized or freed.
     fn array_use(&self, mut id: HirId, owner: Option<&Array<'tcx>>) -> bool {
         let tcx = self.tcx;
-        if owner.is_some_and(|a| a.resizes.is_empty()) {
+        if let Some(array) = owner {
             match tcx.parent_hir_node(id) {
                 hir::Node::LetStmt(local) => {
                     let hir::PatKind::Binding(_, binding, _, _) = local.pat.kind else {
                         return false;
                     };
-                    // A view into a raw receiver borrows the field, leaving
-                    // the enclosing object free for a later replacement.
+                    let access = tcx.hir_expect_expr(id);
+                    let receiver = hir_projection_root_local_id(access)
+                        .and_then(|receiver| self.effective_ptr_kind(receiver));
                     return match self.effective_ptr_kind(binding) {
-                        Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false)) => true,
-                        Some(PtrKind::Slice(true)) => {
-                            let access = tcx.hir_expect_expr(id);
+                        // A shared receiver cannot resize the field during a scan.
+                        Some(PtrKind::Slice(false) | PtrKind::SliceCursor(false)) => {
+                            array.resizes.is_empty()
+                                || matches!(
+                                    receiver,
+                                    Some(PtrKind::Ref(false) | PtrKind::OptRef(false))
+                                )
+                        }
+                        Some(PtrKind::Slice(true)) if array.resizes.is_empty() => {
                             matches!(access.kind, hir::ExprKind::Field(..))
-                                && hir_projection_root_local_id(access)
-                                    .and_then(|receiver| self.effective_ptr_kind(receiver))
-                                    == Some(PtrKind::Raw(true))
+                                && receiver == Some(PtrKind::Raw(true))
                         }
                         _ => false,
                     };
@@ -1158,7 +1167,11 @@ impl<'tcx> TransformVisitor<'_, 'tcx> {
                 hir::Node::Expr(hir::Expr {
                     kind: hir::ExprKind::Binary(op, ..),
                     ..
-                }) if matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne) => return true,
+                }) if array.resizes.is_empty()
+                    && matches!(op.node, hir::BinOpKind::Eq | hir::BinOpKind::Ne) =>
+                {
+                    return true;
+                }
                 _ => {}
             }
         }

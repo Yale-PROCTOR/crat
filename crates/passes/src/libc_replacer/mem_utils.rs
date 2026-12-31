@@ -27,7 +27,8 @@ fn zero_value<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, owner: LocalDefId) 
         }
         ty::Adt(adt, args)
             if utils::ir::is_option(adt.did(), tcx)
-                && matches!(args.type_at(0).kind(), ty::Ref(..) | ty::FnPtr(..)) =>
+                && (args.type_at(0).is_box()
+                    || matches!(args.type_at(0).kind(), ty::Ref(..) | ty::FnPtr(..))) =>
         {
             "None".into()
         }
@@ -265,6 +266,21 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         } else {
             None
         };
+        // Newly grown storage often contains nullable owners. Build a fresh
+        // record per element so initializing the range needs no Clone bound.
+        if let Some((_, ty, owner)) = record.as_ref()
+            && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
+            && let Some(ptr) = &ptr
+            && self.ast_to_hir.constant_int(c, self.tcx) == Some(0)
+            && let Some(count) = self.get_len_from_size(n, *ty, *owner)
+        {
+            let value = zero_value(self.tcx, *ty, *owner)?;
+            let dest = ptr.slice(true);
+            let count = pprust::expr_to_string(&count);
+            return Some(utils::expr!(
+                "{dest}[..({count}) as usize].fill_with(|| {value})"
+            ));
+        }
         if let Some((place, ty, owner)) = record
             && matches!(ty.kind(), ty::Adt(adt, _) if adt.is_struct())
             && utils::ir::bytes::size_matches_type(&self.ast_to_hir, self.tcx, n, ty, owner)
@@ -734,11 +750,16 @@ impl<'tcx> super::TransformVisitor<'tcx> {
         } else {
             expr
         };
-        if !mutable && let Some(literal) = utils::ir::bytes::byte_literal(expr) {
+        if !mutable
+            && let Some((slice, ty)) = self
+                .borrowed_bytes(expr)
+                .map(|view| (view.to_owned(), self.tcx.types.i8))
+                .or_else(|| utils::ir::bytes::byte_literal(expr).map(|s| (s, self.tcx.types.u8)))
+        {
             return Some(ArrayPtr {
                 array: expr,
-                ty: self.tcx.types.u8,
-                slice_expr: Some(literal),
+                ty,
+                slice_expr: Some(slice),
                 reborrow: false,
                 offset: None,
             });
